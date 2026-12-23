@@ -98,6 +98,16 @@ impl CommandOutcome {
     pub const fn ran_out_of_time(self) -> bool {
         matches!(self, Self::TimedOut | Self::WaitFailed)
     }
+
+    /// Whether the run ended without saying anything about what it was asked: it
+    /// ran out of time ([`Self::ran_out_of_time`]) or a signal killed it. A program
+    /// that exited with a code, whatever the code, answered, and one that could not
+    /// be started is "not installed" to every reader that treats a missing program
+    /// quietly, so neither is here.
+    #[must_use]
+    pub const fn ended_without_an_answer(self) -> bool {
+        matches!(self, Self::TimedOut | Self::WaitFailed | Self::Signaled(_))
+    }
 }
 
 /// The outcome of a child that was waited for to the end of its life.
@@ -338,6 +348,27 @@ mod tests {
             CommandOutcome::SpawnFailed(ErrorKind::PermissionDenied),
         ] {
             assert!(!outcome.ran_out_of_time(), "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_run_that_ran_out_of_time_or_was_killed_ended_without_an_answer() {
+        for outcome in [
+            CommandOutcome::TimedOut,
+            CommandOutcome::WaitFailed,
+            CommandOutcome::Signaled(Some(9)),
+            CommandOutcome::Signaled(None),
+        ] {
+            assert!(outcome.ended_without_an_answer(), "{outcome:?}");
+        }
+        for outcome in [
+            CommandOutcome::Exited(0),
+            CommandOutcome::Exited(1),
+            CommandOutcome::Exited(124),
+            CommandOutcome::NotFound,
+            CommandOutcome::SpawnFailed(ErrorKind::PermissionDenied),
+        ] {
+            assert!(!outcome.ended_without_an_answer(), "{outcome:?}");
         }
     }
 

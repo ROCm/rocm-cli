@@ -46,11 +46,7 @@ const TRACKED_ENV_VARS: &[&str] = &[
 /// parameters so a test can run a stand-in on any host (`probe_os` reaches this
 /// only where `runtime_is_windows()` holds, which is fixed at compile time).
 ///
-/// A run that timed out leaves the version empty, which reads as "not collected",
-/// rather than keep the half a line that arrived; the note says so. It is a note
-/// and not a `probe_failures` entry because the version is informational, and an
-/// entry would grade the whole examination `degraded` for it. A run that exited
-/// `0` with output still arriving keeps its line and adds a note.
+/// A run that timed out leaves the version empty ([`os_version_from`] says why).
 fn windows_os_version_with(
     e: &mut Examination,
     program: &str,
@@ -61,26 +57,59 @@ fn windows_os_version_with(
 
 /// [`windows_os_version_with`] on a finished run, so a test on any host can hand
 /// it an ending of its choosing.
-///
-/// Unlike the `hipInfo.exe` and PowerShell reads, which use their output only
-/// from a run that exited `0`, this keeps what `cmd` printed after any ending but
-/// a timeout or a failed wait: it did so before the timeout was told apart, and
-/// the tests pin it.
 fn windows_os_version_from(
     e: &mut Examination,
     capture: &CommandCapture,
     timeout: std::time::Duration,
 ) -> String {
-    if capture.outcome.ran_out_of_time() {
+    os_version_from(e, "cmd", "Windows version", capture, timeout)
+}
+
+/// The kernel build line `uname -v` prints, with `program` and its limit as
+/// parameters so a test can run a stand-in. It fills `os_version` as `cmd /C ver`
+/// does on Windows, so it ends the same ways: [`os_version_from`] is the one rule.
+fn linux_os_version_with(
+    e: &mut Examination,
+    program: &str,
+    timeout: std::time::Duration,
+) -> String {
+    let capture = run(program, &["-v"], timeout);
+    os_version_from(e, "uname", "kernel build version", &capture, timeout)
+}
+
+/// What `os_version` makes of a finished run of `program` that printed `what`.
+///
+/// A run that ended without an answer (a timeout, a failed wait or a signal)
+/// leaves the version empty, which reads as "not collected", rather than keep the
+/// half a line that arrived; the note says so, in the words of `ended_phrase`. It is a note
+/// and not a `probe_failures` entry because the version is informational, and an
+/// entry would grade the whole examination `degraded` for it. A run that exited
+/// `0` with output still arriving keeps its line and adds a note.
+///
+/// Unlike the `hipInfo.exe` and PowerShell reads, which use their output only
+/// from a run that exited `0`, this keeps what `program` printed after any ending
+/// that did answer, a non-zero exit included: both reads did so before the timeout
+/// was told apart, and the tests pin it. A signal ends a run without an answer
+/// here as it does for `id` and the package query (`ended_without_an_answer`); it
+/// is a Unix ending, so the Windows read reaches it only through a status that has
+/// neither a code nor a signal number.
+fn os_version_from(
+    e: &mut Examination,
+    program: &str,
+    what: &str,
+    capture: &CommandCapture,
+    timeout: std::time::Duration,
+) -> String {
+    if capture.outcome.ended_without_an_answer() {
         e.notes.push(format!(
-            "{}; the Windows version was not read",
-            ended_phrase("cmd", capture.outcome, timeout)
+            "{}; the {what} was not read",
+            ended_phrase(program, capture.outcome, timeout)
         ));
         return String::new();
     }
     if let Some(why) = capture.incomplete_output_note() {
         e.notes.push(format!(
-            "cmd output may be incomplete ({why}); the Windows version may be cut short"
+            "{program} output may be incomplete ({why}); the {what} may be cut short"
         ));
     }
     capture.stdout.trim().to_owned()
@@ -95,7 +124,7 @@ pub(super) fn probe_os(e: &mut Examination) {
     // an empty field reads as "not collected", while a wrong one would be
     // reasoned over by the diagnosis catalog.
     e.os_version = if runtime_is_linux() {
-        run("uname", &["-v"], SHORT).stdout.trim().to_owned()
+        linux_os_version_with(e, "uname", SHORT)
     } else if runtime_is_windows() {
         windows_os_version_with(e, "cmd", SHORT)
     } else {
@@ -2078,10 +2107,13 @@ mod windows_os_version_outcome_tests {
     }
 
     #[test]
-    fn a_cmd_killed_by_a_signal_still_gives_what_it_printed() {
+    fn a_cmd_killed_by_a_signal_leaves_the_version_empty_and_says_so_in_a_note() {
         let (version, e) = version(&Ending::Killed);
-        assert_eq!(version, VER);
-        assert!(e.notes.is_empty(), "{:?}", e.notes);
+        assert_eq!(version, "");
+        assert_eq!(
+            e.notes,
+            ["cmd was killed by a signal; the Windows version was not read"]
+        );
     }
 
     #[test]
@@ -2160,12 +2192,8 @@ mod windows_os_version_ending_tests {
     }
 
     #[test]
-    fn a_cmd_that_exits_or_is_killed_gives_what_it_printed_without_a_note() {
-        for outcome in [
-            CommandOutcome::Exited(0),
-            CommandOutcome::Exited(3),
-            CommandOutcome::Signaled(Some(9)),
-        ] {
+    fn a_cmd_that_exits_gives_what_it_printed_without_a_note() {
+        for outcome in [CommandOutcome::Exited(0), CommandOutcome::Exited(3)] {
             let (version, e) = version(outcome, VER, None);
             assert_eq!(version, VER, "{outcome:?}");
             assert!(e.notes.is_empty(), "{outcome:?}: {:?}", e.notes);
@@ -2173,10 +2201,14 @@ mod windows_os_version_ending_tests {
     }
 
     #[test]
-    fn a_cmd_that_runs_out_of_time_leaves_the_version_empty_and_says_which_way_in_a_note() {
+    fn a_cmd_that_ends_without_an_answer_leaves_the_version_empty_and_says_which_way_in_a_note() {
         for (outcome, words) in [
             (CommandOutcome::TimedOut, "cmd timed out after 1 s"),
             (CommandOutcome::WaitFailed, "cmd could not be waited for"),
+            (
+                CommandOutcome::Signaled(Some(9)),
+                "cmd was killed by a signal",
+            ),
         ] {
             // Half a line had arrived, which is not a version.
             let (version, e) = version(outcome, "Microsoft Windows [Vers", None);
@@ -2203,6 +2235,91 @@ mod windows_os_version_ending_tests {
             [
                 "cmd output may be incomplete (output was still arriving when the wait ended); the Windows version may be cut short"
             ]
+        );
+    }
+}
+
+/// What the Linux version read makes of each ending of `uname -v`, run through
+/// the real executor against a stand-in program.
+#[cfg(test)]
+// Stand-in programs are shell scripts: a Unix test.
+#[cfg(unix)]
+mod linux_os_version_outcome_tests {
+    use super::*;
+    use crate::test_support::{Ending, plant_stand_in};
+    use std::time::Duration;
+
+    const LIMIT: Duration = Duration::from_secs(1);
+    const BUILD: &str = "#1 SMP PREEMPT_DYNAMIC Thu Jun 18 21:54:43 UTC 2026";
+
+    /// The version the read gave and the examination it wrote its notes into.
+    fn version(ending: &Ending) -> (String, Examination) {
+        let (_dir, program) = plant_stand_in(ending, BUILD);
+        let mut e = Examination::default();
+        let version = linux_os_version_with(&mut e, &program, LIMIT);
+        (version, e)
+    }
+
+    #[test]
+    fn a_uname_that_is_not_there_leaves_the_version_empty_and_says_nothing() {
+        let (version, e) = version(&Ending::Missing);
+        assert_eq!(version, "");
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+    }
+
+    #[test]
+    fn a_uname_that_exits_zero_gives_the_line() {
+        let (version, e) = version(&Ending::PrintsThenExits(0));
+        assert_eq!(version, BUILD);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    #[test]
+    fn a_uname_that_exits_non_zero_still_gives_what_it_printed() {
+        let (version, e) = version(&Ending::PrintsThenExits(3));
+        assert_eq!(version, BUILD);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    #[test]
+    fn a_uname_killed_by_a_signal_leaves_the_version_empty_and_says_so_in_a_note() {
+        let (version, e) = version(&Ending::Killed);
+        assert_eq!(version, "");
+        assert_eq!(
+            e.notes,
+            ["uname was killed by a signal; the kernel build version was not read"]
+        );
+    }
+
+    /// Half a line is not a version: it would be reasoned over. The read is
+    /// `os_version`'s, as the Windows one is, and says so as a note.
+    #[test]
+    fn a_uname_that_times_out_leaves_the_version_empty_and_says_so_in_a_note() {
+        let (version, e) = version(&Ending::PrintsThenHangs);
+        assert_eq!(version, "");
+        assert_eq!(
+            e.notes,
+            ["uname timed out after 1 s; the kernel build version was not read"]
+        );
+        assert!(
+            e.probe_failures.is_empty(),
+            "an unread version is not a failure: {:?}",
+            e.probe_failures
+        );
+    }
+
+    #[test]
+    fn a_uname_that_exits_zero_with_a_writer_left_behind_gives_the_line_with_a_note() {
+        let (version, e) = version(&Ending::PrintsThenExitsLeavingAWriter);
+        assert_eq!(version, BUILD);
+        assert_eq!(e.notes.len(), 1, "{:?}", e.notes);
+        assert!(
+            e.notes[0].starts_with("uname output may be incomplete (")
+                && e.notes[0].contains("still arriving")
+                && e.notes[0].ends_with("); the kernel build version may be cut short"),
+            "{:?}",
+            e.notes
         );
     }
 }

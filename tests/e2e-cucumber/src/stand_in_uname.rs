@@ -25,6 +25,20 @@ pub fn stand_in_uname_script(release_body: &str, log: &Path) -> String {
     )
 }
 
+/// The text of a stand-in `uname` that hangs on `-v`.
+///
+/// It prints half a build line and never finishes when asked for the version
+/// (`-v`), and runs `real`, the runner's own `uname`, for every other call. `real`
+/// is quoted for the shell, because the runner's `PATH` may run through a
+/// directory whose name holds a single quote.
+#[must_use]
+pub fn hung_version_uname_script(real: &Path) -> String {
+    let real = single_quoted(&real.to_string_lossy());
+    format!(
+        "#!/bin/sh\nif [ \"$1\" = -v ]; then printf '#1 SMP PRE'; exec sleep 120; fi\nexec {real} \"$@\"\n"
+    )
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -56,6 +70,29 @@ mod tests {
         let (stdout, log) = run_in_awkward_directory(&["-r"], "echo 6.8.0-stand-in");
         assert_eq!(stdout.trim(), "6.8.0-stand-in");
         assert_eq!(log, "-r\n");
+    }
+
+    /// A call other than `-v` reaches the real `uname` even when its directory, and
+    /// the stand-in's own, hold a single quote and a space.
+    #[test]
+    fn the_hung_version_stand_in_delegates_to_a_real_uname_in_an_awkward_directory() {
+        let scratch = tempfile::tempdir().expect("scratch directory");
+        let dir = scratch.path().join("it's a dir");
+        std::fs::create_dir_all(&dir).expect("create the awkward directory");
+        let real = dir.join("real uname");
+        rocm_core::fake_executable::write_fake_executable(&real, "#!/bin/sh\necho \"real $*\"\n")
+            .expect("plant the real uname");
+        let stand_in = dir.join("uname");
+        rocm_core::fake_executable::write_fake_executable(
+            &stand_in,
+            hung_version_uname_script(&real),
+        )
+        .expect("plant the stand-in");
+
+        let output = Command::new(&stand_in).arg("-r").output().expect("run it");
+
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "real -r");
     }
 
     #[test]

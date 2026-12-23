@@ -6,7 +6,8 @@
 //! them, and Secure Boot.
 
 use super::{Device, Examination};
-use crate::probe_exec::{SHORT, read_host_text, read_text, run, which};
+use crate::command_capture::CommandCapture;
+use crate::probe_exec::{SHORT, ended_phrase, read_host_text, read_text, run, which};
 use std::time::Duration;
 
 /// Whether the kernel's kfd is present on this host, however it got there.
@@ -141,8 +142,11 @@ pub(super) fn line_blacklists_amdgpu(line: &str) -> bool {
         })
 }
 
-pub(super) fn probe_devices(e: &mut Examination) {
-    e.kfd = Some(stat_device("/dev/kfd", &e.user_name, &e.user_groups));
+/// `groups` is what [`probe_user`] made of the user's group list: when it could not
+/// be trusted, access a device grants through its group is left unknown.
+pub(super) fn probe_devices(e: &mut Examination, groups: GroupList) {
+    let user_groups = groups.listed(&e.user_groups);
+    e.kfd = Some(stat_device("/dev/kfd", &e.user_name, user_groups));
     if let Ok(entries) = std::fs::read_dir(crate::host_path("/dev/dri")) {
         let mut render: Vec<String> = entries
             .flatten()
@@ -155,14 +159,18 @@ pub(super) fn probe_devices(e: &mut Examination) {
         render.sort();
         for path in render {
             e.render_devices
-                .push(stat_device(&path, &e.user_name, &e.user_groups));
+                .push(stat_device(&path, &e.user_name, user_groups));
         }
     }
 }
 
 /// Stat the device node at the logical host path `path` (`/dev/kfd`), reading
 /// it where [`crate::host_path`] puts it but reporting the logical path.
-pub(super) fn stat_device(path: &str, user_name: &str, user_groups: &[String]) -> Device {
+///
+/// `user_groups` is `None` when the user's groups are not known: the user's access
+/// is then known only where it does not depend on them, which is when the user
+/// owns the node.
+pub(super) fn stat_device(path: &str, user_name: &str, user_groups: Option<&[String]>) -> Device {
     let host = crate::host_path(path);
     let mut device = Device {
         path: path.to_owned(),
@@ -174,6 +182,19 @@ pub(super) fn stat_device(path: &str, user_name: &str, user_groups: &[String]) -
     }
     let format = crate::fix::DEVICE_STAT_FORMAT;
     let capture = run("stat", &["-c", format, &host.to_string_lossy()], SHORT);
+    record_device_stat(&mut device, &capture, user_name, user_groups);
+    device
+}
+
+/// Fill `device`'s mode, owners and the user's access from one finished `stat`
+/// run. A run that did not exit `0`, or printed another shape, leaves them
+/// unknown.
+fn record_device_stat(
+    device: &mut Device,
+    capture: &CommandCapture,
+    user_name: &str,
+    user_groups: Option<&[String]>,
+) {
     if capture.succeeded()
         && let Some((mode, owner_user, owner_group)) =
             crate::fix::parse_device_stat(&capture.stdout)
@@ -181,17 +202,32 @@ pub(super) fn stat_device(path: &str, user_name: &str, user_groups: &[String]) -
         device.mode = mode;
         device.owner_user = owner_user;
         device.owner_group = owner_group;
-        let (can_read, can_write) = mode_access(
-            &device.mode,
-            &device.owner_user,
-            &device.owner_group,
-            user_name,
-            user_groups,
-        );
+        let (can_read, can_write) = match user_groups {
+            Some(groups) => mode_access(
+                &device.mode,
+                &device.owner_user,
+                &device.owner_group,
+                user_name,
+                groups,
+            ),
+            None if is_owner(user_name, &device.owner_user) => mode_access(
+                &device.mode,
+                &device.owner_user,
+                &device.owner_group,
+                user_name,
+                &[],
+            ),
+            None => (None, None),
+        };
         device.user_can_read = can_read;
         device.user_can_write = can_write;
     }
-    device
+}
+
+/// Whether the user owns the node, which is the class that decides their access
+/// whatever groups they are in.
+fn is_owner(user_name: &str, owner_user: &str) -> bool {
+    !user_name.is_empty() && user_name == owner_user
 }
 
 /// Derive read/write access from a `stat`-style mode string and group
@@ -207,7 +243,7 @@ pub(super) fn mode_access(
     if bytes.len() < 10 {
         return (None, None);
     }
-    let class = if !user_name.is_empty() && user_name == owner_user {
+    let class = if is_owner(user_name, owner_user) {
         1
     } else if user_groups.iter().any(|g| g == owner_group) {
         4
@@ -219,20 +255,90 @@ pub(super) fn mode_access(
     (Some(read), Some(write))
 }
 
-pub(super) fn probe_user(e: &mut Examination) {
+/// Whether the user's group list can be judged access by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GroupList {
+    /// `id` exited `0` with its whole output: the list is what it is.
+    Trusted,
+    /// `id` did not run to a zero exit (it is not there, timed out, was killed or
+    /// exited non-zero) or its output was cut short: a group missing from the
+    /// list is not known to be missing from the user.
+    Untrusted,
+}
+
+impl GroupList {
+    /// `groups` as the list access is judged by, `None` when it cannot be.
+    fn listed(self, groups: &[String]) -> Option<&[String]> {
+        (self == Self::Trusted).then_some(groups)
+    }
+}
+
+pub(super) fn probe_user(e: &mut Examination) -> GroupList {
+    probe_user_with(e, "id", Duration::from_secs(3))
+}
+
+/// [`probe_user`] with the program and its limit passed in, so a test runs a
+/// stand-in program and a limit it can wait out.
+///
+/// A run that did not exit `0` (a program that is not there, a timeout, a failed
+/// wait, a signal or a non-zero exit) leaves the user's groups unread. `id -Gn` has
+/// no non-zero exit that means "no groups": an exit `0` is its only answer, and a
+/// non-zero exit is an error whose partial output is not a list to rely on. The
+/// groups stay unread: `user_groups` stays empty and `in_render_group` and
+/// `in_video_group` stay `None`, which is not the same as `Some(false)`, "the user
+/// is in neither". `check_4_render_group` in `diagnose/linux.rs`
+/// scores `Some(false)` as evidence for the render-group fix, and a device's
+/// `user_can_write` of `Some(false)` as evidence of a permission fault, and a user
+/// whose `id` hung has given it neither. The loss is a note and not a
+/// `probe_failures` entry: the fields have an unknown of their own, so nothing the
+/// examination says is untrue, and `check_4_render_group` compares with
+/// `Some(false)`, so it leaves an unknown out; an entry would grade the verdict
+/// `degraded` (`Examination::compute_status`) over facts the diagnosis already
+/// leaves out. A list cut short is used as far as it goes: a group it names is
+/// certain, one it does not name is not known.
+fn probe_user_with(e: &mut Examination, program: &str, timeout: Duration) -> GroupList {
     e.user_name = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_default();
-    let capture = run("id", &["-Gn"], Duration::from_secs(3));
-    if capture.succeeded() {
-        e.user_groups = capture
-            .stdout
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
+    user_groups_from(e, &run(program, &["-Gn"], timeout), timeout)
+}
+
+/// [`probe_user_with`] on a finished run, so a test can hand it an ending of its
+/// choosing, one the executor cannot be made to produce on demand included.
+fn user_groups_from(e: &mut Examination, capture: &CommandCapture, timeout: Duration) -> GroupList {
+    if !capture.succeeded() {
+        e.notes.push(format!(
+            "{}; the user's groups were not read, so group membership and access to device \
+             nodes the user does not own are not known",
+            ended_phrase("id", capture.outcome, timeout)
+        ));
+        return GroupList::Untrusted;
     }
-    e.in_render_group = Some(e.user_groups.iter().any(|g| g == "render"));
-    e.in_video_group = Some(e.user_groups.iter().any(|g| g == "video"));
+    let short = capture.incomplete_output_note();
+    let mut names: Vec<&str> = capture.stdout.split_whitespace().collect();
+    // A capture cut short may end inside a name: `alice video-editors` captured as
+    // `alice video` would name the group `video`. A name is whole only if
+    // whitespace follows it in what arrived, or the capture is known whole.
+    if short.is_some() && !capture.stdout.ends_with(char::is_whitespace) {
+        names.pop();
+    }
+    e.user_groups = names.into_iter().map(str::to_owned).collect();
+    if let Some(why) = short {
+        e.notes.push(format!(
+            "id output may be incomplete ({why}); the user's groups may be cut short"
+        ));
+    }
+    let member = |group: &str| {
+        let listed = e.user_groups.iter().any(|g| g == group);
+        (listed || short.is_none()).then_some(listed)
+    };
+    e.in_render_group = member("render");
+    e.in_video_group = member("video");
+    if short.is_some() {
+        GroupList::Untrusted
+    } else {
+        GroupList::Trusted
+    }
 }
 
 /// Record which of the groups the render-group fix can name the host's group
@@ -637,5 +743,326 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
         assert_eq!(amdkfd_loaded, Some(true));
         assert_eq!(amdgpu_loaded, Some(true), "kfd implies amdgpu");
+    }
+}
+
+/// What the user's group list makes of each way `id` can end, run through the
+/// real executor against a stand-in program.
+#[cfg(test)]
+// Stand-in programs are shell scripts: a Unix test.
+#[cfg(unix)]
+mod fact_probe_outcome_tests {
+    use super::*;
+    use crate::command_capture::CommandOutcome;
+    use crate::test_support::{Ending, plant_stand_in as plant};
+
+    const LIMIT: Duration = Duration::from_secs(1);
+
+    fn id_printing(ending: &Ending, text: &str) -> (Examination, GroupList) {
+        let (_dir, program) = plant(ending, text);
+        let mut e = Examination::default();
+        let list = probe_user_with(&mut e, &program, LIMIT);
+        (e, list)
+    }
+
+    fn id(ending: &Ending) -> (Examination, GroupList) {
+        id_printing(ending, "alice render video")
+    }
+
+    /// Nothing is claimed about either group, and the one note says why.
+    fn assert_the_groups_are_unread_and_say_so(e: &Examination, ended: &str) {
+        assert!(e.user_groups.is_empty(), "{:?}", e.user_groups);
+        assert_eq!(e.in_render_group, None);
+        assert_eq!(e.in_video_group, None);
+        assert_eq!(
+            e.notes,
+            [format!(
+                "{ended}; the user's groups were not read, so group membership and access to device nodes the user does not own are not known"
+            )]
+        );
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+    }
+
+    #[test]
+    fn an_id_that_is_not_installed_leaves_the_groups_unread_and_says_so() {
+        let (e, list) = id(&Ending::Missing);
+        assert_the_groups_are_unread_and_say_so(&e, "id could not be started");
+        assert_eq!(list, GroupList::Untrusted);
+    }
+
+    /// `id -Gn` has no non-zero exit that means "no groups", and what it printed
+    /// before failing may be part of a list, so it is not used.
+    #[test]
+    fn an_id_that_exits_non_zero_leaves_the_groups_unread_and_says_so() {
+        let (e, list) = id(&Ending::PrintsThenExits(1));
+        assert_the_groups_are_unread_and_say_so(&e, "id returned non-zero");
+        assert_eq!(list, GroupList::Untrusted);
+    }
+
+    /// A run that never answered leaves the groups unread, which is not the same as
+    /// the user being in neither.
+    #[test]
+    fn an_id_that_times_out_leaves_the_groups_unread_and_says_so() {
+        let (e, list) = id(&Ending::PrintsThenHangs);
+        assert_the_groups_are_unread_and_say_so(&e, "id timed out after 1 s");
+        assert_eq!(list, GroupList::Untrusted);
+    }
+
+    #[test]
+    fn an_id_killed_by_a_signal_leaves_the_groups_unread_and_says_so() {
+        let (e, list) = id(&Ending::Killed);
+        assert_the_groups_are_unread_and_say_so(&e, "id was killed by a signal");
+        assert_eq!(list, GroupList::Untrusted);
+    }
+
+    #[test]
+    fn an_id_that_exits_zero_lists_the_groups_it_printed() {
+        let (e, list) = id(&Ending::PrintsThenExits(0));
+        assert_eq!(e.user_groups, ["alice", "render", "video"]);
+        assert_eq!(e.in_render_group, Some(true));
+        assert_eq!(e.in_video_group, Some(true));
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+        assert_eq!(list, GroupList::Trusted);
+    }
+
+    #[test]
+    fn a_whole_list_that_lacks_a_group_reads_as_not_in_it() {
+        let (e, list) = id_printing(&Ending::PrintsThenExits(0), "alice video");
+        assert_eq!(e.in_render_group, Some(false));
+        assert_eq!(e.in_video_group, Some(true));
+        assert_eq!(list, GroupList::Trusted);
+    }
+
+    /// Exited `0` with output still arriving: the groups that arrived are used, a
+    /// group they name is certain, and the shortfall is a note.
+    #[test]
+    fn an_id_that_exits_zero_with_a_writer_left_behind_lists_what_arrived_and_notes_it() {
+        let (e, list) = id(&Ending::PrintsThenExitsLeavingAWriter);
+        assert_eq!(e.user_groups, ["alice", "render", "video"]);
+        assert_eq!(e.in_render_group, Some(true));
+        assert_eq!(e.in_video_group, Some(true));
+        assert_eq!(e.notes.len(), 1, "{:?}", e.notes);
+        assert!(
+            e.notes[0].starts_with("id output may be incomplete (")
+                && e.notes[0].contains("still arriving")
+                && e.notes[0].ends_with("); the user's groups may be cut short"),
+            "{:?}",
+            e.notes
+        );
+        assert_eq!(list, GroupList::Untrusted);
+    }
+
+    /// A group the cut-short list does not name is not known to be missing.
+    #[test]
+    fn a_short_list_that_lacks_a_group_leaves_that_group_unknown() {
+        let (e, _) = id_printing(&Ending::PrintsThenExitsLeavingAWriter, "alice video");
+        assert_eq!(e.in_render_group, None);
+        assert_eq!(e.in_video_group, Some(true));
+    }
+
+    /// A user who owns the node keeps the access its owner bits give, whatever `id`
+    /// did, and the note does not claim the access of that node is unknown.
+    #[test]
+    fn a_node_the_user_owns_keeps_its_access_when_id_failed() {
+        let mut e = Examination::default();
+        let mut capture =
+            CommandCapture::from_text(vec!["id".to_owned()], 1, String::new(), String::new());
+        capture.outcome = CommandOutcome::TimedOut;
+        let list = user_groups_from(&mut e, &capture, LIMIT);
+        assert_eq!(list, GroupList::Untrusted);
+
+        let mut owned = Device::default();
+        record_device_stat(
+            &mut owned,
+            &stat_of("crw-rw----|root|render\n"),
+            "root",
+            list.listed(&e.user_groups),
+        );
+        let mut not_owned = Device::default();
+        record_device_stat(
+            &mut not_owned,
+            &stat_of("crw-rw----|root|render\n"),
+            "alice",
+            list.listed(&e.user_groups),
+        );
+
+        assert_eq!(
+            (owned.user_can_read, owned.user_can_write),
+            (Some(true), Some(true))
+        );
+        assert_eq!(
+            (not_owned.user_can_read, not_owned.user_can_write),
+            (None, None)
+        );
+        assert_eq!(
+            e.notes,
+            [
+                "id timed out after 1 s; the user's groups were not read, so group membership and access to device nodes the user does not own are not known"
+            ]
+        );
+    }
+
+    /// A capture that stops inside a name does not name the group the part spells:
+    /// `video-editors` cut to `video` is not the `video` group, nor `render-nodes`
+    /// cut to `render` the `render` group.
+    #[test]
+    fn a_short_list_cut_inside_a_group_name_does_not_name_that_group() {
+        let short = Some("output was still arriving when the wait ended");
+        for (text, render, video) in [
+            ("alice video", None, None),
+            ("alice render", None, None),
+            ("alice render video", Some(true), None),
+            ("alice video render", None, Some(true)),
+            ("alice render video\n", Some(true), Some(true)),
+        ] {
+            let capture = crate::test_support::scripted_capture(
+                &["id"],
+                CommandOutcome::Exited(0),
+                text,
+                "",
+                short,
+            );
+            let mut e = Examination::default();
+            user_groups_from(&mut e, &capture, LIMIT);
+            assert_eq!(e.in_render_group, render, "render from {text:?}");
+            assert_eq!(e.in_video_group, video, "video from {text:?}");
+        }
+    }
+
+    /// A capture known to be whole names its last group, newline or not.
+    #[test]
+    fn a_whole_list_without_a_final_newline_names_its_last_group() {
+        let capture = crate::test_support::scripted_capture(
+            &["id"],
+            CommandOutcome::Exited(0),
+            "alice video",
+            "",
+            None,
+        );
+        let mut e = Examination::default();
+        user_groups_from(&mut e, &capture, LIMIT);
+        assert_eq!(e.in_video_group, Some(true));
+        assert_eq!(e.in_render_group, Some(false));
+    }
+
+    /// The failed wait the executor cannot be made to produce on demand.
+    #[test]
+    fn an_id_whose_wait_failed_leaves_the_groups_unread_and_says_so() {
+        let mut capture =
+            CommandCapture::from_text(vec!["id".to_owned()], 1, String::new(), String::new());
+        capture.outcome = CommandOutcome::WaitFailed;
+        let mut e = Examination::default();
+
+        let list = user_groups_from(&mut e, &capture, LIMIT);
+
+        assert_the_groups_are_unread_and_say_so(&e, "id could not be waited for");
+        assert_eq!(list, GroupList::Untrusted);
+    }
+
+    fn stat_of(line: &str) -> CommandCapture {
+        CommandCapture::from_text(vec!["stat".to_owned()], 0, line.to_owned(), String::new())
+    }
+
+    fn device_for(user: &str, groups: Option<&[String]>) -> Device {
+        let mut device = Device::default();
+        record_device_stat(
+            &mut device,
+            &stat_of("crw-rw----|root|render\n"),
+            user,
+            groups,
+        );
+        device
+    }
+
+    /// `/dev/kfd` owned by `render`, the user not its owner: the user's access is
+    /// whatever the group list makes of the `render` group.
+    #[test]
+    fn a_device_owned_by_a_group_is_read_by_the_group_list_it_is_given() {
+        let member = device_for("alice", Some(&["render".to_owned()]));
+        assert_eq!(member.user_can_write, Some(true));
+
+        let not_listed = device_for("alice", Some(&[]));
+        assert_eq!(
+            (not_listed.user_can_read, not_listed.user_can_write),
+            (Some(false), Some(false))
+        );
+    }
+
+    /// With no list to go by, a device the user does not own is not known to be
+    /// closed to them, and one they own is open whatever their groups.
+    #[test]
+    fn a_device_owned_by_a_group_is_unknown_without_a_group_list() {
+        let device = device_for("alice", None);
+        assert_eq!((device.user_can_read, device.user_can_write), (None, None));
+        assert_eq!(
+            device.mode, "crw-rw----",
+            "what stat said is still recorded"
+        );
+
+        let owned = device_for("root", None);
+        assert_eq!(
+            (owned.user_can_read, owned.user_can_write),
+            (Some(true), Some(true))
+        );
+    }
+
+    #[test]
+    fn only_a_trusted_group_list_is_used_to_judge_access() {
+        let groups = vec!["render".to_owned()];
+        assert_eq!(GroupList::Trusted.listed(&groups), Some(&groups[..]));
+        assert_eq!(GroupList::Untrusted.listed(&groups), None);
+    }
+
+    #[test]
+    fn a_stat_that_did_not_exit_zero_leaves_the_device_unknown() {
+        let mut capture = stat_of("crw-rw----|root|render\n");
+        capture.outcome = CommandOutcome::TimedOut;
+        let mut device = Device::default();
+        record_device_stat(&mut device, &capture, "alice", Some(&["render".to_owned()]));
+        assert_eq!(device.mode, "");
+        assert_eq!(device.user_can_read, None);
+        assert_eq!(device.user_can_write, None);
+    }
+
+    /// `probe_devices` judges a node's group access by the list only when the list
+    /// can be trusted, against a node planted in a simulated host root whose group
+    /// is the test's own.
+    #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
+    #[test]
+    fn probe_devices_leaves_group_access_unknown_when_the_group_list_is_untrusted() {
+        use crate::hardware_root::{HOST_ROOT_TEST_LOCK, TEST_HOST_ROOT_ENV};
+        use crate::test_env::RestoredEnvVar;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().expect("create host root");
+        std::fs::create_dir_all(root.path().join("dev")).expect("create /dev");
+        let node = root.path().join("dev/kfd");
+        std::fs::write(&node, "").expect("plant /dev/kfd");
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o660))
+            .expect("set the mode");
+        let stat = std::process::Command::new("stat")
+            .args(["-c", crate::fix::DEVICE_STAT_FORMAT])
+            .arg(&node)
+            .output()
+            .expect("run stat");
+        let (_, _, group) =
+            crate::fix::parse_device_stat(&String::from_utf8_lossy(&stat.stdout)).expect("stat");
+
+        let _guard = HOST_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _root = RestoredEnvVar::set(TEST_HOST_ROOT_ENV, root.path());
+        let user_can_write = |list: GroupList| {
+            let mut e = Examination {
+                user_name: "nobody-like-the-owner".to_owned(),
+                user_groups: vec![group.clone()],
+                ..Examination::default()
+            };
+            probe_devices(&mut e, list);
+            e.kfd.expect("kfd is recorded").user_can_write
+        };
+
+        assert_eq!(user_can_write(GroupList::Trusted), Some(true));
+        assert_eq!(user_can_write(GroupList::Untrusted), None);
     }
 }

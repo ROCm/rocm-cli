@@ -4532,6 +4532,166 @@ async fn assert_no_package_and_nothing_said_about_the_query(world: &mut E2eWorld
     }
 }
 
+// ── Reads that a hung program used to turn into something untrue ──
+
+/// A program that hangs, whatever it is asked.
+const HANGS: &str = "#!/bin/sh\nexec sleep 120\n";
+
+/// A `uname` that prints half a build line and hangs when asked for the version
+/// (`-v`), and is the runner's own `uname`, at the absolute path found on its
+/// `PATH`, otherwise: the machine's release is read by a separate `uname -r`, which
+/// must still be answered.
+fn uname_that_stops_half_way_through_the_build_line() -> String {
+    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("uname"))
+        .find(|candidate| candidate.is_file())
+        .expect("the runner has a `uname` on its PATH");
+    e2e_cucumber::stand_in_uname::hung_version_uname_script(&real)
+}
+
+/// The timed inspection of the scenarios that hang one probe (`examine-125` to
+/// `examine-127`). It waits off the executor, as `examine-123`'s step does, so a
+/// 3 to 9 s wait does not stop the scenarios running beside it, and the budgets
+/// of their Then steps are [`RPM_INSPECTION_BUDGET`], which a loaded runner has
+/// room in. The older scenarios that time an inspection keep the blocking step
+/// above, whose 15 s budgets assume an uncontended run. The wait itself is
+/// `examine-123`'s step function, called, not copied.
+#[when(
+    "the user inspects that machine in machine-readable form, without holding up the other scenarios, and the time it takes is measured"
+)]
+async fn user_times_an_inspection_that_hangs_one_probe(world: &mut E2eWorld) {
+    user_times_an_inspection_that_waits_out_the_package_query_limit(world).await;
+}
+/// A simulated Ubuntu-like host root with one GPU, and each `(name, script)` as
+/// a program first on `PATH`.
+fn plant_machine_with_a_gpu_and_programs(world: &mut E2eWorld, programs: &[(&str, &str)]) {
+    plant_os_release(world, "ID=ubuntu\nVERSION_ID=\"24.04\"\n");
+    plant_gpu_fixtures(world);
+    put_fake_executables_on_path(world, programs);
+}
+
+#[given("a Linux machine with an AMD GPU whose group listing command never answers")]
+async fn machine_whose_id_never_answers(world: &mut E2eWorld) {
+    plant_machine_with_a_gpu_and_programs(world, &[("id", HANGS)]);
+}
+
+#[given(
+    "a Linux machine with an AMD GPU whose dpkg never answers when asked about the ROCm runtime package"
+)]
+async fn machine_whose_dpkg_never_answers(world: &mut E2eWorld) {
+    // The `rpm` is stubbed too: the query asks it after `dpkg`, and a runner whose
+    // own `rpm` has the package would answer `dnf` and clear the `dpkg` timeout.
+    plant_machine_with_a_gpu_and_programs(
+        world,
+        &[("dpkg", HANGS), ("rpm", RPM_WITHOUT_ROCM_CORE)],
+    );
+}
+
+#[given(
+    "a Linux machine whose uname prints half the kernel build line and never finishes when asked for it"
+)]
+async fn machine_whose_uname_stops_half_way_through_the_build_line(world: &mut E2eWorld) {
+    plant_os_release(world, "ID=ubuntu\nVERSION_ID=\"24.04\"\n");
+    let uname = uname_that_stops_half_way_through_the_build_line();
+    put_fake_executables_on_path(world, &[("uname", &uname)]);
+}
+
+#[then("the inspection succeeds without waiting for the group listing to answer")]
+async fn assert_the_inspection_did_not_wait_for_id(world: &mut E2eWorld) {
+    assert_inspection_succeeded_within(
+        world,
+        RPM_INSPECTION_BUDGET,
+        "it did not stop `id` at the probe's own limit, which is well inside the stand-in's \
+         120s sleep",
+    );
+}
+
+#[then("the inspection succeeds without waiting for dpkg to answer")]
+async fn assert_the_inspection_did_not_wait_for_dpkg(world: &mut E2eWorld) {
+    // The same budget as the `rpm` scenarios, for the same reason.
+    assert_inspection_succeeded_within(
+        world,
+        RPM_INSPECTION_BUDGET,
+        "it did not stop `dpkg` at the probe's own limit, which is well inside the stand-in's \
+         120s sleep",
+    );
+}
+
+#[then("the inspection succeeds without waiting for uname to finish")]
+async fn assert_the_inspection_did_not_wait_for_uname(world: &mut E2eWorld) {
+    assert_inspection_succeeded_within(
+        world,
+        RPM_INSPECTION_BUDGET,
+        "it did not stop `uname` at the probe's own limit, which is well inside the stand-in's \
+         120s sleep",
+    );
+}
+
+/// The `notes` or `probe_failures` entries of the report that start with `program`.
+fn entries_from(json: &serde_json::Value, key: &str, program: &str) -> Vec<String> {
+    json.get(key)
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or_else(|| panic!("`examine --json` has no `{key}` array:\n{json:#}"))
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|entry| entry.starts_with(program))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[then(
+    "the inspection says the group lookup timed out and does not say the user is outside the render or video group"
+)]
+async fn assert_the_group_lookup_timeout_is_said_and_no_group_is_denied(world: &mut E2eWorld) {
+    let json = parsed_json(world);
+    for field in ["in_render_group", "in_video_group"] {
+        assert!(
+            json.get(field).is_some_and(serde_json::Value::is_null),
+            "`{field}` should be unknown (null), not a claim about the user:\n{json:#}"
+        );
+    }
+    let notes = entries_from(&json, "notes", "id ");
+    assert_eq!(notes.len(), 1, "the notes about `id`: {notes:?}\n{json:#}");
+    assert_eq!(
+        notes[0],
+        "id timed out after 3 s; the user's groups were not read, so group membership and access to device nodes the user does not own are not known"
+    );
+}
+
+#[then(
+    "the inspection reports that the package query timed out and could not check whether the ROCm runtime package is installed"
+)]
+async fn assert_the_dpkg_timeout_is_reported(world: &mut E2eWorld) {
+    let json = parsed_json(world);
+    let failures = entries_from(&json, "probe_failures", "dpkg");
+    assert_eq!(
+        failures.len(),
+        1,
+        "the dpkg failures: {failures:?}\n{json:#}"
+    );
+    assert!(
+        failures[0].starts_with("dpkg timed out after 8 s; whether rocm-hip-runtime is installed")
+            && failures[0].ends_with("so the install method may be misreported"),
+        "{failures:?}"
+    );
+}
+
+#[then("the inspection reports no kernel build line and says it was not read")]
+async fn assert_no_part_of_the_build_line_is_reported(world: &mut E2eWorld) {
+    let json = parsed_json(world);
+    assert_eq!(
+        inspection_str(&json, "/os_version"),
+        "",
+        "half a build line was kept:\n{json:#}"
+    );
+    let notes = entries_from(&json, "notes", "uname");
+    assert_eq!(
+        notes,
+        ["uname timed out after 5 s; the kernel build version was not read"],
+        "{json:#}"
+    );
+}
+
 // ── Each GPU keeps the runtime's reading of itself, not another GPU's ──
 
 /// The two GPUs `examine-55` plants: `(PCI address, KFD location_id, KFD

@@ -6,8 +6,9 @@
 //! which live repository files configure it.
 
 use super::Examination;
-use crate::distro_sdk::{DISTRO_PACKAGE_METHOD, DistroSdk, DistroSdkSearch, RpmQueryProblem};
-use crate::probe_exec::{MEDIUM, run, which};
+use crate::command_capture::CommandCapture;
+use crate::distro_sdk::{DISTRO_PACKAGE_METHOD, DistroSdk, DistroSdkSearch, PackageQueryProblem};
+use crate::probe_exec::{MEDIUM, ended_phrase, run, which};
 use crate::rocm_install::RocmInstall;
 use std::path::Path;
 
@@ -113,12 +114,32 @@ pub(super) fn probe_rocm_install(e: &mut Examination) {
     // Shared with the human `rocm examine` report and the fix-6 PATH runner so
     // all three agree on which install is the active one. Handles versioned
     // roots (`/opt/rocm-6.4.1`) as well as the conventional `/opt/rocm`.
-    probe_rocm_install_from(
+    probe_rocm_install_asking(
         e,
         crate::discover_rocm_installs().into_iter().next(),
         crate::distro_sdk::detect_distro_sdk(),
-        installed_runtime_package_method,
+        installed_runtime_package_query,
     );
+}
+
+/// [`probe_rocm_install`] with the runtime-package query supplied, and what it
+/// could not answer recorded. The query is asked only when no repository marker
+/// decided the install method, so a host that has one has nothing to say here.
+fn probe_rocm_install_asking(
+    e: &mut Examination,
+    install: Option<RocmInstall>,
+    distro_sdk: DistroSdkSearch,
+    ask: impl FnOnce() -> RuntimePackageQuery,
+) {
+    let mut problems = Vec::new();
+    probe_rocm_install_from(e, install, distro_sdk, || {
+        let query = ask();
+        problems = query.problems;
+        query.method
+    });
+    for problem in problems {
+        record_package_query_problem(e, Some(problem));
+    }
 }
 
 /// The probe's decisions over what the host reported, so a test can supply every
@@ -136,38 +157,112 @@ fn probe_rocm_install_from(
     record_install_method(e, distro_sdk, runtime_package_method);
 }
 
-/// Says in the examination when the `rpm` question did not get a whole answer.
+/// Says in the examination when a package-manager question did not get a whole
+/// answer.
 ///
 /// A run that ended without answering is a `probe_failures` entry: the SDK reads
 /// as absent (`distro_sdk_installed` false, and with no root and no repository
 /// marker `rocm_install_method` `none` and no ROCm release in the report) when it
 /// may be there, which is what an entry exists to say. It grades the examination
 /// `degraded` once an AMD GPU is found ([`Examination::compute_status`]), as the
-/// Linux `lspci` and `rocminfo` entries do. A short answer is a note: what `rpm`
-/// printed is used, so the host is not known to be misreported.
-fn record_package_query_problem(e: &mut Examination, problem: Option<RpmQueryProblem>) {
+/// Linux `lspci` and `rocminfo` entries do. A short answer is a note: what the
+/// package manager printed is used, so the host is not known to be misreported.
+fn record_package_query_problem(e: &mut Examination, problem: Option<PackageQueryProblem>) {
     match problem {
-        Some(RpmQueryProblem::Unanswered(entry)) => e.probe_failures.push(entry),
-        Some(RpmQueryProblem::MayBeShort(note)) => e.notes.push(note),
+        Some(PackageQueryProblem::Unanswered(entry)) => e.probe_failures.push(entry),
+        Some(PackageQueryProblem::MayBeShort(note)) => e.notes.push(note),
         None => {}
     }
 }
 
-/// `apt` or `dnf` when the package manager reports `rocm-hip-runtime` installed.
-fn installed_runtime_package_method() -> Option<&'static str> {
-    if which("dpkg") {
-        let capture = run("dpkg", &["-l", "rocm-hip-runtime"], MEDIUM);
-        if capture.succeeded() && capture.stdout.contains("rocm-hip-runtime") {
-            return Some("apt");
+/// The package the runtime-package query asks about.
+const RUNTIME_PACKAGE: &str = "rocm-hip-runtime";
+
+/// What asking the package managers whether `rocm-hip-runtime` is installed came
+/// back with.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RuntimePackageQuery {
+    /// `apt` or `dnf` when a package manager reports the package installed.
+    method: Option<&'static str>,
+    /// Why a package manager that was asked did not give a whole answer, when no
+    /// method was found: the install method then reads as that of a host with no
+    /// package, which it may not be. Empty when a method was found, and when each
+    /// manager answered or is not there. The type is shared with the distribution-SDK
+    /// query, which reports the same kind of problem for `rpm`.
+    problems: Vec<PackageQueryProblem>,
+}
+
+fn installed_runtime_package_query() -> RuntimePackageQuery {
+    installed_runtime_package_query_with("dpkg", "rpm", MEDIUM)
+}
+
+/// [`installed_runtime_package_query`] with the two programs and their limit
+/// passed in, so a test runs stand-in programs and a limit it can wait out.
+///
+/// `dpkg` is asked first and `rpm` only when `dpkg` did not find the package.
+fn installed_runtime_package_query_with(
+    dpkg: &str,
+    rpm: &str,
+    timeout: std::time::Duration,
+) -> RuntimePackageQuery {
+    let mut problems = Vec::new();
+    for (manager, program, args, method) in [
+        ("dpkg", dpkg, ["-l", RUNTIME_PACKAGE], "apt"),
+        ("rpm", rpm, ["-q", RUNTIME_PACKAGE], "dnf"),
+    ] {
+        if !which(program) {
+            continue;
+        }
+        let capture = run(program, &args, timeout);
+        match runtime_package_listed(manager, &capture, timeout) {
+            Ok(true) => {
+                return RuntimePackageQuery {
+                    method: Some(method),
+                    problems: Vec::new(),
+                };
+            }
+            Ok(false) => {}
+            Err(problem) => problems.push(problem),
         }
     }
-    if which("rpm") {
-        let capture = run("rpm", &["-q", "rocm-hip-runtime"], MEDIUM);
-        if capture.succeeded() && capture.stdout.contains("rocm-hip-runtime") {
-            return Some("dnf");
-        }
+    RuntimePackageQuery {
+        method: None,
+        problems,
     }
-    None
+}
+
+/// Whether one finished run of a package manager lists the runtime package, or
+/// why its answer cannot be taken as "not installed".
+///
+/// A run that exited non-zero, or that could not be started, is "not installed",
+/// as it has always read: `rpm -q` exits `1` for a package it does not have and
+/// `dpkg -l` for one it has never heard of, and whether other codes tell an absent
+/// package from an error of the tool's own was not checked. A run that ended
+/// without an answer, or exited `0` with output still arriving and no sign of the
+/// package in what did arrive, is a problem: the row that would name the package
+/// is the last line `dpkg -l` prints.
+fn runtime_package_listed(
+    manager: &str,
+    capture: &CommandCapture,
+    timeout: std::time::Duration,
+) -> Result<bool, PackageQueryProblem> {
+    if capture.succeeded() && capture.stdout.contains(RUNTIME_PACKAGE) {
+        return Ok(true);
+    }
+    if capture.outcome.ended_without_an_answer() {
+        return Err(PackageQueryProblem::Unanswered(format!(
+            "{}; whether {RUNTIME_PACKAGE} is installed could not be checked, so the install \
+             method may be misreported",
+            ended_phrase(manager, capture.outcome, timeout)
+        )));
+    }
+    match capture.incomplete_output_note() {
+        Some(why) => Err(PackageQueryProblem::MayBeShort(format!(
+            "{manager} output may be incomplete ({why}); whether {RUNTIME_PACKAGE} is \
+             installed may be misread"
+        ))),
+        None => Ok(false),
+    }
 }
 
 /// Fills the ROCm root and version, and returns whether the distribution's SDK is
@@ -497,7 +592,7 @@ mod tests {
         let mut e = linux_host_with_an_amd_gpu();
         let search = DistroSdkSearch {
             sdk: None,
-            query_problem: Some(RpmQueryProblem::Unanswered(TIMED_OUT.to_owned())),
+            query_problem: Some(PackageQueryProblem::Unanswered(TIMED_OUT.to_owned())),
         };
 
         probe_rocm_install_from(&mut e, None, search, || None);
@@ -515,7 +610,7 @@ mod tests {
         let mut e = linux_host_with_an_amd_gpu();
         let search = DistroSdkSearch {
             sdk: Some(package(Some("7.1.1"))),
-            query_problem: Some(RpmQueryProblem::MayBeShort(MAY_BE_SHORT.to_owned())),
+            query_problem: Some(PackageQueryProblem::MayBeShort(MAY_BE_SHORT.to_owned())),
         };
 
         probe_rocm_install_from(&mut e, None, search, || None);
@@ -707,5 +802,320 @@ mod tests {
         assert!(
             repo_native_method_from_markers(&["/etc/apt/sources.list.d/some-other.list"]).is_none()
         );
+    }
+}
+
+/// What the runtime-package query makes of each way `dpkg -l` and `rpm -q` can
+/// end, run through the real executor against stand-in programs.
+#[cfg(test)]
+// Stand-in programs are shell scripts: a Unix test.
+#[cfg(unix)]
+mod runtime_package_outcome_tests {
+    use super::*;
+    use crate::test_support::{Ending, plant_stand_in as plant};
+    use std::time::Duration;
+
+    const LIMIT: Duration = Duration::from_secs(1);
+    const DPKG_ROW: &str = "ii  rocm-hip-runtime  7.1.1-1  amd64  ROCm HIP runtime";
+    const RPM_ROW: &str = "rocm-hip-runtime-7.1.1-1.x86_64";
+    const THE_CONSEQUENCE: &str = "whether rocm-hip-runtime is installed could not be checked, so the install method may be misreported";
+
+    /// What `dpkg` ending as `ending` having printed `text` gives, with no `rpm`.
+    fn through_dpkg(ending: &Ending, text: &str) -> RuntimePackageQuery {
+        let (_dpkg_dir, dpkg) = plant(ending, text);
+        let (_rpm_dir, rpm) = plant(&Ending::Missing, "");
+        installed_runtime_package_query_with(&dpkg, &rpm, LIMIT)
+    }
+
+    /// What `rpm` ending as `ending` having printed `text` gives, with no `dpkg`.
+    fn through_rpm(ending: &Ending, text: &str) -> RuntimePackageQuery {
+        let (_dpkg_dir, dpkg) = plant(&Ending::Missing, "");
+        let (_rpm_dir, rpm) = plant(ending, text);
+        installed_runtime_package_query_with(&dpkg, &rpm, LIMIT)
+    }
+
+    fn found(method: &'static str) -> RuntimePackageQuery {
+        RuntimePackageQuery {
+            method: Some(method),
+            problems: Vec::new(),
+        }
+    }
+
+    fn unanswered(why: &str) -> RuntimePackageQuery {
+        RuntimePackageQuery {
+            method: None,
+            problems: vec![PackageQueryProblem::Unanswered(format!(
+                "{why}; {THE_CONSEQUENCE}"
+            ))],
+        }
+    }
+
+    #[test]
+    fn neither_package_manager_being_there_reads_as_not_installed_and_says_nothing() {
+        let (_dpkg_dir, dpkg) = plant(&Ending::Missing, "");
+        let (_rpm_dir, rpm) = plant(&Ending::Missing, "");
+        assert_eq!(
+            installed_runtime_package_query_with(&dpkg, &rpm, LIMIT),
+            RuntimePackageQuery::default()
+        );
+    }
+
+    #[test]
+    fn a_package_manager_that_lists_the_package_gives_its_method() {
+        assert_eq!(
+            through_dpkg(&Ending::PrintsThenExits(0), DPKG_ROW),
+            found("apt")
+        );
+        assert_eq!(
+            through_rpm(&Ending::PrintsThenExits(0), RPM_ROW),
+            found("dnf")
+        );
+    }
+
+    #[test]
+    fn a_package_manager_that_does_not_have_the_package_reads_as_not_installed_and_says_nothing() {
+        // `rpm -q` of an absent package prints this and exits 1; `dpkg -l` of one
+        // it has never heard of exits 1 too.
+        let none = RuntimePackageQuery::default();
+        assert_eq!(
+            through_rpm(
+                &Ending::PrintsThenExits(1),
+                "package rocm-hip-runtime is not installed"
+            ),
+            none
+        );
+        assert_eq!(through_dpkg(&Ending::PrintsThenExits(1), ""), none);
+        assert_eq!(through_dpkg(&Ending::PrintsThenExits(3), DPKG_ROW), none);
+    }
+
+    #[test]
+    fn a_package_manager_that_times_out_is_a_problem_and_not_a_package_manager_without_the_package()
+    {
+        assert_eq!(
+            through_dpkg(&Ending::PrintsThenHangs, DPKG_ROW),
+            unanswered("dpkg timed out after 1 s")
+        );
+        assert_eq!(
+            through_rpm(&Ending::PrintsThenHangs, RPM_ROW),
+            unanswered("rpm timed out after 1 s")
+        );
+    }
+
+    #[test]
+    fn a_package_manager_killed_by_a_signal_is_a_problem() {
+        assert_eq!(
+            through_dpkg(&Ending::Killed, DPKG_ROW),
+            unanswered("dpkg was killed by a signal")
+        );
+    }
+
+    #[test]
+    fn a_package_manager_that_exits_zero_with_a_writer_left_behind_gives_what_arrived() {
+        assert_eq!(
+            through_dpkg(&Ending::PrintsThenExitsLeavingAWriter, DPKG_ROW),
+            found("apt")
+        );
+    }
+
+    /// Nothing of the package's row arrived and the run was cut short: the row may
+    /// have been the part that was lost.
+    #[test]
+    fn a_short_answer_that_does_not_name_the_package_is_a_note() {
+        let query = through_dpkg(&Ending::PrintsThenExitsLeavingAWriter, "");
+        assert_eq!(query.method, None);
+        let [PackageQueryProblem::MayBeShort(note)] = &query.problems[..] else {
+            panic!("expected one note, got {:?}", query.problems);
+        };
+        assert!(
+            note.starts_with("dpkg output may be incomplete (")
+                && note.contains("still arriving")
+                && note.ends_with("whether rocm-hip-runtime is installed may be misread"),
+            "{note}"
+        );
+    }
+
+    /// `dpkg` is asked first and `rpm` only when `dpkg` did not find the package: a
+    /// host whose `rpm` has it is told as much, and the hung `dpkg` is not a
+    /// problem for a method that was found.
+    #[test]
+    fn a_method_that_is_found_after_a_hung_package_manager_says_nothing_of_the_hang() {
+        let (_dpkg_dir, dpkg) = plant(&Ending::PrintsThenHangs, DPKG_ROW);
+        let (_rpm_dir, rpm) = plant(&Ending::PrintsThenExits(0), RPM_ROW);
+        assert_eq!(
+            installed_runtime_package_query_with(&dpkg, &rpm, LIMIT),
+            found("dnf")
+        );
+    }
+
+    #[test]
+    fn each_package_manager_that_did_not_answer_is_named_when_neither_found_the_package() {
+        let (_dpkg_dir, dpkg) = plant(&Ending::PrintsThenHangs, DPKG_ROW);
+        let (_rpm_dir, rpm) = plant(&Ending::Killed, "");
+        let query = installed_runtime_package_query_with(&dpkg, &rpm, LIMIT);
+        assert_eq!(query.method, None);
+        assert_eq!(
+            query.problems,
+            [
+                PackageQueryProblem::Unanswered(format!(
+                    "dpkg timed out after 1 s; {THE_CONSEQUENCE}"
+                )),
+                PackageQueryProblem::Unanswered(format!(
+                    "rpm was killed by a signal; {THE_CONSEQUENCE}"
+                )),
+            ]
+        );
+    }
+}
+
+/// What the runtime-package read makes of the endings the executor cannot be made
+/// to produce on demand, on a hand-built run, and what the probe records of a
+/// query's problems.
+#[cfg(test)]
+mod runtime_package_ending_tests {
+    use super::*;
+    use crate::command_capture::CommandOutcome;
+    use crate::test_support::scripted_capture;
+    use std::io::ErrorKind;
+    use std::time::Duration;
+
+    const LIMIT: Duration = Duration::from_secs(1);
+
+    fn listed(outcome: CommandOutcome, stdout: &str) -> Result<bool, PackageQueryProblem> {
+        runtime_package_listed(
+            "dpkg",
+            &scripted_capture(&["dpkg"], outcome, stdout, "", None),
+            LIMIT,
+        )
+    }
+
+    #[test]
+    fn a_failed_wait_is_a_problem_in_its_own_words() {
+        assert_eq!(
+            listed(CommandOutcome::WaitFailed, ""),
+            Err(PackageQueryProblem::Unanswered(
+                "dpkg could not be waited for; whether rocm-hip-runtime is installed could not be checked, so the install method may be misreported"
+                    .to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_program_that_could_not_be_started_or_exited_with_a_code_is_not_a_problem() {
+        for outcome in [
+            CommandOutcome::NotFound,
+            CommandOutcome::SpawnFailed(ErrorKind::PermissionDenied),
+            CommandOutcome::Exited(1),
+            CommandOutcome::Exited(124),
+        ] {
+            assert_eq!(listed(outcome, ""), Ok(false), "{outcome:?}");
+        }
+    }
+
+    /// A package manager's answer that names the package but did not exit `0` is not
+    /// one that has it.
+    #[test]
+    fn a_listing_of_the_package_from_a_run_that_did_not_exit_zero_is_not_installed() {
+        assert_eq!(
+            listed(CommandOutcome::Exited(1), "rocm-hip-runtime"),
+            Ok(false)
+        );
+    }
+}
+
+/// What the probe records of a runtime-package query's problems, for a simulated
+/// host root, so the repository markers of the machine running the test cannot
+/// decide the install method before the query is asked.
+#[cfg(test)]
+#[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
+mod runtime_package_recording_tests {
+    use super::*;
+    use crate::hardware_root::{HOST_ROOT_TEST_LOCK, TEST_HOST_ROOT_ENV};
+    use crate::test_env::RestoredEnvVar;
+
+    const ENTRY: &str = "dpkg timed out after 8 s; whether rocm-hip-runtime is installed could not be checked, so the install method may be misreported";
+    const NOTE: &str = "rpm output may be incomplete (output was still arriving when the wait ended); whether rocm-hip-runtime is installed may be misread";
+
+    /// What the probe records on a Linux host with an AMD GPU and a simulated root
+    /// (with an AMD repository file when `amd_repository`) when the query answers
+    /// `query`, and whether the query was asked.
+    fn probe(query: RuntimePackageQuery, amd_repository: bool) -> (Examination, bool) {
+        let root = tempfile::tempdir().expect("create host root");
+        if amd_repository {
+            let apt = root.path().join("etc/apt/sources.list.d");
+            std::fs::create_dir_all(&apt).expect("create apt dir");
+            std::fs::write(apt.join("amdgpu.list"), "deb https://repo.amd.com/\n")
+                .expect("write the AMD driver repository");
+        }
+        let mut e = Examination {
+            os_family: "linux".to_owned(),
+            has_amd_gpu: true,
+            ..Examination::default()
+        };
+        let mut asked = false;
+        let _guard = HOST_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _root = RestoredEnvVar::set(TEST_HOST_ROOT_ENV, root.path());
+        probe_rocm_install_asking(&mut e, None, DistroSdkSearch::default(), || {
+            asked = true;
+            query
+        });
+        (e, asked)
+    }
+
+    /// An unanswered query is a failure (the install method may be misreported, so
+    /// an AMD host is `degraded`) and a short one is a note.
+    #[test]
+    fn the_probe_records_what_the_runtime_package_query_could_not_answer() {
+        let (e, asked) = probe(
+            RuntimePackageQuery {
+                method: None,
+                problems: vec![
+                    PackageQueryProblem::Unanswered(ENTRY.to_owned()),
+                    PackageQueryProblem::MayBeShort(NOTE.to_owned()),
+                ],
+            },
+            false,
+        );
+
+        assert!(asked);
+        assert_eq!(e.probe_failures, [ENTRY]);
+        assert_eq!(e.notes, [NOTE]);
+        assert_eq!(e.compute_status(), "degraded");
+    }
+
+    #[test]
+    fn a_query_with_nothing_to_say_records_nothing() {
+        let (e, asked) = probe(
+            RuntimePackageQuery {
+                method: Some("apt"),
+                problems: Vec::new(),
+            },
+            false,
+        );
+
+        assert!(asked);
+        assert_eq!(e.rocm_install_method, "apt");
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+        assert_eq!(e.compute_status(), "ok");
+    }
+
+    /// An AMD repository marker decides the install method before the package
+    /// managers are asked, so a host that has one is not asked and has nothing to
+    /// say about them.
+    #[test]
+    fn a_host_with_a_repository_marker_is_not_asked_and_records_nothing() {
+        let (e, asked) = probe(
+            RuntimePackageQuery {
+                method: None,
+                problems: vec![PackageQueryProblem::Unanswered(ENTRY.to_owned())],
+            },
+            true,
+        );
+
+        assert!(!asked);
+        assert_eq!(e.rocm_install_method, "repo-native");
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
     }
 }

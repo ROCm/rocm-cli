@@ -823,8 +823,8 @@ impl Examination {
             probe_gpus_after_lspci(&mut e, GpuProbeSources::host(&kfd_nodes));
             summarise_gpu_categories(&mut e);
             probe_modules(&mut e);
-            probe_user(&mut e);
-            probe_devices(&mut e);
+            let groups = probe_user(&mut e);
+            probe_devices(&mut e, groups);
             probe_device_groups(&mut e);
             probe_secure_boot(&mut e);
             probe_rocm_install(&mut e);
@@ -1269,7 +1269,7 @@ mod tests {
 
             let gpu_nodes = crate::host_gpu::linux::linux_kfd_gpu_node_count();
             let gfx_target = crate::host_gpu::linux::detect_linux_kfd_gfx_target();
-            let kfd = linux_driver::stat_device("/dev/kfd", "nobody", &[]);
+            let kfd = linux_driver::stat_device("/dev/kfd", "nobody", Some(&[]));
             let wsl = crate::is_wsl_host();
             let mut podman = Examination::default();
             probe_container(&mut podman);

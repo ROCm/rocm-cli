@@ -37,7 +37,7 @@
 //! summary, which has none, reads only the SDK found. A package `rpm` does not have
 //! is not a problem of that kind; a run that ended without saying is.
 
-use crate::command_capture::{CommandCapture, CommandOutcome};
+use crate::command_capture::CommandCapture;
 use crate::probe_exec::{MEDIUM, ended_phrase, run, which};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -94,19 +94,19 @@ pub(crate) struct DistroSdkSearch {
     /// (`rpm_answer_from` decides). Not set for a host with no `rpm`, a package
     /// `rpm` does not have, any other non-zero exit, or a program that could not be
     /// started.
-    pub(crate) query_problem: Option<RpmQueryProblem>,
+    pub(crate) query_problem: Option<PackageQueryProblem>,
 }
 
-/// How an `rpm` run that was asked about the ROCm Core package fell short, in the
-/// words the examination records.
+/// How a package-manager run (`rpm` or `dpkg`) that was asked whether a package is
+/// installed fell short, in the words the examination records.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RpmQueryProblem {
-    /// `rpm` ended without saying whether the package is installed: it timed out,
-    /// could not be waited for, or was killed by a signal. An SDK that is there
-    /// reads as absent.
+pub(crate) enum PackageQueryProblem {
+    /// The package manager ended without saying whether the package is installed:
+    /// it timed out, could not be waited for, or was killed by a signal. A package
+    /// that is there reads as absent.
     Unanswered(String),
-    /// `rpm` exited `0` while output was still arriving or a pipe failed to read.
-    /// What it printed is used, and the answer may be short.
+    /// The package manager exited `0` while output was still arriving or a pipe
+    /// failed to read. What it printed is used, and the answer may be short.
     MayBeShort(String),
 }
 
@@ -118,7 +118,7 @@ pub(crate) struct RpmAnswer {
     output: Option<String>,
     /// How the run fell short, `None` when it gave an answer or the host has no
     /// `rpm`.
-    problem: Option<RpmQueryProblem>,
+    problem: Option<PackageQueryProblem>,
 }
 
 // Only the tests that plant a simulated host root build one by hand, and every one
@@ -209,7 +209,7 @@ fn query_rpm_with(program: &str, timeout: Duration) -> RpmAnswer {
 fn rpm_answer_from(capture: CommandCapture, timeout: Duration) -> RpmAnswer {
     if capture.succeeded() {
         let problem = capture.incomplete_output_note().map(|why| {
-            RpmQueryProblem::MayBeShort(format!(
+            PackageQueryProblem::MayBeShort(format!(
                 "rpm output may be incomplete ({why}); \
                  the answer about the distribution's ROCm Core package may be incomplete"
             ))
@@ -219,10 +219,8 @@ fn rpm_answer_from(capture: CommandCapture, timeout: Duration) -> RpmAnswer {
             problem,
         };
     }
-    let unanswered =
-        capture.outcome.ran_out_of_time() || matches!(capture.outcome, CommandOutcome::Signaled(_));
-    let problem = unanswered.then(|| {
-        RpmQueryProblem::Unanswered(format!(
+    let problem = capture.outcome.ended_without_an_answer().then(|| {
+        PackageQueryProblem::Unanswered(format!(
             "{}; the distribution's ROCm Core package could not be checked",
             ended_phrase("rpm", capture.outcome, timeout)
         ))
@@ -538,6 +536,7 @@ mod tests {
 #[cfg(unix)]
 mod rpm_query_outcome_tests {
     use super::*;
+    use crate::command_capture::CommandOutcome;
     use crate::test_support::{Ending, plant_stand_in as plant};
 
     const ANSWER: &str = "rocm-core 7.1.1 Fedora Project";
@@ -578,7 +577,7 @@ mod rpm_query_outcome_tests {
         assert_eq!(answer.output, None);
         assert_eq!(
             answer.problem,
-            Some(RpmQueryProblem::Unanswered(
+            Some(PackageQueryProblem::Unanswered(
                 "rpm timed out after 1 s; the distribution's ROCm Core package could not be checked"
                     .to_owned()
             ))
@@ -591,7 +590,7 @@ mod rpm_query_outcome_tests {
         assert_eq!(answer.output, None);
         assert_eq!(
             answer.problem,
-            Some(RpmQueryProblem::Unanswered(
+            Some(PackageQueryProblem::Unanswered(
                 "rpm was killed by a signal; the distribution's ROCm Core package could not be checked"
                     .to_owned()
             ))
@@ -607,7 +606,7 @@ mod rpm_query_outcome_tests {
         assert_eq!(answer.output, None);
         assert_eq!(
             answer.problem,
-            Some(RpmQueryProblem::Unanswered(
+            Some(PackageQueryProblem::Unanswered(
                 "rpm could not be waited for; the distribution's ROCm Core package could not be checked"
                     .to_owned()
             ))
@@ -641,7 +640,7 @@ mod rpm_query_outcome_tests {
             answer.output.as_deref(),
             Some("rocm-core 7.1.1 Fedora Project\n")
         );
-        let Some(RpmQueryProblem::MayBeShort(note)) = answer.problem else {
+        let Some(PackageQueryProblem::MayBeShort(note)) = answer.problem else {
             panic!("expected a note, got {:?}", answer.problem);
         };
         assert!(
@@ -674,7 +673,7 @@ mod rpm_query_outcome_tests {
 
         assert_eq!(search.sdk, None);
         assert!(
-            matches!(&search.query_problem, Some(RpmQueryProblem::Unanswered(why)) if why.starts_with("rpm timed out after 1 s")),
+            matches!(&search.query_problem, Some(PackageQueryProblem::Unanswered(why)) if why.starts_with("rpm timed out after 1 s")),
             "{:?}",
             search.query_problem
         );
