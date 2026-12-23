@@ -112,11 +112,7 @@ pub(crate) enum PlannedAs {
 
 impl PlannedAs {
     /// A non-directory entry as it is now, with its folder resolved.
-    pub(crate) fn non_dir(
-        path: &Path,
-        metadata: &fs::Metadata,
-        canonicalize: Canonicalize<'_>,
-    ) -> Self {
+    fn non_dir(path: &Path, metadata: &fs::Metadata, canonicalize: Canonicalize<'_>) -> Self {
         let parent = path
             .parent()
             .map(|parent| {
@@ -247,7 +243,7 @@ pub(crate) struct UninstallPlan {
 
 /// What the review says an entry holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EntrySize {
+enum EntrySize {
     /// The total below the entry; a floor when part of it could not be read.
     Measured(Measurement),
     /// The entry is a link. Removal unlinks it and never follows it
@@ -464,7 +460,7 @@ impl UninstallPlan {
     /// the setting each one came from, which moves it, and its `--keep-<kind>`
     /// flag, which is exactly what leaves it out of the plan — so the advice
     /// cannot name a flag that does not clear it.
-    pub(crate) fn refusal_advice(&self) -> Option<String> {
+    fn refusal_advice(&self) -> Option<String> {
         if self.refused.is_empty() {
             return None;
         }
@@ -504,11 +500,11 @@ impl UninstallPlan {
 
 /// How a planned root resolves: where it really is, for display and for the
 /// check made again right before removal.
-pub(crate) type Canonicalize<'a> = &'a dyn Fn(&Path) -> io::Result<PathBuf>;
+type Canonicalize<'a> = &'a dyn Fn(&Path) -> io::Result<PathBuf>;
 
 /// What `rocm uninstall` does with one config, data or cache root.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RootJudgment {
+enum RootJudgment {
     /// Remove it; `planned` is what it is now, to check again before removal.
     Remove { planned: PlannedAs },
     /// Refuse the whole uninstall. `shown` is the resolved location when it
@@ -528,7 +524,7 @@ pub(crate) enum RootJudgment {
 /// reached through a symlinked parent (`/home -> var/home`), or `/usr/lib`
 /// where `/lib -> usr/lib`, name a protected place without spelling it.
 /// A real directory outside the home folder must also carry the marker.
-pub(crate) fn judge_uninstall_root(
+fn judge_uninstall_root(
     path: &Path,
     metadata: &fs::Metadata,
     home: Option<&Path>,
@@ -711,7 +707,7 @@ pub(crate) fn build_uninstall_plan_for_home(
 
 /// [`build_uninstall_plan_for_home`] with the resolver passed in, so a test
 /// can make a root unresolvable.
-pub(crate) fn build_uninstall_plan_with(
+fn build_uninstall_plan_with(
     paths: &AppPaths,
     sources: &rocm_core::AppPathSources,
     options: &UninstallOptions,
@@ -996,7 +992,7 @@ pub(crate) fn render_uninstall_dry_run(paths: &AppPaths, args: &[String]) -> Res
     )
 }
 
-pub(crate) fn render_uninstall_dry_run_with(
+fn render_uninstall_dry_run_with(
     paths: &AppPaths,
     sources: &rocm_core::AppPathSources,
     args: &[String],

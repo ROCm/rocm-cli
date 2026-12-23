@@ -10,9 +10,8 @@
 //! lists, so a reorder is a visible change. The dispatch over `Command` is in
 //! `main.rs`.
 
-pub(crate) use crate::cli_args::{
-    DevicePolicyArg, DiagnoseEngineArg, FrameworkArg, InstallFormat, Provider, SandboxToolArg,
-};
+pub(crate) use crate::cli_args::{DevicePolicyArg, InstallFormat, Provider, SandboxToolArg};
+use crate::cli_args::{DiagnoseEngineArg, FrameworkArg};
 use crate::{bootstrap, chat, remote};
 use clap::{Parser, Subcommand};
 use rocm_core::DEFAULT_LOCAL_HOST;

@@ -575,7 +575,7 @@ const ROLLBACK_RUNTIME_MARKER: &str = "-";
 /// form is additive-only: fields may be added, but none is renamed, removed or
 /// given a new meaning (see `docs/json-output.md`).
 #[derive(Debug, Serialize)]
-pub(crate) struct RuntimesListing {
+struct RuntimesListing {
     /// `default_runtime_id` from the config, as configured; `null` when unset.
     /// Not necessarily the active runtime's `runtime_id`: an `active_runtime_key`
     /// that names a runtime takes precedence, and the id may differ in letter
@@ -801,10 +801,7 @@ impl Serialize for RuntimeUsability {
 
 /// Recover the runtime `rocm setup` created, load the registry, and compute
 /// everything `rocm runtimes list` reports, in either form.
-pub(crate) fn runtimes_listing(
-    paths: &AppPaths,
-    config: &RocmCliConfig,
-) -> Result<RuntimesListing> {
+fn runtimes_listing(paths: &AppPaths, config: &RocmCliConfig) -> Result<RuntimesListing> {
     recover_setup_runtime_registration(paths, config)?;
     let manifests = therock::load_runtime_manifests(paths)?;
     Ok(listing_from_manifests(

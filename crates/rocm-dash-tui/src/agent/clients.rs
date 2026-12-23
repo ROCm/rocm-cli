@@ -541,7 +541,7 @@ impl ChatGptAgentClient<reqwest::Client> {
     /// `HOME`/`USERPROFILE` swap on a host where only one of the two is ever
     /// set (every Linux CI runner). See
     /// `chatgpt_new_with_env_derives_token_dir_from_distinct_home_and_userprofile`.
-    pub(crate) fn new_with_env<F, L>(
+    fn new_with_env<F, L>(
         lookup: L,
         model: Option<String>,
         params: InferenceParams,

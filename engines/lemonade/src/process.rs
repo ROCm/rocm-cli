@@ -386,7 +386,7 @@ pub(crate) fn describe_exit_status(status: &std::process::ExitStatus) -> String 
 
 /// [`describe_exit_status`] for a code read without an `ExitStatus`, which is
 /// how Windows reports the exit of a process this one did not fork.
-pub(crate) fn describe_exit_code(code: i32) -> String {
+fn describe_exit_code(code: i32) -> String {
     format!("exit code {code} (0x{:08X})", code.cast_unsigned())
 }
 

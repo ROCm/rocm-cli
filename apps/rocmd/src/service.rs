@@ -54,7 +54,7 @@ fn request_engine_stop(paths: &AppPaths, record: &ManagedServiceRecord) -> Resul
 /// [`stop_managed_service_with`], with the engine `Stop` request supplied by the
 /// caller as well, so a test can see what was asked of the engine and make it
 /// fail.
-pub(crate) fn stop_managed_service_via(
+fn stop_managed_service_via(
     paths: &AppPaths,
     service_id: &str,
     terminate: impl Fn(&rocm_core::ProcessIdentity) -> rocm_core::TerminationOutcome,
