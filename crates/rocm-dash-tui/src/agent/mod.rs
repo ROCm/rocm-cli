@@ -23,8 +23,10 @@
 //! mutating tool never runs inside that loop: it posts its intent on the
 //! approval channel for the operator and the model is told it was surfaced.
 //!
-//! This file re-exports the submodules' public items, so the `crate::agent::*` paths
-//! that in-crate and cross-crate consumers use keep resolving.
+//! This file re-exports only what other modules and crates import through
+//! `crate::agent::*`: the chat clients and the three tool-name lists. The tool
+//! types and the snapshot JSON helpers stay in `tools` and `snapshot` and are
+//! reached from within this module.
 
 use async_trait::async_trait;
 
@@ -39,9 +41,6 @@ mod tools;
 
 pub use clients::{
     AnthropicAgentClient, ChatGptAgentClient, MockAgentClient, RigAgentClient, build_messages,
-};
-pub use snapshot::{
-    bench_summary_json, gpu_status_json, list_instances_json, tokens_per_watt_json,
 };
 pub use tools::{ROCM_MUTATING_TOOL_NAMES, ROCM_READ_TOOL_NAMES, TELEMETRY_TOOL_NAMES};
 

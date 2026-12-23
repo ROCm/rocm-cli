@@ -500,7 +500,7 @@ impl UninstallPlan {
 
 /// How a planned root resolves: where it really is, for display and for the
 /// check made again right before removal.
-pub(crate) type Canonicalize<'a> = &'a dyn Fn(&Path) -> io::Result<PathBuf>;
+type Canonicalize<'a> = &'a dyn Fn(&Path) -> io::Result<PathBuf>;
 
 /// What `rocm uninstall` does with one config, data or cache root.
 #[derive(Debug, Clone, PartialEq, Eq)]

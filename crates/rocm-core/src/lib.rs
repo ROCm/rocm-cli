@@ -219,14 +219,15 @@ pub use managed_runtime::{
 };
 use managed_runtime::{collect_sdk_library_paths, managed_therock_sdk_probe_candidates};
 pub use model_catalog::{
-    GfxSupport, MODEL_RECIPE_STALE_AFTER_MS, ModelArtifactCacheStatus, ModelRecipeArtifactRecord,
-    ModelRecipeArtifactSourcePolicyRecord, ModelRecipeEndpointRecord, ModelRecipeEngineRecord,
-    ModelRecipeIndexDocument, ModelRecipeRecord, ModelRecipeRegistry, ModelRecipeRegistrySource,
-    ModelRecipeUnsupportedCombinationRecord, builtin_model_recipe_registry, builtin_model_recipes,
-    engine_recipe_gfx_support, load_model_recipe_registry, model_artifact_cache_status,
-    model_catalog_platforms, model_recipe_featured, model_recipe_staleness_warning,
-    model_recipe_target_platform_label, model_recipe_targets_platform, platform_matches_gfx_family,
-    resolve_builtin_model_recipe, resolve_model_recipe, resolve_model_recipe_artifact,
+    GfxSupport, MODEL_RECIPE_STALE_AFTER_MS, ModelArtifactCacheStatus, ModelCatalogPlatform,
+    ModelRecipeArtifactRecord, ModelRecipeArtifactSourcePolicyRecord, ModelRecipeEndpointRecord,
+    ModelRecipeEngineRecord, ModelRecipeIndexDocument, ModelRecipeRecord, ModelRecipeRegistry,
+    ModelRecipeRegistrySource, ModelRecipeUnsupportedCombinationRecord,
+    builtin_model_recipe_registry, builtin_model_recipes, engine_recipe_gfx_support,
+    load_model_recipe_registry, model_artifact_cache_status, model_catalog_platforms,
+    model_recipe_featured, model_recipe_staleness_warning, model_recipe_target_platform_label,
+    model_recipe_targets_platform, platform_matches_gfx_family, resolve_builtin_model_recipe,
+    resolve_model_recipe, resolve_model_recipe_artifact,
 };
 pub use net::{
     AUTO_SERVE_PORT_SPAN, DEFAULT_LOCAL_HOST, DEFAULT_LOCAL_PORT, HttpResponseParts,
