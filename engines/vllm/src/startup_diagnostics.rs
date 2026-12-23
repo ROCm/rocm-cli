@@ -349,13 +349,17 @@ fn import_failure_hint(log_tail: &str) -> String {
 /// either, because a `warnings.warn` from that module prints
 /// `.../_optional_torch_c_dlpack.py:NN: UserWarning: ...` on a healthy start.
 /// A hint on an unrelated failure is worse than none.
+///
+/// A line rocm wrote itself ([`rocm_core::is_rocm_authored_log_line`]) is never
+/// the failure: the port snapshots at the head of the log quote other programs'
+/// text, which can name the library without the engine having failed.
 fn import_failure_line(log_tail: &str) -> Option<&str> {
     let lines = || {
         log_tail
             .lines()
             .rev()
             .map(str::trim)
-            .filter(|line| !line.is_empty())
+            .filter(|line| !line.is_empty() && !rocm_core::is_rocm_authored_log_line(line))
     };
     lines()
         .find(|line| {
@@ -400,7 +404,7 @@ fn extension_load_failure_hint(window: &str) -> String {
         .lines()
         .flat_map(rocm_core::terminal::rendered_lines)
         .map(|row| row.trim().to_owned())
-        .filter(|row| !row.is_empty())
+        .filter(|row| !row.is_empty() && !rocm_core::is_rocm_authored_log_line(row))
         .collect();
     let Some(op_missing) = rows.iter().rev().find(|row| is_extension_op_missing(row)) else {
         return String::new();
@@ -1419,6 +1423,33 @@ WARNING Failed to import from vllm._C with ImportError('libtorch_cuda.so: cannot
     }
 
     #[test]
+    fn a_line_rocm_wrote_that_quotes_the_import_failure_is_not_the_failure() {
+        // The bind options probe's stderr is quoted at the head of the log, and a
+        // probe that cannot start python can fail with the engine's own words.
+        let prefix = rocm_core::port_sockets::LOG_LINE_PREFIX;
+        let quoted = "the bind options probe exited with code 1: ImportError: libtorch_cuda.so: cannot open shared object file";
+        assert_eq!(import_failure_hint(&format!("{prefix}{quoted}\n")), "");
+
+        let engine_line =
+            "(EngineCore pid=1) OSError: libtorch_cuda.so: cannot open shared object file";
+        let hint = import_failure_hint(&format!("{prefix}{quoted}\n{engine_line}\n"));
+        assert!(
+            hint.contains(&format!("failure ({engine_line})")),
+            "the engine's line is the one named: {hint}"
+        );
+        let hint = import_failure_hint(&format!("{engine_line}\n{prefix}{quoted}\n"));
+        assert!(
+            hint.contains(&format!("failure ({engine_line})")),
+            "a line rocm wrote after the engine's is not the newest failure: {hint}"
+        );
+        assert_ne!(
+            import_failure_hint(&format!("{quoted}\n")),
+            "",
+            "the same words without the prefix are the engine's"
+        );
+    }
+
+    #[test]
     fn a_loader_traceback_frame_is_the_fallback_when_no_line_names_the_library() {
         let frame = "File \"/opt/venv/lib/python3.12/site-packages/tvm_ffi/_optional_torch_c_dlpack.py\", line 98, in <module>";
         let hint = import_failure_hint(frame);
@@ -1491,6 +1522,26 @@ WARNING Failed to import from vllm._C with ImportError('libtorch_cuda.so: cannot
         assert!(
             hint.contains(&format!("failed to load ({EXTENSION_OP_MISSING})")),
             "{hint}"
+        );
+    }
+
+    #[test]
+    fn a_line_rocm_wrote_that_quotes_a_missing_op_is_not_the_failure() {
+        let prefix = rocm_core::port_sockets::LOG_LINE_PREFIX;
+        let quoted_op =
+            format!("{prefix}the bind options probe exited with code 1: {EXTENSION_OP_MISSING}");
+        assert_eq!(extension_load_failure_hint(&quoted_op), "");
+
+        let quoted_warning = format!("{prefix}{EXTENSION_IMPORT_WARNING}\n{EXTENSION_OP_MISSING}");
+        let hint = extension_load_failure_hint(&quoted_warning);
+        assert!(
+            hint.contains(&format!("failed to load ({EXTENSION_OP_MISSING})")),
+            "a warning rocm only quoted is not the cause the engine logged: {hint}"
+        );
+        assert_ne!(
+            extension_load_failure_hint(&quoted_op.replacen(prefix, "", 1)),
+            "",
+            "the same words without the prefix are the engine's"
         );
     }
 

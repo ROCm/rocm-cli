@@ -107,6 +107,10 @@ shlex.workspace = true
 # deliberately, and a normal dependency would be a new edge to review. A change
 # to any one of these copies should look at the others.
 #
+# The `/proc/net/tcp` parser in `src/host_state.rs` is a copy of
+# `rocm_core::port_sockets`'s for the same reason, and this edge is what lets the
+# unit test `the_rocm_core_parser_reads_the_same_rows_as_this_one` hold the two equal.
+#
 # `test-support` for the planted `lspci` lines examine-57 and examine-58 share
 # with the rocm-core unit test that pins how the PCI scan reads them, and for
 # the Windows directory symlink/junction fixture `link_directory` plants
