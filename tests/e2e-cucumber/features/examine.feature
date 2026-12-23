@@ -1648,8 +1648,8 @@ Feature: GPU detection and system inspection
   # A distribution's own ROCm Core package is read by asking `rpm`, and a hung
   # `rpm` used to read as "no such package", so the machine was reported as having
   # no SDK when it may have one. The stand-in hangs only when asked about
-  # `rocm-core` (it says "not installed" for the runtime package the examination
-  # also asks about). The probe's limit is 8 seconds and the examination and the
+  # `rocm-core` (it exits 1 at once, printing nothing, for the runtime package the
+  # examination also asks about). The probe's limit is 8 seconds and the examination and the
   # summary each ask, so the scenario takes about 16 seconds; no harness hook
   # shortens that limit, which is why `examine-121` and `examine-122` also run to
   # it. The planted GPU is what lets the failure grade the verdict `degraded`

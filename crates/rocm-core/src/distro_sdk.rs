@@ -114,7 +114,7 @@ pub(crate) enum RpmQueryProblem {
 #[derive(Debug, Default)]
 pub(crate) struct RpmAnswer {
     /// What `rpm` printed, when it exited `0`. `None` where there is no `rpm`, and
-    /// where it does not have the package (it exits `1`).
+    /// after any run that did not exit `0` (an absent package makes `rpm` exit `1`).
     output: Option<String>,
     /// How the run fell short, `None` when it gave an answer or the host has no
     /// `rpm`.
@@ -655,8 +655,8 @@ mod rpm_query_outcome_tests {
     }
 
     /// The detector's two answers for a host with no dpkg record whose `rpm`
-    /// hangs: no SDK, and the reason that may be wrong. The summary reads the
-    /// first and the examination both.
+    /// hangs: no SDK, and the reason that may be wrong. The summary reads only the
+    /// first; the examination reads both.
     #[cfg(feature = "e2e-test-hooks")]
     #[test]
     fn a_timed_out_rpm_gives_no_sdk_and_a_problem_where_dpkg_names_none() {

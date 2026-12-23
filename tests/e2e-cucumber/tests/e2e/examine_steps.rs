@@ -4395,10 +4395,10 @@ async fn assert_the_pci_list_shortfall_is_a_note_and_not_a_failure(world: &mut E
 
 // ── The package manager's answer about the distribution's ROCm Core package ──
 
-/// An `rpm` that hangs when asked about `rocm-core` and says "not installed" for
-/// any other package. Only that query hangs, so the run does not also wait out the
-/// probe's limit for the runtime package query the examination makes (it exits 1
-/// at once).
+/// An `rpm` that hangs when asked about `rocm-core` and, for any other package,
+/// exits 1 silently, printing nothing, like a package manager that does not have
+/// that package. Only the `rocm-core` query hangs, so the run does not also wait
+/// out the probe's limit for the runtime package query the examination makes.
 const RPM_THAT_NEVER_ANSWERS_ABOUT_ROCM_CORE: &str = "#!/bin/sh\n\
     for arg in \"$@\"; do\n\
     if [ \"$arg\" = rocm-core ]; then exec sleep 120; fi\n\

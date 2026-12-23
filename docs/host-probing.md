@@ -450,6 +450,7 @@ No item is output-preserving without qualification, and the PR for each says whi
 
 ## What this note leaves open
 
+- Whether the examination and the summary share the `rpm` read for the ROCm Core package, so a run asks `rpm` once and not twice, as "Decided and delivered, the rpm package query and the modinfo version read" says.
 - Whether one `rocm examine --json` run shares more answers between the stacks: it shares the kernel release and, on Windows, the video-controller read, and the rest (a single WSL summary and a single `ldconfig -p`, the system query, the Adrenalin probe's driver inventory) still ask again.
 - What an absent Windows inventory does once there is one inventory: remember the absence for the run, or drop the per-fact fallbacks.
 - Whether `kernel_release` should be filled on Windows (the kernel timeout is decided, see "Kernel version"; the CPU read took one 5 s limit, see "CPU model").
