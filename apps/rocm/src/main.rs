@@ -200,12 +200,11 @@ use crate::update_cmd::update;
 
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, FromArgMatches, Parser};
-use rocm_core::{
-    AppPaths, EndpointReadiness, RocmCliConfig, interactive_terminal, uv_cache_source,
-};
+use rocm_core::{AppPaths, EndpointReadiness, RocmCliConfig, interactive_terminal};
 use rocm_engine_protocol::DevicePolicy;
 use std::fs;
 use std::io::{self, Write};
+#[cfg(test)]
 use std::path::PathBuf;
 use std::process::ExitCode;
 #[cfg(test)]
@@ -359,7 +358,6 @@ fn run() -> Result<()> {
         .and_then(|paths| logging::init(&paths));
 
     maybe_migrate_legacy_dashboard_config();
-    maybe_notice_legacy_uv_cache();
 
     if raw_args.is_empty() {
         return launch_default();
@@ -520,54 +518,6 @@ fn sdk_version_line(
             || "ROCm SDK: not detected".to_owned(),
             |found| format!("ROCm SDK: {found}"),
         )
-}
-
-/// Legacy `uv` cache location, used before the cache was colocated with the managed
-/// data directory. Kept relative so the check works on every platform's home dir.
-const LEGACY_UV_CACHE_RELATIVE: [&str; 2] = [".cache", "uv"];
-
-/// One-shot notice that a pre-colocation `uv` cache is still occupying space at the
-/// default `uv` location. Nothing is migrated or deleted: the cache is
-/// content-addressed and may be shared with unrelated `uv` projects on the machine, so
-/// removing it is the user's call. Silent when the managed cache does not exist yet
-/// (nothing has moved) or when an override is in effect.
-fn maybe_notice_legacy_uv_cache() {
-    let Ok(paths) = AppPaths::discover() else {
-        return;
-    };
-    let cache = uv_cache_source(&paths);
-    if cache.is_override() {
-        return;
-    }
-    // Only worth mentioning once the managed cache is actually in use; otherwise the
-    // legacy directory is simply the cache still being used by other tools.
-    if !cache.path().is_dir() {
-        return;
-    }
-    let Some(home) = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-    else {
-        return;
-    };
-    let legacy = LEGACY_UV_CACHE_RELATIVE
-        .iter()
-        .fold(home, |dir, part| dir.join(part));
-    if !legacy.is_dir() {
-        return;
-    }
-    // One-shot: a standing reminder on every invocation would be noise, and the user may
-    // reasonably decide to keep the legacy cache for other uv projects.
-    let marker = paths.data_dir.join(".legacy-uv-cache-notice");
-    if marker.exists() {
-        return;
-    }
-    eprintln!(
-        "rocm: the uv cache now lives at {}; the previous cache at {} is no longer used by rocm-cli and can be removed if no other uv project needs it",
-        cache.path().display(),
-        legacy.display()
-    );
-    let _ = fs::write(&marker, b"");
 }
 
 /// One-shot, best-effort migration of a legacy rocm-dash `config.toml` into the

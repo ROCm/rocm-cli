@@ -6,7 +6,8 @@
 //! has put on their disk, and the confirmation gate on its removals: the refusal
 //! of `remove-downloads` without a terminal, and the question `remove-downloads`
 //! and `remove-old-installs` each ask on a pseudo-terminal, with the files left
-//! or removed after the answer.
+//! or removed after the answer. One more scenario checks that the CLI says
+//! nothing about a uv cache the user keeps at uv's default location.
 //!
 //! The steps serve `storage.feature` and the report scenario of
 //! `local_server_records.feature`.
@@ -475,4 +476,70 @@ async fn all_runtimes_kept(world: &mut E2eWorld) {
             report(world)
         );
     }
+}
+
+fn users_home(world: &E2eWorld) -> PathBuf {
+    world
+        .isolated_root
+        .as_ref()
+        .expect("scenario has no isolated root")
+        .path()
+        .join("home")
+}
+
+fn users_own_uv_cache(world: &E2eWorld) -> PathBuf {
+    users_home(world).join(".cache").join("uv")
+}
+
+#[given("the user already has a uv cache of their own at uv's default location")]
+async fn user_has_their_own_uv_cache(world: &mut E2eWorld) {
+    let cache = users_own_uv_cache(world);
+    std::fs::create_dir_all(&cache).expect("failed to create the user's uv cache");
+    std::fs::write(cache.join("planted.bin"), vec![0_u8; CACHE_FILE_BYTES])
+        .expect("failed to plant a file in the user's uv cache");
+}
+
+#[given("ROCm CLI has already created its own uv cache folder")]
+async fn rocm_cli_has_its_own_uv_cache(world: &mut E2eWorld) {
+    let cache = rocm_core::managed_uv_cache_dir(&world.app_paths().data_dir);
+    std::fs::create_dir_all(&cache).expect("failed to create ROCm CLI's uv cache");
+}
+
+#[when("the user runs a ROCm CLI command with no setting that moves the uv cache")]
+async fn run_with_no_setting_that_moves_the_uv_cache(world: &mut E2eWorld) {
+    let home = users_home(world).display().to_string();
+    let (stdout, stderr, rc) = crate::run_rocm_with_env_and_unset(
+        world,
+        &["--version"],
+        &[("HOME", &home), ("USERPROFILE", &home)],
+        &[
+            rocm_core::uv::UV_CACHE_DIR_ENV,
+            rocm_core::uv::UV_CACHE_DIR_OVERRIDE_ENV,
+            "XDG_CACHE_HOME",
+        ],
+    );
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the CLI says nothing about the user's own uv cache")]
+async fn nothing_said_about_the_users_uv_cache(world: &mut E2eWorld) {
+    let rc = world.cli_rc.expect("no exit code captured");
+    let stdout = report(world);
+    let stderr = world.cli_stderr.as_deref().unwrap_or("");
+    // A run that failed or printed no version never reached the point where the
+    // notice used to print, so an empty stderr from it would prove nothing.
+    assert!(
+        rc == 0 && !stdout.trim().is_empty(),
+        "the command did not run to completion (exit {rc}):\n{stdout}\n{stderr}"
+    );
+    // Nothing at all, not just nothing that names the cache: the home here is
+    // fresh, so the one other startup message (the legacy dashboard config
+    // migration in `maybe_migrate_legacy_dashboard_config`) has no file to act on.
+    let cache = users_own_uv_cache(world).display().to_string();
+    assert!(
+        stderr.trim().is_empty(),
+        "expected nothing on stderr; the user's own uv cache is at {cache}:\n{stderr}"
+    );
 }

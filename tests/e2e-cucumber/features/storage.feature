@@ -87,3 +87,17 @@ Feature: Storage cleanup
     And the CLI says nothing was removed
     And the command ends with the status for a declined confirmation, not the one for success
     And all three runtimes are still installed
+
+  # ROCm CLI keeps its own uv cache under its data folder, so a uv cache at uv's
+  # default location is the user's own, shared with every other uv project, and
+  # the CLI says nothing about it and never suggests removing it. A notice about
+  # it used to print on the first run after ROCm CLI's own cache folder appeared,
+  # which is what this sets up. The run gets a home of its own, and the settings
+  # that move the cache are cleared: `E2E_SHARED_UV_CACHE_DIR` makes the harness
+  # set `UV_CACHE_DIR`, which would have silenced the notice and hidden it.
+  @id:storage-says-nothing-about-the-users-own-uv-cache @requires-os:linux
+  Scenario: storage-08 - A uv cache the user keeps for other projects is not mentioned once ROCm CLI has its own
+    Given the user already has a uv cache of their own at uv's default location
+    And ROCm CLI has already created its own uv cache folder
+    When the user runs a ROCm CLI command with no setting that moves the uv cache
+    Then the CLI says nothing about the user's own uv cache

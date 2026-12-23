@@ -526,8 +526,8 @@ Expected result: every name under `exit_codes` also appears under
 `exit_code_descriptions` with a sentence of text. Both later commands exit `2`,
 the number `exit_codes.unknown_id` gives. The first prints a stderr line
 `Unknown fix-id: fix-does-not-exist`; the second prints a stderr line starting
-`error:` and never says `Unknown fix-id:`. A one-time `rocm:` notice (a moved
-uv cache, a migrated dashboard config) may come first on either. The
+`error:` and never says `Unknown fix-id:`. A one-time `rocm:` notice (a
+migrated dashboard config) may come first on either. The
 `unknown_id` description says exactly that. A different exit code for either,
 or a description that no longer mentions the malformed command line, is a
 regression. In PowerShell read the code with `$LASTEXITCODE` instead of `$?`.
