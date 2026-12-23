@@ -258,9 +258,10 @@ pub(super) fn mode_access(
 /// Whether the user's group list can be judged access by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GroupList {
-    /// `id` answered, or is not there: the list is what it is.
+    /// `id` exited `0` with its whole output: the list is what it is.
     Trusted,
-    /// `id` did not answer, or answered only in part: a group missing from the
+    /// `id` did not run to a zero exit (it is not there, timed out, was killed or
+    /// exited non-zero) or its output was cut short: a group missing from the
     /// list is not known to be missing from the user.
     Untrusted,
 }
