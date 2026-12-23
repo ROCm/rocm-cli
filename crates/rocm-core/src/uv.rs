@@ -129,11 +129,6 @@ impl UvCacheSource {
             Self::Managed(path) | Self::Override(path) | Self::Inherited(path) => path,
         }
     }
-
-    /// Whether the managed colocation was bypassed, so callers can report it.
-    pub const fn is_override(&self) -> bool {
-        !matches!(self, Self::Managed(_))
-    }
 }
 
 /// Resolve the `uv` cache directory from the managed paths and the two override
@@ -1271,7 +1266,6 @@ All installed packages are compatible
             source,
             UvCacheSource::Override(PathBuf::from("/chosen/uv-cache"))
         );
-        assert!(source.is_override());
     }
 
     #[test]
@@ -1292,7 +1286,6 @@ All installed packages are compatible
                 "blank UV_CACHE_DIR {blank:?} should not count as an override"
             );
         }
-        assert!(!managed.is_override());
     }
 
     #[test]

@@ -534,9 +534,12 @@ async fn nothing_said_about_the_users_uv_cache(world: &mut E2eWorld) {
         rc == 0 && !stdout.trim().is_empty(),
         "the command did not run to completion (exit {rc}):\n{stdout}\n{stderr}"
     );
+    // Nothing at all, not just nothing that names the cache: the home here is
+    // fresh, so the one other startup message (the legacy dashboard config
+    // migration in `maybe_migrate_legacy_dashboard_config`) has no file to act on.
     let cache = users_own_uv_cache(world).display().to_string();
     assert!(
-        !stderr.contains(&cache) && !stderr.to_lowercase().contains("uv cache"),
-        "the CLI said something about the user's own uv cache ({cache}):\n{stderr}"
+        stderr.trim().is_empty(),
+        "expected nothing on stderr; the user's own uv cache is at {cache}:\n{stderr}"
     );
 }
