@@ -401,6 +401,7 @@ pub(super) fn extract_tarball_and_discard_archive(
 mod tests {
     use super::*;
     use crate::test_support::PROCESS_ENV_TEST_LOCK;
+    #[cfg(unix)]
     use std::time::Instant;
 
     fn test_paths(name: &str) -> (crate::test_support::TestRoot, AppPaths) {
