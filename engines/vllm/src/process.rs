@@ -495,6 +495,7 @@ fn handover_log_lines(handover: &str) -> String {
     let prefix = rocm_core::port_sockets::LOG_LINE_PREFIX;
     handover
         .lines()
+        .take(HANDOVER_LINES_KEPT)
         .map(|line| {
             let line = rocm_core::terminal::strip_terminal_control_sequences(line);
             let line: String = line.chars().take(HANDOVER_LINE_CHARS_KEPT).collect();
@@ -509,6 +510,12 @@ fn handover_log_lines(handover: &str) -> String {
 
 /// How much of each line of the handed-over snapshot is written to the log.
 const HANDOVER_LINE_CHARS_KEPT: usize = 400;
+
+/// How many lines of the handed-over snapshot are written to the log. The CLI's
+/// snapshot is a heading and the capped row listing of `rocm_core::port_sockets`,
+/// well under this; the cap bounds what an environment that anything may have set
+/// can put at the head of the log.
+const HANDOVER_LINES_KEPT: usize = 100;
 
 /// Create the service log and write the bind evidence as its first lines, for an
 /// engine that fails to bind its port (#1419). The server's own output follows
@@ -3054,6 +3061,13 @@ mod tests {
             "{}",
             lines[2]
         );
+    }
+
+    #[test]
+    fn a_handover_with_very_many_lines_is_cut_at_the_line_cap() {
+        let handover = "line\n".repeat(HANDOVER_LINES_KEPT * 5);
+        let written = handover_log_lines(&handover);
+        assert_eq!(written.lines().count(), HANDOVER_LINES_KEPT, "{written}");
     }
 
     #[test]
