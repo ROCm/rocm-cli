@@ -51,6 +51,16 @@ const OTHER_ROWS_LISTED: usize = 20;
 /// `latest_meaningful_log_line` in `apps/rocm/src/serve_progress.rs` does.
 pub const LOG_LINE_PREFIX: &str = "rocm: ";
 
+/// The first line the vLLM adapter writes to its service log.
+///
+/// It says what the lines that start with [`LOG_LINE_PREFIX`] are, so a reader of
+/// `rocm services logs` does not take them for the engine's output. It starts with
+/// the prefix itself, so every reader that leaves rocm's lines out leaves this one
+/// out too.
+pub const LOG_HEAD_LEGEND: &str = "rocm: lines that start with `rocm: ` are written by rocm, not by the engine. \
+They record what, if anything, held the engine's port around its launch and how the installed vLLM binds it; \
+the engine's own output follows.";
+
 /// One row of `/proc/net/tcp` or `/proc/net/tcp6` whose local port matched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SocketRow {

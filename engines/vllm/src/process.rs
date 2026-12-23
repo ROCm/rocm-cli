@@ -451,8 +451,9 @@ const VLLM_BIND_OPTIONS_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// the probe costs an interpreter start, not a `torch` import. It parses the
 /// function with `ast`, so a mention in a comment or a docstring is not a call,
 /// and an option set only under a condition reads "set conditionally". The line
-/// says what the source does; it is not an observation of the running server's
-/// socket, and it runs the interpreter without the server's TheRock environment.
+/// says what the source does and says so ("not observed on the running server"):
+/// it is not an observation of the running server's socket, and it runs the
+/// interpreter without the server's TheRock environment.
 const VLLM_BIND_OPTIONS_SCRIPT: &str = r#"
 import ast, importlib.metadata, importlib.util, os
 OPTIONS = ("SO_REUSEADDR", "SO_REUSEPORT")
@@ -501,9 +502,9 @@ for root in roots:
                 if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                         and node.name == "create_server_socket"):
                     found = options_set(node)
-                    print("%s (vllm %s at %s: create_server_socket in %s)" % (
+                    print("%s (read from the source of vllm %s, not observed on the running server: create_server_socket in %s, installed at %s)" % (
                         ", ".join("%s %s" % (option, found.get(option, "not set")) for option in OPTIONS),
-                        version, root, os.path.relpath(path, root)))
+                        version, os.path.relpath(path, root), root))
                     raise SystemExit
 print("no create_server_socket under vllm/entrypoints (vllm %s at %s)" % (version, roots[0]))
 "#;
@@ -595,12 +596,13 @@ const HANDOVER_LINES_KEPT: usize = 100;
 /// [`attach_service_log`] has started the log over and before the server is
 /// spawned, so the server's own output follows it.
 ///
-/// In order: the CLI's snapshot of the port from the moment it let go of it
-/// (`handover`, taken from the environment by the caller), whether this vLLM sets
-/// `SO_REUSEADDR` on its listener, and a snapshot taken last, as close to the
-/// server's start as this process can get. The probe runs first because it can
-/// take seconds, and the snapshot is only worth having if nothing sits between it
-/// and the spawn. The lines are appended through `rocm_core::append_to_service_log`,
+/// In order: a line saying what the lines that follow are
+/// ([`rocm_core::port_sockets::LOG_HEAD_LEGEND`]), the CLI's snapshot of the port
+/// from the moment it let go of it (`handover`, taken from the environment by the
+/// caller), whether this vLLM sets `SO_REUSEADDR` on its listener, and a snapshot
+/// taken last, as close to the server's start as this process can get. The probe
+/// runs first because it can take seconds, and the snapshot is only worth having
+/// if nothing sits between it and the spawn. The lines are appended through `rocm_core::append_to_service_log`,
 /// the way the CLI and the daemon note a stop. A failed write or a failed probe
 /// costs only these lines.
 fn write_bind_evidence(
@@ -610,6 +612,7 @@ fn write_bind_evidence(
     handover: Option<&str>,
 ) {
     let probe = vllm_bind_options_evidence(runtime);
+    rocm_core::append_to_service_log(log_path, rocm_core::port_sockets::LOG_HEAD_LEGEND);
     if let Some(handover) = handover {
         let lines = handover_log_lines(handover);
         if !lines.is_empty() {
@@ -3141,16 +3144,18 @@ mod tests {
             def later():\n    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)\n";
         assert_eq!(
             bind_options_for_fake_vllm(set)?,
-            "SO_REUSEADDR set, SO_REUSEPORT not set (vllm unknown version at <vllm>: \
-             create_server_socket in entrypoints/server.py)"
+            "SO_REUSEADDR set, SO_REUSEPORT not set (read from the source of vllm unknown \
+             version, not observed on the running server: create_server_socket in \
+             entrypoints/server.py, installed at <vllm>)"
         );
         let unset = "import socket\n\
             def create_server_socket(addr):\n    s = socket.socket()\n    s.bind(addr)\n    return s\n\
             def later():\n    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n";
         assert_eq!(
             bind_options_for_fake_vllm(unset)?,
-            "SO_REUSEADDR not set, SO_REUSEPORT not set (vllm unknown version at <vllm>: \
-             create_server_socket in entrypoints/server.py)"
+            "SO_REUSEADDR not set, SO_REUSEPORT not set (read from the source of vllm unknown \
+             version, not observed on the running server: create_server_socket in \
+             entrypoints/server.py, installed at <vllm>)"
         );
         // The package's `__init__` raises, so reading the source never imported it.
         assert!(
@@ -3176,8 +3181,9 @@ mod tests {
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n";
         assert_eq!(
             bind_options_for_fake_vllm(source)?,
-            "SO_REUSEADDR not set, SO_REUSEPORT set conditionally (vllm unknown version at \
-             <vllm>: create_server_socket in entrypoints/server.py)"
+            "SO_REUSEADDR not set, SO_REUSEPORT set conditionally (read from the source of \
+             vllm unknown version, not observed on the running server: create_server_socket \
+             in entrypoints/server.py, installed at <vllm>)"
         );
         Ok(())
     }
@@ -3297,8 +3303,9 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert!(!text.contains("stale line"), "{text}");
         assert_eq!(
-            lines[..3],
+            lines[..4],
             [
+                rocm_core::port_sockets::LOG_HEAD_LEGEND,
                 "rocm: socket snapshot, from the CLI:",
                 "rocm: port 8000: nothing",
                 "rocm: vllm 9: probe line",
@@ -3306,15 +3313,29 @@ mod tests {
             "{text}"
         );
         assert_eq!(
-            lines[3], "rocm: socket snapshot, just before the vLLM server starts:",
+            lines[4], "rocm: socket snapshot, just before the vLLM server starts:",
             "{text}"
         );
-        assert!(lines[4].starts_with("rocm: port 8000: "), "{text}");
+        assert!(lines[5].starts_with("rocm: port 8000: "), "{text}");
+        // The legend says the engine's own output follows the rocm lines, and it does.
         assert_eq!(lines.last(), Some(&"server output"), "{text}");
-        // Without a handover there is no first block, and nothing else changes.
+        assert!(
+            lines[..lines.len() - 1]
+                .iter()
+                .all(|line| line.starts_with(rocm_core::port_sockets::LOG_LINE_PREFIX)),
+            "{text}"
+        );
+        // Without a handover there is no snapshot block from the CLI, and nothing
+        // else changes: the legend still comes first.
         launch(None)?;
         let text = fs::read_to_string(&log_path)?;
-        assert!(text.starts_with("rocm: vllm 9: probe line\n"), "{text}");
+        assert!(
+            text.starts_with(&format!(
+                "{}\nrocm: vllm 9: probe line\n",
+                rocm_core::port_sockets::LOG_HEAD_LEGEND
+            )),
+            "{text}"
+        );
         Ok(())
     }
     /// The handed-over text comes from the environment: whatever is set there is

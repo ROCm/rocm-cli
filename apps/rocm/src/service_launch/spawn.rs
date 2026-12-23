@@ -708,7 +708,7 @@ fn launch_managed_engine_child_locked(
     let handover_snapshot = (engine == "vllm").then(|| {
         rocm_core::port_sockets::port_snapshot_log_block(
             port,
-            "after the port lease was released, before the engine spawns",
+            "after the CLI released the port, before the engine spawns",
         )
     });
     #[cfg(windows)]
@@ -2061,7 +2061,7 @@ mod tests {
         let snapshot = snapshot.expect("a vLLM launch carries the snapshot");
         assert!(
             snapshot.starts_with(
-                "rocm: socket snapshot, after the port lease was released, before the engine spawns:\n"
+                "rocm: socket snapshot, after the CLI released the port, before the engine spawns:\n"
             ),
             "{snapshot}"
         );

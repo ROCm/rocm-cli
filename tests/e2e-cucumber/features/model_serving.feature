@@ -1703,8 +1703,9 @@ Feature: Model serving
 
   # #1419: a vLLM engine that fails to bind its port left nothing to show what held
   # it. On a Linux first launch the service log, which `rocm services logs` and
-  # `rocm serve --verbose` print, now starts with lines beginning `rocm: `: the
-  # CLI's snapshot of the sockets on the engine's port, one line on how the
+  # `rocm serve --verbose` print, now starts with lines beginning `rocm: `: a
+  # line saying what they are, the CLI's snapshot of the sockets on the engine's
+  # port, one line on how the
   # installed vLLM binds, and a second snapshot taken last, just before the server
   # starts. The log is the one the service record names. It starts a real vLLM
   # server, so it is `@requires-gpu` and, like serve-90, runs at night

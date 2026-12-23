@@ -1439,11 +1439,15 @@ mod tests {
     /// label, and with only them in the log there is no label at all.
     #[test]
     fn latest_meaningful_log_line_leaves_out_the_lines_rocm_wrote_itself() {
-        let head = "rocm: socket snapshot, after the port lease was released, before the engine spawns:\n\
+        let head = format!(
+            "{}\n\
+            rocm: socket snapshot, after the CLI released the port, before the engine spawns:\n\
             rocm: port 11435: no TCP socket with this local port\n\
-            rocm: SO_REUSEADDR set, SO_REUSEPORT not set (vllm 0.9 at /venv/vllm: create_server_socket in entrypoints/x.py)\n";
+            rocm: SO_REUSEADDR set, SO_REUSEPORT not set (read from the source of vllm 0.9, not observed on the running server: create_server_socket in entrypoints/x.py, installed at /venv/vllm)\n",
+            rocm_core::port_sockets::LOG_HEAD_LEGEND
+        );
         let path = std::env::temp_dir().join(format!("serve-progress-{}.log", unique_suffix()));
-        std::fs::write(&path, head).unwrap();
+        std::fs::write(&path, &head).unwrap();
         assert_eq!(latest_meaningful_log_line(&path, None), None);
         std::fs::write(
             &path,

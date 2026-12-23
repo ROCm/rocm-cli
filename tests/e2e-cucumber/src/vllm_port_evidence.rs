@@ -6,9 +6,9 @@
 //! `serve-96`.
 //!
 //! On a Linux first launch of a vLLM engine the log starts with lines that begin
-//! `rocm: `: the CLI's snapshot of the sockets on the engine's port, one line from
-//! the engine adapter on how the installed vLLM binds, and a second snapshot taken
-//! last, just before the server starts. The scenario reads the log the service
+//! `rocm: `: a line saying what they are, the CLI's snapshot of the sockets on the
+//! engine's port, one line from the engine adapter on how the installed vLLM binds,
+//! and a second snapshot taken last, just before the server starts. The scenario reads the log the service
 //! record names; this module holds the rule over its text, so its own `#[test]`s
 //! run (the `e2e` target's step functions are not run by `cargo test`).
 //!
@@ -22,6 +22,11 @@
 
 /// What every line rocm writes at the head of the log starts with.
 const LINE_PREFIX: &str = "rocm: ";
+
+/// What the first line of the log starts with: the line saying what the `rocm: `
+/// lines are and that the engine's own output follows them.
+const LEGEND_START: &str =
+    "rocm: lines that start with `rocm: ` are written by rocm, not by the engine.";
 
 /// What the first line of a snapshot block starts with.
 const SNAPSHOT_HEADING: &str = "rocm: socket snapshot, ";
@@ -54,8 +59,9 @@ pub enum ProbeLine {
 
 /// What the bind options line says, or why `log` has no such head.
 ///
-/// The head must hold a snapshot, then a bind options line, then a second
-/// snapshot, all before the first line that is not rocm's own. The head is the run of lines starting [`LINE_PREFIX`] at the top of the log; a
+/// The head must hold the legend line, then a snapshot, then a bind options line,
+/// then a second snapshot, all before the first line that is not rocm's own. The
+/// head is the run of lines starting [`LINE_PREFIX`] at the top of the log; a
 /// snapshot the server's own output interrupts does not count. A line that names
 /// one of the two options and not the other is not the bind options line.
 pub fn check_port_evidence_head(log: &str) -> Result<ProbeLine, String> {
@@ -69,8 +75,11 @@ pub fn check_port_evidence_head(log: &str) -> Result<ProbeLine, String> {
         .filter(|(_, line)| line.starts_with(SNAPSHOT_HEADING))
         .map(|(index, _)| index)
         .collect();
+    let legend = head
+        .first()
+        .is_some_and(|line| line.starts_with(LEGEND_START));
     let probe = match headings.as_slice() {
-        [0, second] => second.checked_sub(1).map(|index| head[index]),
+        [1, second] if legend => second.checked_sub(1).map(|index| head[index]),
         _ => None,
     };
     let verdict = probe.and_then(probe_line);
@@ -81,8 +90,9 @@ pub fn check_port_evidence_head(log: &str) -> Result<ProbeLine, String> {
             .map(|line| line.chars().take(QUOTED_LINE_CHARS).collect())
             .collect();
         format!(
-            "the log should start with a block of `{LINE_PREFIX}` lines holding a \
-             `{SNAPSHOT_HEADING}...` snapshot first, a line saying how vLLM binds \
+            "the log should start with a block of `{LINE_PREFIX}` lines: a line starting \
+             `{LEGEND_START}` first, then a \
+             `{SNAPSHOT_HEADING}...` snapshot, a line saying how vLLM binds \
              (naming {} and {}, or why the probe could not) and a second snapshot; its \
              head has {} such line(s) and {} snapshot(s). First lines:\n{}",
             OPTION_NAMES[0],
@@ -109,17 +119,24 @@ fn probe_line(line: &str) -> Option<ProbeLine> {
 mod tests {
     use super::*;
 
-    const OPTIONS_LINE: &str = "rocm: SO_REUSEADDR set, SO_REUSEPORT not set (vllm 0.1 at /x: create_server_socket in a.py)\n";
+    const OPTIONS_LINE: &str = "rocm: SO_REUSEADDR set, SO_REUSEPORT not set (read from the source of vllm 0.1, not observed on the running server: create_server_socket in a.py, installed at /x)\n";
 
     fn block(moment: &str) -> String {
         rocm_core::port_sockets::port_snapshot_log_block(11_435, moment)
     }
 
-    /// A head built from the producer's own snapshots, with `middle` between them.
+    /// The producer's own first line of the log.
+    fn legend() -> String {
+        format!("{}\n", rocm_core::port_sockets::LOG_HEAD_LEGEND)
+    }
+
+    /// A head built from the producer's own legend and snapshots, with `middle`
+    /// between the snapshots.
     fn head_with(middle: &str) -> String {
         format!(
-            "{}{middle}{}",
-            block("after the port lease was released, before the engine spawns"),
+            "{}{}{middle}{}",
+            legend(),
+            block("after the CLI released the port, before the engine spawns"),
             block("just before the vLLM server starts"),
         )
     }
@@ -127,6 +144,29 @@ mod tests {
     #[test]
     fn the_prefix_is_the_one_the_producer_writes() {
         assert_eq!(LINE_PREFIX, rocm_core::port_sockets::LOG_LINE_PREFIX);
+    }
+
+    #[test]
+    fn the_legend_is_the_one_the_producer_writes() {
+        assert!(
+            rocm_core::port_sockets::LOG_HEAD_LEGEND.starts_with(LEGEND_START),
+            "{}",
+            rocm_core::port_sockets::LOG_HEAD_LEGEND
+        );
+    }
+
+    #[test]
+    fn a_head_without_the_legend_fails() {
+        let without = format!(
+            "{}{OPTIONS_LINE}{}INFO server\n",
+            block("first"),
+            block("second")
+        );
+        let why = check_port_evidence_head(&without).expect_err("no legend");
+        assert!(why.contains(LEGEND_START), "{why}");
+        // Another rocm line in its place is not the legend.
+        let other = format!("rocm: a note\n{without}");
+        assert!(check_port_evidence_head(&other).is_err());
     }
 
     #[test]
@@ -177,7 +217,8 @@ mod tests {
     #[test]
     fn the_bind_options_line_must_come_after_the_first_snapshot() {
         let log = format!(
-            "{OPTIONS_LINE}{}{}INFO server\n",
+            "{}{OPTIONS_LINE}{}{}INFO server\n",
+            legend(),
             block("first"),
             block("second")
         );
@@ -193,7 +234,11 @@ mod tests {
 
     #[test]
     fn one_snapshot_fails() {
-        let log = format!("{}{OPTIONS_LINE}INFO server\n", block("only moment"));
+        let log = format!(
+            "{}{}{OPTIONS_LINE}INFO server\n",
+            legend(),
+            block("only moment")
+        );
         let why = check_port_evidence_head(&log).expect_err("one snapshot is not two");
         assert!(why.contains("1 snapshot(s)"), "{why}");
     }
@@ -201,7 +246,8 @@ mod tests {
     #[test]
     fn a_snapshot_after_the_servers_output_began_does_not_count() {
         let log = format!(
-            "{}{OPTIONS_LINE}INFO server\n{}",
+            "{}{}{OPTIONS_LINE}INFO server\n{}",
+            legend(),
             block("first"),
             block("second")
         );
@@ -211,7 +257,8 @@ mod tests {
     #[test]
     fn a_head_that_does_not_begin_with_a_snapshot_fails() {
         let log = format!(
-            "{OPTIONS_LINE}{}{}INFO server\n",
+            "{}{OPTIONS_LINE}{}{}INFO server\n",
+            legend(),
             block("a moment"),
             block("another")
         );
@@ -221,7 +268,8 @@ mod tests {
     #[test]
     fn three_snapshots_fail() {
         let log = format!(
-            "{}{OPTIONS_LINE}{}{}INFO server\n",
+            "{}{}{OPTIONS_LINE}{}{}INFO server\n",
+            legend(),
             block("one"),
             block("two"),
             block("three")

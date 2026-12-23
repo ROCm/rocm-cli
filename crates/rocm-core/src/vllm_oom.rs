@@ -486,6 +486,13 @@ mod tests {
     }
 
     #[test]
+    fn the_legend_at_the_head_of_the_log_is_rocms_own_line() {
+        assert!(is_rocm_authored_log_line(
+            crate::port_sockets::LOG_HEAD_LEGEND
+        ));
+    }
+
+    #[test]
     fn a_line_rocm_wrote_at_the_head_of_the_log_is_never_the_users_own_line() {
         // The lines rocm writes ahead of the engine's output carry other programs'
         // text, a process name or a path. One that scores as an OOM must not be
