@@ -218,6 +218,21 @@ mod tests {
         assert_eq!(format_gib(7.98, GibRounding::Ceil), "8.0 GiB");
     }
 
+    /// A value a hair either side of a tenth boundary still cuts to the tenth
+    /// the rounding names, a whole tenth from the value in the far direction.
+    #[test]
+    fn a_value_next_to_a_tenth_boundary_cuts_to_the_tenth_the_rounding_names() {
+        assert_eq!(
+            format_gib_tenths(0.099_999_999_9, GibRounding::Floor),
+            "0.0 GiB"
+        );
+        assert_eq!(format_gib_tenths(1e-10, GibRounding::Ceil), "0.1 GiB");
+        assert_eq!(
+            format_gib_tenths(0.099_999_999_9, GibRounding::Nearest),
+            "0.1 GiB"
+        );
+    }
+
     #[test]
     fn the_summary_figure_drops_its_decimal_from_ten_gib_up() {
         assert_eq!(format_gib_summary(64.0), "64 GiB");
@@ -308,10 +323,11 @@ mod tests {
         }
 
         /// Each rounding stays on its side of the value and within a tenth of
-        /// it, and the three order as floor <= nearest <= ceil. The bounds stop
-        /// just short of a tenth: a floor that lands a whole tenth low (a
-        /// product like `4.1 * 10.0` coming out a hair under 41) sits exactly
-        /// at the edge, and the slack of 1e-9 only absorbs the decimal text.
+        /// it, and the three order as floor <= nearest <= ceil. The distance to
+        /// the value is checked against a tenth plus 1e-9, because a value just
+        /// above a tenth boundary (`1e-10`) ceils to a whole tenth away from
+        /// it, and the slack only absorbs floating-point error and the decimal
+        /// text.
         #[test]
         fn gib_rounding_stays_on_its_side_of_the_value(value in 0.0f64..4096.0) {
             let parse = |text: String| -> f64 {
@@ -321,11 +337,11 @@ mod tests {
             let nearest = parse(format_gib_tenths(value, GibRounding::Nearest));
             let ceil = parse(format_gib_tenths(value, GibRounding::Ceil));
             proptest::prop_assert!(
-                floor <= value + 1e-9 && value - floor < 0.1 - 1e-9,
+                floor <= value + 1e-9 && value - floor <= 0.1 + 1e-9,
                 "{value} floored to {floor}",
             );
             proptest::prop_assert!(
-                ceil >= value - 1e-9 && ceil - value < 0.1 - 1e-9,
+                ceil >= value - 1e-9 && ceil - value <= 0.1 + 1e-9,
                 "{value} ceiled to {ceil}",
             );
             proptest::prop_assert!(
