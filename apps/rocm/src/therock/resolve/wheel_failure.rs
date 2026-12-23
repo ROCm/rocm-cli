@@ -148,11 +148,7 @@ mod tests {
         let error = wheel_resolution_error(downloaded, TheRockChannel::Release, INDEX_URL);
 
         // `rocm` prints `{error:?}`, which would indent a layered error's cause.
-        for shown in [
-            format!("{error}"),
-            format!("{error:#}"),
-            format!("{error:?}"),
-        ] {
+        for shown in crate::test_support::error_renderings(&error) {
             assert!(
                 shown.ends_with(&rocm_cli_guidance()),
                 "the guidance must come last: {shown}"

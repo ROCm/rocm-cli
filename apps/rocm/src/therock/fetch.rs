@@ -705,16 +705,6 @@ mod tests {
 
     const FETCH_HEADLINE: &str = "failed to read the example catalog";
 
-    /// Every way an error is shown: `{error}` prints the outermost context only,
-    /// `{error:#}` the whole chain on one line, `{error:?}` what `rocm` prints.
-    fn renderings(error: &anyhow::Error) -> [String; 3] {
-        [
-            format!("{error}"),
-            format!("{error:#}"),
-            format!("{error:?}"),
-        ]
-    }
-
     #[test]
     fn an_index_fetch_certificate_failure_keeps_the_guidance_last_under_the_headline() {
         let fetched = format!("{UREQ_CERTIFICATE_TEXT}\n\n{}", rocm_cli_guidance());
@@ -724,7 +714,7 @@ mod tests {
             format!("{FETCH_HEADLINE}: failed to fetch https://example.test/simple/: {fetched}");
         let headlined = headline_index_fetch_failure(error, FETCH_HEADLINE);
 
-        for shown in renderings(&headlined) {
+        for shown in crate::test_support::error_renderings(&headlined) {
             assert_eq!(shown, expected);
             assert!(
                 shown.ends_with(&rocm_cli_guidance()),
@@ -752,7 +742,7 @@ mod tests {
                 format!("{FETCH_HEADLINE}: failed to fetch https://example.test/simple/: {cause}");
             let headlined = headline_index_fetch_failure(error, FETCH_HEADLINE);
 
-            for shown in renderings(&headlined) {
+            for shown in crate::test_support::error_renderings(&headlined) {
                 assert_eq!(shown, expected);
                 assert!(
                     !shown.contains("SSL_CERT_FILE"),
