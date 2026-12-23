@@ -1109,3 +1109,74 @@ Feature: Runtime configuration
     Then the install fails
     And the failure names the step that read the package index and says the index answered not found
     And the preview installed no runtime
+
+  # ROCMAI-778. Behind a proxy that re-signs HTTPS, an SDK install step that runs
+  # `uv` used to end on `uv python install 3.12 failed with exit status: 1`. `uv`
+  # keeps the terminal for its progress bars, so the CLI never reads what it
+  # printed (the error itself is on the screen above) and cannot tell whether
+  # `uv` failed on a certificate. The failure now ends with the advice, worded as
+  # applying if `uv`'s output reports an untrusted certificate, and naming the
+  # two settings that make `uv` trust the proxy, `SSL_CERT_FILE` and
+  # `UV_SYSTEM_CERTS`.
+  #
+  # The message and the claim it makes are checked together: the same install is
+  # run again with `SSL_CERT_FILE` set, as advised, and gets past the step that
+  # failed (the log shows `python find`, which only runs once `python install`
+  # has succeeded) with no certificate failure left. The recording `uv` cannot
+  # supply a usable interpreter, so the second install still fails further on;
+  # what is asserted is that it passed the certificate check, not that it
+  # completed. The recording `uv` does not read the file `SSL_CERT_FILE` names.
+  # The Given clears `SSL_CERT_FILE`, `UV_SYSTEM_CERTS` and `UV_NATIVE_TLS` from the
+  # CLI's environment so a runner that sets one cannot make the first install
+  # pass. The wording and both shells' spellings are unit-tested in
+  # `crates/rocm-core/src/untrusted_certificate.rs`.
+  #
+  # Linux only, for the same empty-`PATH` host as runtime-23.
+  @id:runtime-install-sdk-untrusted-certificate-names-the-fix @requires-os:linux
+  Scenario: runtime-51 - An SDK install that uv fails on an untrusted certificate names the variables that fix it, and they do
+    Given a canonical release pip index fixture
+    And a host with no usable Python and a recording uv
+    And the network re-signs HTTPS with a certificate uv does not trust
+    When the user tries to install a wheel SDK for arch gfx1200 pinned to an earlier ROCm 7 release, keeping the environment for a second try
+    Then the install fails
+    And the failure says the advice applies if uv's output reports an untrusted certificate, and names SSL_CERT_FILE and UV_SYSTEM_CERTS after what uv failed to do
+    And the install went no further than uv's request for a managed Python
+    And no runtime was installed
+    When the user installs again with SSL_CERT_FILE naming a certificate bundle
+    Then the second install got past the certificate check and asked uv for the next step
+
+  # ROCMAI-778. The advice above is shown for every failed `uv` step at a terminal,
+  # because the CLI does not read `uv`'s output there. A failure that is not about
+  # a certificate must therefore not claim to be one: the advice stays worded as
+  # a condition, and the sentence the CLI uses when it has read a certificate
+  # failure is absent. The certain wording, for output the CLI did read, is
+  # unit-tested in `apps/rocm/src/therock/python.rs`.
+  #
+  # Linux only, for the same empty-`PATH` host as runtime-40.
+  @id:runtime-install-sdk-other-uv-failure-claims-no-certificate-failure @requires-os:linux
+  Scenario: runtime-52 - A uv failure that is not about a certificate does not claim to be one
+    Given a canonical release pip index fixture
+    And a host with no usable Python and a recording uv
+    And the recording uv fails every command
+    When the user installs a wheel SDK for arch gfx1200 pinned to an earlier ROCm 7 release
+    Then the install fails
+    And the failure does not state that uv could not verify a certificate
+    And the failure words its certificate advice as applying only if uv's output reports one
+
+  # ROCMAI-778. Keeping `uv`'s output on the terminal is what keeps the progress
+  # bars it draws there, which `uv` does only when its stderr is a terminal. This
+  # runs the install under a real terminal with a `uv` that says what its stderr
+  # is. A `uv` whose stderr the CLI had piped, to read it, would say it is not a
+  # terminal and draw no bars. The recording `uv` fails on a certificate so the
+  # install ends without further steps.
+  #
+  # Linux only, for the same empty-`PATH` host as runtime-23.
+  @id:runtime-install-sdk-gives-uv-the-terminal-for-its-progress @requires-os:linux
+  Scenario: runtime-53 - At a terminal, uv is given the terminal for its progress output during an SDK install
+    Given a canonical release pip index fixture
+    And a host with no usable Python and a recording uv
+    And the network re-signs HTTPS with a certificate uv does not trust
+    And the recording uv says whether its stderr is a terminal
+    When the user installs a wheel SDK for arch gfx1200 pinned to an earlier ROCm 7 release under a real terminal
+    Then the terminal shows that uv was given the terminal for its progress output
+    And the install under the terminal then fails

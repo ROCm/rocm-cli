@@ -1479,12 +1479,15 @@ lookup finds nothing; it tells you what it couldn't find instead.
 
 Some networks re-sign HTTPS traffic with their own root certificate. There,
 `rocm install sdk` can fail with an untrusted-certificate error (`UnknownIssuer`)
-while it reads the package index or looks up the ROCm 10 package metadata, and
-the error then ends with advice for it. Which variable helps depends on what
-failed: the metadata lookup, which runs `uv`, can be fixed with either variable
-below, while a download that ROCm CLI makes itself, such as the package index
-lookup, is fixed only by `SSL_CERT_FILE` (or by adding the root certificate to
-the operating system's store). Set the variable, then run the command again.
+while it reads the package index, looks up the ROCm 10 package metadata, or runs
+a `uv` step such as installing Python or the packages, and the error then ends
+with advice for it. A `uv` step draws its own progress and shows its own error
+on screen, so for those the advice is worded to apply if that output reports an
+untrusted certificate. Which variable helps depends on what failed: a step that
+runs `uv` can be fixed with either variable below, while a download that ROCm
+CLI makes itself, such as the package index lookup, is fixed only by
+`SSL_CERT_FILE` (or by adding the root certificate to the operating system's
+store). Set the variable, then run the command again.
 
 `SSL_CERT_FILE` names a PEM file. It replaces the certificates that are
 trusted, so the file must hold your system's CA bundle plus your organization's

@@ -39,6 +39,11 @@
 //! certificate: a loopback server that has no such listing (runtime-48 and, by
 //! the pinned route, runtime-50) and a catalog address nothing listens on
 //! (runtime-49), with assertions on the sentence naming the step that failed.
+//!
+//! And those of runtime-51 to runtime-53, the real installs whose `uv` step fails:
+//! the advice at the end of the failure (runtime-51, and runtime-52 for a failure
+//! that is not about a certificate), and that `uv` was given the terminal for its
+//! progress, under a pty (runtime-53).
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -3202,6 +3207,213 @@ async fn run_keeping_scenario_env(world: &mut E2eWorld, args: &[&str]) -> i32 {
 
 fn uv_log(world: &E2eWorld) -> String {
     std::fs::read_to_string(root(world).join(UV_INVOCATION_LOG)).unwrap_or_default()
+}
+
+/// The real install runtime-51 and runtime-53 run: the command line of
+/// `uninstall_managed_python_steps.rs`'s install step, which keeps no environment.
+const EARLIER_RELEASE_INSTALL: [&str; 11] = [
+    "install",
+    "sdk",
+    "--channel",
+    "release",
+    "--format",
+    "wheel",
+    "--family",
+    RAW_ARCH,
+    "--version",
+    CURRENT_ROCM_VERSION,
+    "--yes",
+];
+
+/// The first line of the advice for a `uv` step whose output the CLI did not
+/// read, from its owner in `rocm-core`, so the scenarios follow its wording.
+fn conditional_hint_opening() -> String {
+    rocm_core::conditional_uv_certificate_guidance(false)
+        .lines()
+        .next()
+        .expect("the hint has a first line")
+        .to_owned()
+}
+
+fn certificate_bundle(world: &E2eWorld) -> std::ffi::OsString {
+    let bundle = root(world).join("organization-root.pem");
+    write_fixture(
+        &bundle,
+        "# a bundle uv is told to trust; the recording uv never reads it\n",
+    );
+    bundle.into_os_string()
+}
+
+#[when(
+    "the user tries to install a wheel SDK for arch gfx1200 pinned to an earlier ROCm 7 release, keeping the environment for a second try"
+)]
+async fn try_install_earlier_release_keeping_env(world: &mut E2eWorld) {
+    run_keeping_scenario_env(world, &EARLIER_RELEASE_INSTALL).await;
+}
+
+#[when("the user installs again with SSL_CERT_FILE naming a certificate bundle")]
+async fn install_again_with_ssl_cert_file(world: &mut E2eWorld) {
+    let bundle = certificate_bundle(world);
+    world.command_env.push(("SSL_CERT_FILE", bundle));
+    run_keeping_scenario_env(world, &EARLIER_RELEASE_INSTALL).await;
+}
+
+#[then(
+    "the failure says the advice applies if uv's output reports an untrusted certificate, and names SSL_CERT_FILE and UV_SYSTEM_CERTS after what uv failed to do"
+)]
+async fn failure_names_the_certificate_variables_conditionally(world: &mut E2eWorld) {
+    let out = world.stdout_and_stderr();
+    let failed = out
+        .find("uv python install")
+        .unwrap_or_else(|| panic!("the failure does not name the uv step that failed:\n{out}"));
+    let opening = conditional_hint_opening();
+    let hint = out
+        .rfind(&opening)
+        .unwrap_or_else(|| panic!("the failure does not carry the conditional advice:\n{out}"));
+    assert!(
+        hint > failed,
+        "the advice is shown before the failure it answers:\n{out}"
+    );
+    for variable in ["SSL_CERT_FILE", "UV_SYSTEM_CERTS"] {
+        let named = out
+            .rfind(variable)
+            .unwrap_or_else(|| panic!("the failure does not name {variable}:\n{out}"));
+        assert!(
+            named > hint,
+            "{variable} is named before the advice that introduces it:\n{out}"
+        );
+    }
+}
+
+#[then("the failure does not state that uv could not verify a certificate")]
+async fn failure_does_not_state_a_certificate_failure(world: &mut E2eWorld) {
+    let out = world.stdout_and_stderr();
+    let stated = rocm_core::untrusted_certificate_guidance(rocm_core::CertificateClient::Uv, false)
+        .lines()
+        .next()
+        .expect("the guidance has a first line")
+        .to_owned();
+    let stated = stated
+        .split(" A proxy")
+        .next()
+        .expect("the guidance opening ends before its first sentence break")
+        .to_owned();
+    assert!(
+        !out.contains(&stated),
+        "a failure the CLI did not read was reported as a certificate failure:\n{out}"
+    );
+}
+
+#[then("the failure words its certificate advice as applying only if uv's output reports one")]
+async fn failure_words_its_advice_as_conditional(world: &mut E2eWorld) {
+    let out = world.stdout_and_stderr();
+    assert!(
+        out.contains(&conditional_hint_opening()),
+        "the failure does not carry the conditional advice:\n{out}"
+    );
+}
+
+#[then("the install went no further than uv's request for a managed Python")]
+async fn install_stopped_at_the_python_request(world: &mut E2eWorld) {
+    let log = uv_log(world);
+    assert!(
+        matches!(
+            log.lines().collect::<Vec<_>>().as_slice(),
+            [run] if run.starts_with("python install ")
+        ),
+        "uv should have been asked for a managed Python once and for nothing after it:\n{log}"
+    );
+}
+
+/// The same state claim as `the preview installed no runtime`, for a real install
+/// that failed before it finished: the install only writes into the runtimes
+/// folder once its steps have succeeded, so a failure at the first one leaves it
+/// empty.
+#[then("no runtime was installed")]
+async fn no_runtime_was_installed(world: &mut E2eWorld) {
+    assert_no_runtime_files(world);
+}
+
+#[then("the second install got past the certificate check and asked uv for the next step")]
+async fn second_install_got_past_the_certificate_check(world: &mut E2eWorld) {
+    let log = uv_log(world);
+    let asked_for_python = log
+        .lines()
+        .filter(|run| run.starts_with("python install "))
+        .count();
+    assert_eq!(
+        asked_for_python, 2,
+        "each try should ask uv for the managed Python once:\n{log}"
+    );
+    assert!(
+        log.lines().any(|run| run.starts_with("python find ")),
+        "the second install never got past `uv python install`:\n{log}\n{}",
+        world.stdout_and_stderr()
+    );
+    let out = world.stdout_and_stderr();
+    assert!(
+        !out.contains("UnknownIssuer"),
+        "the second install still reports the certificate failure:\n{out}"
+    );
+}
+
+#[given("the recording uv says whether its stderr is a terminal")]
+async fn recording_uv_reports_its_stderr(world: &mut E2eWorld) {
+    world
+        .command_env
+        .push(("FAKE_UV_REPORT_STDERR_TERMINAL", "1".into()));
+}
+
+/// The PTY spawn does not apply `command_env_remove`, so the variables the Given
+/// clears are set empty here, which the recording `uv` reads as not set.
+#[when(
+    "the user installs a wheel SDK for arch gfx1200 pinned to an earlier ROCm 7 release under a real terminal"
+)]
+async fn install_earlier_release_under_pty(world: &mut E2eWorld) {
+    for variable in ["SSL_CERT_FILE", "UV_SYSTEM_CERTS", "UV_NATIVE_TLS"] {
+        world.command_env.push((variable, "".into()));
+    }
+    let mut session = TuiSession::spawn(world, &EARLIER_RELEASE_INSTALL)
+        .unwrap_or_else(|e| panic!("failed to spawn `rocm install sdk` under a pty: {e}"));
+    session
+        .grow_rows(60)
+        .unwrap_or_else(|e| panic!("failed to grow the pty's row count: {e}"));
+    world.tui = Some(session);
+}
+
+#[then("the terminal shows that uv was given the terminal for its progress output")]
+async fn terminal_shows_uv_was_given_the_terminal(world: &mut E2eWorld) {
+    let session = world
+        .tui
+        .as_mut()
+        .expect("no pty session for the SDK install");
+    session
+        .wait_for_screen("fake-uv: stderr is a terminal", PTY_SCREEN_TIMEOUT)
+        .await
+        .unwrap_or_else(|e| panic!("uv was not given the terminal: {e}"));
+    let screen = session.screen_text();
+    assert!(
+        !screen.contains("stderr is not a terminal"),
+        "a uv step was run with its stderr piped, which hides its progress bars:\n{screen}"
+    );
+}
+
+#[then("the install under the terminal then fails")]
+async fn install_under_the_terminal_fails(world: &mut E2eWorld) {
+    let session = world
+        .tui
+        .as_mut()
+        .expect("no pty session for the SDK install");
+    let code = session
+        .wait_for_exit_code(PTY_SCREEN_TIMEOUT)
+        .await
+        .unwrap_or_else(|e| panic!("the install never ended: {e}"));
+    assert_ne!(
+        code,
+        0,
+        "the install should have failed:\n{}",
+        session.screen_text()
+    );
 }
 
 #[when(
