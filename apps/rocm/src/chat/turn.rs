@@ -1226,6 +1226,24 @@ mod tests {
             "Do not invent shell commands",
             "ROCm CLI Assistant Skill",
             "Treat `localhost` and `127.0.0.1` as the same loopback endpoint",
+            // The grounding for "can I point my app at this model?": which of
+            // the two published endpoints the app needs, how its URL and key
+            // are shaped, what the endpoint refuses, and that no named app is
+            // promised to work. Without these the model answered from
+            // pretraining and told a user an agent CLI "should work
+            // perfectly". They pin wording, so the behavior behind each is
+            // proved elsewhere: `format_http_base_url` in
+            // `apps/rocmd/src/anthropic_proxy.rs` publishes the base URL that
+            // carries no `/v1`, `client_key_is_read_from_either_header` and
+            // `an_empty_x_api_key_falls_back_to_the_authorization_header`
+            // there cover either auth header, and
+            // `request_refuses_what_it_cannot_translate_instead_of_dropping_it`
+            // covers streaming together with tools.
+            "needs the anthropic endpoint, not the OpenAI one",
+            "carries no `/v1`",
+            "`x-api-key`",
+            "streams and carries tools together",
+            "Never promise that a named app will work",
         ] {
             assert!(
                 prompt.contains(expected),
