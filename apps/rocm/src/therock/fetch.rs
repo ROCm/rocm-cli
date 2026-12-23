@@ -407,7 +407,7 @@ where
 /// The CLI's own text reads end here with the guidance for an untrusted
 /// certificate; its file downloads get it from `rocm_core`'s downloader.
 fn guide_certificate_failure(error: anyhow::Error) -> anyhow::Error {
-    rocm_core::guide_untrusted_certificate_failure(error, CertificateClient::RocmCli)
+    rocm_core::advise_on_untrusted_issuer(error, CertificateClient::RocmCli)
 }
 
 /// Puts the step an index fetch belongs to in front of its failure, whatever the

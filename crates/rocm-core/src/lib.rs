@@ -314,7 +314,7 @@ pub use tensorizer_override::{
 };
 pub use terminal::{quotable_in_single_quotes, strip_terminal_control_sequences};
 pub use untrusted_certificate::{
-    CertificateClient, carries_untrusted_certificate_guidance, guide_untrusted_certificate_failure,
+    CertificateClient, advise_on_untrusted_issuer, carries_untrusted_certificate_guidance,
     reports_untrusted_certificate, untrusted_certificate_guidance,
     with_untrusted_certificate_guidance,
 };

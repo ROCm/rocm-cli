@@ -216,7 +216,7 @@ fn retry_download(
                 let retryable = error.retryable && attempts < DOWNLOAD_MAX_ATTEMPTS;
                 if !retryable {
                     let _ = fs::remove_file(partial_path);
-                    return Err(crate::guide_untrusted_certificate_failure(
+                    return Err(crate::advise_on_untrusted_issuer(
                         error.error,
                         crate::CertificateClient::RocmCli,
                     ));

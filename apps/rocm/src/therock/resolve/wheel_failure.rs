@@ -137,7 +137,7 @@ mod tests {
     fn a_certificate_failure_of_the_uv_binary_download_ends_with_the_cli_guidance() {
         // The layers the real failure has: the downloader's own error, guided, and
         // the context `ensure_uv_binary` puts on it.
-        let downloaded = rocm_core::guide_untrusted_certificate_failure(
+        let downloaded = rocm_core::advise_on_untrusted_issuer(
             anyhow::anyhow!(
                 "failed to download https://example.test/uv/uv.tar.gz: tls connection init \
                  failed: invalid peer certificate: UnknownIssuer"

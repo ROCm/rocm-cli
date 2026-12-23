@@ -10,7 +10,7 @@
 //! `invalid peer certificate: UnknownIssuer` and nothing says what to do.
 //! [`reports_untrusted_certificate`] is the one classifier; the guidance is
 //! appended to a message the caller words by [`with_untrusted_certificate_guidance`]
-//! and to an error the caller only relays by [`guide_untrusted_certificate_failure`],
+//! and to an error the caller only relays by [`advise_on_untrusted_issuer`],
 //! so the advice always follows the same decision the caller relied on.
 //!
 //! Only `UnknownIssuer` qualifies. An expired certificate or one issued for
@@ -131,7 +131,7 @@ pub fn with_untrusted_certificate_guidance(
 /// gives. A caller that relays an error it did not raise, as the CLI's own
 /// downloads do, uses this one where a caller that words its own message uses
 /// that one.
-pub fn guide_untrusted_certificate_failure(
+pub fn advise_on_untrusted_issuer(
     error: anyhow::Error,
     client: CertificateClient,
 ) -> anyhow::Error {
@@ -182,7 +182,7 @@ mod tests {
 
     #[test]
     fn a_certificate_failure_ends_with_the_clients_guidance_once() {
-        let guided = guide_untrusted_certificate_failure(
+        let guided = advise_on_untrusted_issuer(
             anyhow::anyhow!(CLI_CERTIFICATE_TEXT),
             CertificateClient::RocmCli,
         );
@@ -197,7 +197,7 @@ mod tests {
             "the failure, a blank line, then the guidance"
         );
 
-        let twice = guide_untrusted_certificate_failure(guided, CertificateClient::RocmCli);
+        let twice = advise_on_untrusted_issuer(guided, CertificateClient::RocmCli);
         assert_eq!(
             format!("{twice:#}"),
             message,
@@ -210,7 +210,7 @@ mod tests {
         let error = anyhow::anyhow!("HTTP 404 while fetching https://example.test/simple/")
             .context("failed to fetch https://example.test/simple/");
         let before = format!("{error:?}");
-        let guided = guide_untrusted_certificate_failure(error, CertificateClient::RocmCli);
+        let guided = advise_on_untrusted_issuer(error, CertificateClient::RocmCli);
         assert_eq!(format!("{guided:?}"), before);
     }
 
@@ -221,10 +221,8 @@ mod tests {
             "invalid peer certificate: UnknownIssuer",
             CertificateClient::Uv,
         );
-        let guided = guide_untrusted_certificate_failure(
-            anyhow::anyhow!("{uv_failure}"),
-            CertificateClient::RocmCli,
-        );
+        let guided =
+            advise_on_untrusted_issuer(anyhow::anyhow!("{uv_failure}"), CertificateClient::RocmCli);
         assert_eq!(format!("{guided:#}"), uv_failure, "left as it was");
     }
 
