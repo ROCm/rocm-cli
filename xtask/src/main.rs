@@ -12,6 +12,7 @@
 mod affected;
 mod amd_smi_launch_contract;
 mod ascii_output_contract;
+mod bump_pins;
 mod catalog;
 mod coverage;
 mod crate_edges;
@@ -127,6 +128,11 @@ pub(crate) enum Command {
     /// publishable file sits in the directory. This is not `release-readiness`,
     /// the nightly summary.
     VerifyDist(verify_dist::Args),
+    /// Keep the pinned Lemonade release current: `check` fails when the pinned
+    /// release's archives do not resolve or no longer hash to the recorded
+    /// digests, and `propose` rewrites the pin, the archive digests and the
+    /// Linux host needs to a newer stable upstream release when there is one.
+    BumpPins(bump_pins::Args),
     /// Print the workspace crates affected by a git range (changed crates, the
     /// crates whose tests read a changed file from outside their own
     /// directory, and their transitive dependents) as `cargo`
@@ -496,6 +502,7 @@ fn run() -> Result<()> {
         } => signing::verify(public_key.as_deref(), &input, &signature)?,
         Command::VerifyPinnedKeys => verify_pinned_keys::run()?,
         Command::VerifyDist(args) => verify_dist::run(&args)?,
+        Command::BumpPins(args) => bump_pins::run(&args)?,
         Command::Affected { base } => affected::run(base)?,
         command @ Command::PrePushCheck { .. } => run_pre_push_check(command, prepush::run)?,
         Command::CheckCrateEdges => crate_edges::run()?,
@@ -733,6 +740,32 @@ mod tests {
         assert_eq!(
             super::requested_exit_status(&anyhow::anyhow!("an ordinary failure")),
             None
+        );
+    }
+
+    #[test]
+    fn bump_pins_takes_a_mode_and_propose_takes_its_outputs() {
+        assert!(matches!(
+            Cli::try_parse_from(["xtask", "bump-pins", "check"])
+                .expect("check parses")
+                .command,
+            Command::BumpPins(_)
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "xtask",
+                "bump-pins",
+                "propose",
+                "--body-out",
+                "body.md",
+                "--github-output",
+                "out",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["xtask", "bump-pins"]).is_err(),
+            "a mode is required"
         );
     }
 
