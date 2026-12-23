@@ -977,8 +977,7 @@ fn engine_error_text(error: Option<crate::EngineErrorDetail>) -> String {
 #[cfg(test)]
 mod tests {
     // How the client is tested. The pure parts (the command a call builds,
-    // `decode_engine_response`, stderr collection, `Utf8Carry`) run on every
-    // platform; the tests that start a child run it against `FakeEngine`
+    // `decode_engine_response`, stderr collection) run on every platform; the tests that start a child run it against `FakeEngine`
     // (`fake_engine.rs`), a shell-script engine that records its argv, environment
     // and stdin, and are `#[cfg(unix)]`. The `rocm` and `rocmd` callers
     // (`apps/rocm/src/engine_ipc.rs`, `apps/rocmd/src/engine_ipc.rs`) run their own
