@@ -21,7 +21,7 @@
 use crate::command_capture::{self, CommandCapture, CommandOutcome};
 use crate::human_format::truncate_chars_with;
 use anyhow::{Context, Result, bail};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -302,9 +302,38 @@ impl Capture {
 ///
 /// `label` names the subject in error messages (e.g. `"process"`,
 /// `"sandbox process"`).
-pub fn run_with_timeout(mut command: Command, timeout: Duration, label: &str) -> Result<Output> {
+pub fn run_with_timeout(command: Command, timeout: Duration, label: &str) -> Result<Output> {
+    run_with_optional_input(command, None, timeout, label)
+}
+
+/// [`run_with_timeout`] for a child that reads its input from stdin: `input` is
+/// written to it and stdin is then closed, so a child that reads to EOF sees
+/// exactly `input`.
+///
+/// The bounds are [`run_with_timeout`]'s, and the write is covered by them. It
+/// happens on its own thread, after the readers are running, so a child that
+/// fills its output pipe before it has read all of `input` cannot stall the call
+/// in the write, and a child that never reads is ended by the deadline like any
+/// other. A write that fails — the child exited without reading all of its input
+/// — is not an error of this call: the child's own status and output say what it
+/// made of the input it got, and that is the only account worth reporting.
+pub fn run_with_timeout_and_input(
+    command: Command,
+    input: &[u8],
+    timeout: Duration,
+    label: &str,
+) -> Result<Output> {
+    run_with_optional_input(command, Some(input), timeout, label)
+}
+
+fn run_with_optional_input(
+    mut command: Command,
+    input: Option<&[u8]>,
+    timeout: Duration,
+    label: &str,
+) -> Result<Output> {
     let (child, stdout, stderr) =
-        spawn_captured(&mut command).with_context(|| format!("failed to spawn {label}"))?;
+        spawn_captured(&mut command, input).with_context(|| format!("failed to spawn {label}"))?;
     run_captured(child, stdout, stderr, timeout, label)
 }
 
@@ -323,7 +352,7 @@ pub fn run_bounded(mut command: Command, timeout: Duration, label: &str) -> Comm
         .chain(command.get_args())
         .map(|part| part.to_string_lossy().into_owned())
         .collect();
-    match spawn_captured(&mut command) {
+    match spawn_captured(&mut command, None) {
         Err(error) => CommandCapture::from_run(
             argv,
             CommandOutcome::from_spawn_error(error.kind()),
@@ -338,11 +367,19 @@ pub fn run_bounded(mut command: Command, timeout: Duration, label: &str) -> Comm
     }
 }
 
-/// Start `command` with null stdin and both output pipes drained from the first
-/// moment, which is what lets the wait loop be bounded at all.
-fn spawn_captured(command: &mut Command) -> std::io::Result<(Child, Capture, Capture)> {
+/// Start `command` with both output pipes drained from the first moment, which
+/// is what lets the wait loop be bounded at all. Stdin is null, or is `input`
+/// followed by EOF when there is some.
+fn spawn_captured(
+    command: &mut Command,
+    input: Option<&[u8]>,
+) -> std::io::Result<(Child, Capture, Capture)> {
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -350,6 +387,22 @@ fn spawn_captured(command: &mut Command) -> std::io::Result<(Child, Capture, Cap
     // later: `wait_with_output` reads the handles it owns, and these are gone.
     let stdout = Capture::draining(child.stdout.take());
     let stderr = Capture::draining(child.stderr.take());
+    // On its own thread, so a child that does not read its input cannot stall
+    // this call in the write, and after the readers are started, so a child that
+    // fills an output pipe before it reads is already being drained.
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        let input = input.to_vec();
+        thread::spawn(move || {
+            // Dropping `stdin` at the end of the thread is what delivers EOF. A
+            // failed write is dropped: see `run_with_timeout_and_input`. The
+            // thread ends when the child exits or is killed, because that closes
+            // the read end and fails any write still blocked on it. `rocm` runs
+            // with SIGPIPE at its default action, under which that same closed
+            // pipe would end the whole process before the write could fail, so
+            // the write is guarded (see `crate::sigpipe`).
+            let _ = crate::with_sigpipe_ignored(|| stdin.write_all(&input));
+        });
+    }
     Ok((child, stdout, stderr))
 }
 
@@ -768,6 +821,191 @@ mod tests {
         command.args(["-c", script.as_str()]);
 
         assert_the_child_is_given_an_empty_stdin(command);
+    }
+
+    /// More than any pipe buffer holds (64 KiB on Linux, less on Windows), so a
+    /// write of it cannot complete without the child reading, or the child
+    /// going away.
+    #[cfg(unix)]
+    const INPUT_LARGER_THAN_A_PIPE: usize = 1024 * 1024;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_is_given_the_input_and_then_end_of_file() {
+        // `cat` copies stdin to stdout until EOF, so it returns the input only
+        // if every byte arrived and stdin was then closed. An input left open
+        // would wait out the deadline instead.
+        let input = "alpha\nbeta\n".repeat(4);
+        let mut command = Command::new("cat");
+        command.args(["-"]);
+
+        let output = run_with_timeout_and_input(
+            command,
+            input.as_bytes(),
+            Duration::from_secs(5),
+            "process",
+        )
+        .expect("a child that reads its input to EOF must finish");
+
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), input);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_input_larger_than_a_pipe_does_not_stall_a_child_that_prints_first() {
+        // The child fills its stdout pipe before it reads any input, so each side
+        // waits on the other unless the output is drained while the input is
+        // written: 200000 bytes is above every pipe buffer, and a write made
+        // inline before the readers start never returns. The call runs on its own
+        // thread so that regression fails this test instead of hanging the run.
+        let input = vec![b'x'; INPUT_LARGER_THAN_A_PIPE];
+        let mut command = Command::new("sh");
+        command.args(["-c", "head -c 200000 /dev/zero; cat > /dev/null"]);
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let result =
+                run_with_timeout_and_input(command, &input, Duration::from_secs(20), "process");
+            let _ = sender.send(result);
+        });
+        let output = receiver
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the call stalled in the write instead of returning")
+            .expect("the call must finish rather than time out");
+
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout.len(), 200_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_exits_without_reading_its_input_is_not_an_error() {
+        // The write meets a closed pipe part-way through. What the child made of
+        // its input is in its status and output, which is all this reports.
+        let input = vec![b'x'; INPUT_LARGER_THAN_A_PIPE];
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo done"]);
+
+        let output =
+            run_with_timeout_and_input(command, &input, Duration::from_secs(10), "process")
+                .expect("a failed write must not turn a finished child into an error");
+
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "done");
+    }
+
+    /// The write to a child that has exited must not end a process that runs with
+    /// SIGPIPE at its default action, which `rocm` does. The test harness leaves
+    /// SIGPIPE ignored, so the check runs in a re-executed copy of this test
+    /// binary that installs the default action first, as
+    /// `engine_stdin_write_under_sig_dfl_is_guarded_not_fatal` in
+    /// [`crate::sigpipe`] does for the engine client.
+    #[cfg(unix)]
+    #[test]
+    #[allow(unsafe_code)] // libc::signal, to install the default action in the child
+    fn input_written_to_a_child_that_exited_does_not_kill_a_process_with_default_sigpipe() {
+        if std::env::var_os("ROCM_TEST_BOUNDED_SIGPIPE_ARM").is_some() {
+            // SAFETY: installing a signal disposition is always safe.
+            unsafe {
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            }
+            let input = vec![b'x'; INPUT_LARGER_THAN_A_PIPE];
+            let output = run_with_timeout_and_input(
+                Command::new("true"),
+                &input,
+                Duration::from_secs(10),
+                "process",
+            )
+            .expect("a child that exited without reading must not fail the call");
+            assert!(output.status.success(), "{output:?}");
+            // The writer meets the closed pipe on its own thread, after the call
+            // may already have returned: stay alive long enough for it to.
+            thread::sleep(Duration::from_millis(500));
+            return;
+        }
+
+        let status = Command::new(std::env::current_exe().expect("current test executable"))
+            .args([
+                "process::bounded::tests::input_written_to_a_child_that_exited_does_not_kill_a_process_with_default_sigpipe",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("ROCM_TEST_BOUNDED_SIGPIPE_ARM", "1")
+            .status()
+            .expect("re-exec the test arm in a child process");
+
+        assert!(
+            status.success(),
+            "the write to an exited child ended the process: {status:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_never_reads_its_input_still_ends_at_the_deadline() {
+        for shell in grandchild_shells() {
+            // A non-interactive shell gives a background command `/dev/null` as
+            // its stdin, so a bare `sleep 30 &` would not hold the pipe. The
+            // shell saves its own stdin on descriptor 3 and the `sleep` is
+            // redirected from it, which makes the `sleep` a grandchild holding
+            // the input pipe's read end after the shell is killed at the
+            // deadline. The input cannot be written past the pipe's capacity
+            // while that is open, so a call that waited for its write would
+            // wait out the 30 seconds.
+            let input = vec![b'x'; INPUT_LARGER_THAN_A_PIPE];
+            let mut command = Command::new(shell);
+            command.args(["-c", "exec 3<&0; sleep 30 <&3 & wait"]);
+
+            let started = Instant::now();
+            let error =
+                run_with_timeout_and_input(command, &input, Duration::from_secs(1), "process")
+                    .expect_err("a child that outlives its timeout must fail");
+            let elapsed = started.elapsed();
+
+            assert!(
+                error.to_string().contains("exceeded 1s timeout"),
+                "the timeout must be reported as one, under {shell}: {error}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "the call must return at its deadline rather than waiting for the write, but \
+                 under {shell} it took {elapsed:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_grandchild_holding_the_pipe_does_not_hold_a_call_that_was_given_input() {
+        for shell in grandchild_shells() {
+            // The #623 shape, through the entry point that takes input: the
+            // child reads its input, answers and exits 0 at once, leaving a
+            // background `sleep` that holds the write end of both output pipes.
+            let mut command = Command::new(shell);
+            command.args(["-c", "cat > /dev/null; echo ready; sleep 5 &"]);
+
+            let started = Instant::now();
+            let output = run_with_timeout_and_input(
+                command,
+                b"requirements\n",
+                Duration::from_secs(20),
+                "process",
+            )
+            .expect("a child that exits cleanly must not be reported as a timeout");
+            let elapsed = started.elapsed();
+
+            assert!(output.status.success(), "under {shell}: {output:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                "ready",
+                "what the child wrote before exiting must still arrive, under {shell}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "the call must not wait for the grandchild, but under {shell} it took {elapsed:?}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -1963,5 +2201,30 @@ mod tests {
         );
 
         assert_the_child_is_given_an_empty_stdin(fixture.command());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_child_is_given_the_input_it_reads_from_stdin() {
+        // `set /p` reads one line of stdin, which is all the delivery of the
+        // input needs to show on this platform.
+        let fixture = WindowsFixture::script(
+            "stdin-input",
+            "@echo off\r\nset \"LINE=none\"\r\nset /p LINE=\r\necho got:%LINE%\r\n",
+        );
+
+        let output = run_with_timeout_and_input(
+            fixture.command(),
+            b"requirements\r\n",
+            Duration::from_secs(10),
+            "process",
+        )
+        .expect("a child that reads one line of its input must finish");
+
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("got:requirements"),
+            "{output:?}"
+        );
     }
 }
