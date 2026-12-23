@@ -9609,3 +9609,127 @@ async fn assert_report_names_the_distribution_sdk_release(world: &mut E2eWorld) 
         "the report must name the installed SDK's release, not `none`:\n{report:#}"
     );
 }
+
+// ── `--distro` with a `rocminfo` that never finishes ───────────────
+
+/// The name the planted distribution is listed under and asked for by.
+const PLANTED_DISTRO: &str = "Ubuntu";
+
+/// `"Ubuntu\r\n"` in UTF-16LE, as `wsl.exe -l -q` prints it, as octal escapes for
+/// `printf`.
+const PLANTED_DISTRO_LISTING: &str =
+    r"\125\000\142\000\165\000\156\000\164\000\165\000\015\000\012\000";
+
+#[given("a WSL distribution below the supported release whose rocminfo never finishes")]
+async fn wsl_distribution_below_the_floor_whose_rocminfo_never_finishes(world: &mut E2eWorld) {
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .to_owned();
+    // The distribution's filesystem, as far as the probe script reads it: the
+    // WSL plumbing present, and a release below the floor, which the script reads
+    // after it has run `rocminfo`.
+    let distro = root.join("distro-root");
+    for dir in ["dev", "usr/lib/wsl/lib", "opt/rocm/lib", "etc"] {
+        std::fs::create_dir_all(distro.join(dir)).expect("failed to create the distribution root");
+    }
+    for file in [
+        "dev/dxg",
+        "usr/lib/wsl/lib/libdxcore.so",
+        "opt/rocm/lib/librocdxg.so",
+    ] {
+        std::fs::write(distro.join(file), "").expect("failed to plant a distribution file");
+    }
+    std::fs::write(
+        distro.join("etc/os-release"),
+        "ID=ubuntu\nVERSION_ID=\"22.04\"\n",
+    )
+    .expect("failed to plant the release file");
+    // `exec` makes the sleep the process that is waited for, so killing it leaves
+    // nothing behind holding the script's output open; it is named by path for the
+    // reason `examine-122`'s stand-in is.
+    let distro_bin = root.join("distro-bin");
+    std::fs::create_dir_all(&distro_bin).expect("failed to create the distribution's bin");
+    rocm_core::fake_executable::write_fake_executable(
+        &distro_bin.join("rocminfo"),
+        "#!/bin/sh\nexec /bin/sleep 120\n",
+    )
+    .expect("failed to plant the hanging rocminfo");
+    // `wsl.exe -l -q` lists the distribution; `wsl.exe -d NAME --exec /bin/sh -c
+    // SCRIPT` runs SCRIPT for real, with the absolute paths it reads moved under the
+    // distribution root and the planted `rocminfo` first on the PATH it sees.
+    let wsl_bin = root.join("wsl-bin");
+    std::fs::create_dir_all(&wsl_bin).expect("failed to create the wsl.exe directory");
+    let wsl = format!(
+        "#!/bin/sh\ncase \"$1\" in\n-l) printf '{PLANTED_DISTRO_LISTING}' ;;\n-d)\n  script=$(printf '%s' \"$6\" | sed -E 's#(^|[ \"=])/(dev|usr|opt|etc)/#\\1{root}/\\2/#g')\n  PATH='{bin}':\"$PATH\" exec /bin/sh -c \"$script\" ;;\nesac\n",
+        root = distro.display(),
+        bin = distro_bin.display(),
+    );
+    rocm_core::fake_executable::write_fake_executable(&wsl_bin.join("wsl.exe"), wsl)
+        .expect("failed to plant wsl.exe");
+    // The planted `wsl.exe` first, then the runner's own PATH untouched: the
+    // script's `timeout`, `uname` and `grep` are the runner's.
+    let path = std::env::join_paths(std::iter::once(wsl_bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .expect("PATH entries cannot hold a separator");
+    world.command_env.retain(|(key, _)| *key != "PATH");
+    world.command_env.push(("PATH", path));
+}
+
+#[when("the user diagnoses that distribution in machine-readable form")]
+async fn user_diagnoses_the_planted_distribution_json(world: &mut E2eWorld) {
+    // Off the executor: the run waits out the script's own limit for `rocminfo`,
+    // and a wait on the thread the whole suite is polled on would stall the
+    // scenarios running beside it.
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(
+        world,
+        &["diagnose", "--distro", PLANTED_DISTRO, "--json"],
+    )
+    .await;
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the diagnosis completes and does not refuse the inspection")]
+async fn assert_the_planted_distribution_was_diagnosed(world: &mut E2eWorld) {
+    let out = world.cli_output.clone().expect("no CLI output");
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "the diagnosis of a distribution whose rocminfo never finishes must complete:\n{out}\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("could not inspect") && !out.contains("could not inspect"),
+        "the inspection was refused instead of cutting off only rocminfo:\n{out}\n{stderr}"
+    );
+    serde_json::from_str::<serde_json::Value>(&out).unwrap_or_else(|err| {
+        panic!("the diagnosis is not a JSON report ({err}):\n{out}\n{stderr}")
+    });
+}
+
+#[then("the diagnosis reports the distribution's release as below the supported floor")]
+async fn assert_the_planted_distribution_release_was_read(world: &mut E2eWorld) {
+    let out = world.cli_output.clone().expect("no CLI output");
+    let report: serde_json::Value = serde_json::from_str(&out)
+        .unwrap_or_else(|err| panic!("the diagnosis is not a JSON report ({err}):\n{out}"));
+    // The release is a line the script prints after it has run `rocminfo`, so
+    // reading it shows the rest of the script was kept, not only that a report
+    // came back.
+    let kept = report["matched"]
+        .as_array()
+        .expect("the report has no `matched` list")
+        .iter()
+        .filter(|finding| finding["id"] == "fix-wsl-5-distro-too-old")
+        .flat_map(|finding| finding["evidence"].as_array().into_iter().flatten())
+        .filter_map(serde_json::Value::as_str)
+        .any(|line| line.contains("ubuntu 22.04"));
+    assert!(
+        kept,
+        "the distribution's release, read after the hung rocminfo, must reach the diagnosis:\n{report:#}"
+    );
+}

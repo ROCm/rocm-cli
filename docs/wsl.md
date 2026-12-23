@@ -397,15 +397,27 @@ Resolve that error first, then run `rocm diagnose --distro` again.
 
 If it reports `could not inspect '<name>'; wsl.exe timed out after <n> s, so the
 probe inside the distribution did not finish`, the distribution did not stop:
-it was slow to start, or a command in the probe did not finish in time. The probe
-runs `rocminfo`, which has no limit of its own inside the probe. To see whether
-it hangs, run it inside the distro:
+it was slow to start, or a command in the probe did not finish in time. Where the
+distribution has a `timeout` command, the probe gives `rocminfo` a limit of its
+own, well under the limit for the whole probe, so a `rocminfo` that hangs no
+longer causes this refusal. The diagnosis runs on the other facts instead, and
+its only effect on the findings is that the `fix-wsl-6` case "plumbing complete
+but no GPU enumerated" has no evidence from this distribution, as when
+`rocminfo` is not found; `rocm diagnose --distro` does not print that `rocminfo`
+did not answer. A `rocminfo` that needs more than its own limit is read the same
+way, where before the probe waited for it until the limit for the whole probe.
+Where the distribution has no `timeout` command, `rocminfo` has no limit inside
+the probe and a hang in it is one way to get this refusal, so it is the first
+thing to check. To see how long `rocminfo` takes in the distro, run it there:
 
 ```powershell
 wsl -d <name> --exec rocminfo
 ```
 
-Fix what hangs, then run `rocm diagnose --distro` again.
+If it hangs, or takes more than a few seconds, fix that first, then run
+`rocm diagnose --distro` again. If it answers at once, the time went into
+starting the distribution: run the `echo ok` command above once to start it, then
+run `rocm diagnose --distro` again.
 
 ## What `rocm examine` Reports On WSL
 
