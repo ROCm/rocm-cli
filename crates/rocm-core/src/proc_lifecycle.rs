@@ -334,6 +334,16 @@ impl TerminationOutcome {
         )
     }
 
+    /// Did the stop end with the process gone but without the processes under it
+    /// confirmed gone: [`DescendantsUnconfirmed`](Self::DescendantsUnconfirmed)
+    /// and [`TreeNotSeen`](Self::TreeNotSeen). What an engine's own stop reports
+    /// to its caller, which cannot see the processes under the recorded one once
+    /// that one has exited.
+    #[must_use]
+    pub const fn descendants_unconfirmed(self) -> bool {
+        matches!(self, Self::DescendantsUnconfirmed | Self::TreeNotSeen)
+    }
+
     /// Did the process stop without needing a forced kill (or was it already
     /// gone / recycled)? Only `true` when no `SIGKILL` was required.
     #[must_use]
@@ -484,7 +494,7 @@ fn terminate_verified_with(
         if tree {
             crate::process::signal_snapshot(id.pid, &members, libc::SIGTERM);
         } else {
-            send_signal(id, Signal::Term, false);
+            send_signal(id, Signal::Term);
         }
         if wait_for_all_exit(&members, grace) {
             return after_unread_tree(tree_read, TerminationOutcome::Graceful);
@@ -524,25 +534,26 @@ fn terminate_verified_with(
                 }
                 SettledTree::RootOnly => tree_read = false,
                 // The root stopped being the named process since the check just
-                // above: nothing new is known, and the loop below reaches what
-                // is already in the snapshot without signalling the root.
+                // above, and no read had listed anything under it: nothing new is
+                // known, and the loop below reaches what is already in the
+                // snapshot without signalling the root.
                 SettledTree::RootChanged | SettledTree::RootUnusable(_) => {}
             }
             if matches!(identity_state(id), IdentityState::Matches) {
                 crate::process::signal_snapshot(id.pid, &members, libc::SIGKILL);
             }
         } else {
-            send_signal(id, Signal::Kill, false);
+            send_signal(id, Signal::Kill);
         }
         #[cfg(windows)]
-        send_signal(id, Signal::Kill, tree);
+        send_signal(id, Signal::Kill);
     }
     for member in &members {
         if member.pid == id.pid || member.start_ticks.is_none() {
             continue;
         }
         if matches!(identity_state(member), IdentityState::Matches) {
-            send_signal(member, Signal::Kill, false);
+            send_signal(member, Signal::Kill);
         }
     }
     if wait_for_all_exit(&members, grace) {
@@ -1141,16 +1152,16 @@ fn wait_for_all_exit(members: &[ProcessIdentity], grace: Duration) -> bool {
 }
 
 #[cfg(not(windows))]
-fn send_signal(id: &ProcessIdentity, signal: Signal, tree: bool) -> bool {
+fn send_signal(id: &ProcessIdentity, signal: Signal) -> bool {
     let raw = match signal {
         Signal::Term => libc::SIGTERM,
         Signal::Kill => libc::SIGKILL,
     };
-    crate::process::signal_process_scope(id, raw, tree)
+    crate::process::signal_process(id.pid, raw)
 }
 
 #[cfg(windows)]
-fn send_signal(id: &ProcessIdentity, signal: Signal, _tree: bool) -> bool {
+fn send_signal(id: &ProcessIdentity, signal: Signal) -> bool {
     debug_assert!(matches!(signal, Signal::Kill));
     crate::terminate_process(id.pid).is_ok()
 }
@@ -1688,6 +1699,48 @@ mod tests {
         reap(child);
     }
 
+    /// The same read after an unsettled one that listed a process under the root:
+    /// that process is still stopped, and the root, which another process holds,
+    /// is not signalled. The stop is not ended `identity_mismatch` over a process it
+    /// had seen running, and it did not see the tree whole.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_root_that_changes_after_an_unsettled_read_leaves_what_was_listed_to_be_stopped() {
+        let (root_child, _) = spawn_ready("echo ready; exec sleep 300");
+        let (under_child, _) = spawn_ready("echo ready; exec sleep 300");
+        let root = ProcessIdentity::capture(root_child.id());
+        let under = ProcessIdentity::capture(under_child.id());
+        let reads = std::cell::Cell::new(0);
+
+        let outcome = terminate_verified_with(
+            &root,
+            KillScope::Tree,
+            Duration::from_secs(5),
+            false,
+            || {
+                reads.set(reads.get() + 1);
+                if reads.get() == 1 {
+                    crate::process::TreeRead::Unsettled(vec![root, under])
+                } else {
+                    crate::process::TreeRead::RootChanged
+                }
+            },
+        );
+
+        assert_eq!(outcome, TerminationOutcome::TreeNotSeen);
+        assert!(
+            is_exited(identity_state(&under)),
+            "what was listed was stopped"
+        );
+        assert_eq!(
+            identity_state(&root),
+            IdentityState::Matches,
+            "the root was not signalled: the read said another process holds its PID"
+        );
+        reap(root_child);
+        reap(under_child);
+    }
+
     /// A root the reads find another process on is not signalled: the stop ends
     /// `identity_mismatch` and the process that is really there keeps running.
     #[cfg(target_os = "linux")]
@@ -1789,6 +1842,23 @@ mod tests {
         // not a stop, not graceful, and its own label.
         assert!(!TerminationOutcome::TreeNotSeen.stopped());
         assert!(!TerminationOutcome::TreeNotSeen.graceful());
+        for outcome in [
+            TerminationOutcome::DescendantsUnconfirmed,
+            TerminationOutcome::TreeNotSeen,
+        ] {
+            assert!(outcome.descendants_unconfirmed(), "{outcome:?}");
+        }
+        for outcome in [
+            TerminationOutcome::AlreadyGone,
+            TerminationOutcome::IdentityMismatch,
+            TerminationOutcome::Unverified,
+            TerminationOutcome::Graceful,
+            TerminationOutcome::Forced,
+            TerminationOutcome::TimedOut,
+            TerminationOutcome::ExitedBeforeTreeKill,
+        ] {
+            assert!(!outcome.descendants_unconfirmed(), "{outcome:?}");
+        }
         assert_eq!(TerminationOutcome::TreeNotSeen.as_str(), "tree_not_seen");
         // A root that exited by itself before its tree kill: not a stop alone.
         assert!(!TerminationOutcome::ExitedBeforeTreeKill.stopped());

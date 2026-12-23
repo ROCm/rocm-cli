@@ -792,11 +792,22 @@ fn render_unconfirmed_service_stop(output: &serde_json::Value) -> String {
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
     {
-        let why = result
-            .and_then(|result| result.pointer("/engine_stop/error"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("it did not answer");
-        let _ = writeln!(text, "  not confirmed: the engine's own stop failed: {why}");
+        let tree_unconfirmed = result
+            .and_then(|result| result.pointer("/engine_stop/descendants_unconfirmed"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if tree_unconfirmed {
+            let _ = writeln!(
+                text,
+                "  not confirmed: the engine's own stop ended its process, but could not confirm that the processes under it are gone, so one of them may still be running; rocm does not keep this warning, so a later stop or listing will find the process gone and report the stop confirmed"
+            );
+        } else {
+            let why = result
+                .and_then(|result| result.pointer("/engine_stop/error"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("it did not answer");
+            let _ = writeln!(text, "  not confirmed: the engine's own stop failed: {why}");
+        }
     }
     let endpoint_key_kept = result
         .and_then(|result| result.get("endpoint_key_kept"))

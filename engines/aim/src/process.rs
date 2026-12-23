@@ -643,6 +643,7 @@ pub(crate) fn stop_service(request: StopRequest) -> Result<StopResponse> {
     Ok(StopResponse {
         stopped,
         graceful: stopped && !request.force,
+        descendants_unconfirmed: false,
     })
 }
 

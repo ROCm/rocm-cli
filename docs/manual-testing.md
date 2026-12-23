@@ -1209,10 +1209,15 @@ processes under it down did not complete, and on Linux because they were not all
 seen, the process table having been unreadable for the process or having kept
 changing while it was read. On Linux a stop that had to escalate to `SIGKILL`
 and did not see the tree whole prints the first of those two lines, as it does
-on Windows. That Linux case is hard to produce by hand; `service-stop-18` stages
-it and the unit tests in
-[proc_lifecycle.rs](../crates/rocm-core/src/proc_lifecycle.rs) cover the stop
-itself. On Windows it names one that was already gone when that step ran
+on Windows. For an engine that ends its own process when asked to stop (vLLM)
+the stop also reports `not confirmed: the engine's own stop ended its process,
+but could not confirm that the processes under it are gone`, because by the time
+the recorded processes are signalled the server's process is already gone.
+Those Linux cases are hard to produce by hand: `service-stop-18` stages the
+first, `service-stop-19` the second and `service-stop-20` the third, and the
+unit tests in [proc_lifecycle.rs](../crates/rocm-core/src/proc_lifecycle.rs)
+cover the stop itself. On Windows it names one that was already gone when that
+step ran
 with no other recorded process confirmed gone (`not confirmed: process <pid>
 (<role>) was already gone when the processes under it were to be taken down`).
 For one it could not verify, it names an operating-system command to check on

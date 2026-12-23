@@ -112,8 +112,18 @@ pub(crate) fn stop_managed_service_via(
     // stop was running — those are processes it never touched, and claiming the
     // service stopped, clearing their PIDs or dropping the key they serve with
     // would each be false.
-    let engine_stop_confirms = !rocm_core::engine_stop_decides_confirmation(&stopping.engine)
-        || engine_stop.as_ref().is_some_and(Result::is_ok);
+    //
+    // An engine `Stop` that ended its process but could not confirm the processes
+    // under it gone decides as well, for any engine: it has ended the recorded
+    // process by the time the PIDs are signalled, so the pass below finds it gone
+    // and cannot see what was under it. vLLM's `EngineCore` worker is that case.
+    let engine_left_descendants_unconfirmed = matches!(
+        &engine_stop,
+        Some(Ok(response)) if response.descendants_unconfirmed
+    );
+    let engine_stop_confirms = (!rocm_core::engine_stop_decides_confirmation(&stopping.engine)
+        || engine_stop.as_ref().is_some_and(Result::is_ok))
+        && !engine_left_descendants_unconfirmed;
     let all_stopped = stops.iter().all(|stop| stop.stopped())
         && record.is_covered_by_stop_of(&stopping)
         && engine_stop_confirms;
@@ -212,6 +222,7 @@ fn engine_stop_report(engine_stop: Option<Result<StopResponse>>) -> Value {
             "attempted": true,
             "stopped": response.stopped,
             "graceful": response.graceful,
+            "descendants_unconfirmed": response.descendants_unconfirmed,
         }),
         Some(Err(error)) => json!({
             "attempted": true,
@@ -753,6 +764,7 @@ mod tests {
                 Ok(StopResponse {
                     stopped: true,
                     graceful: false,
+                    descendants_unconfirmed: false,
                 })
             },
         );
@@ -798,6 +810,49 @@ mod tests {
         let reloaded = reloaded?;
         assert_ne!(reloaded.status, "stopped");
         assert!(reloaded.stop_requested_unix_ms.is_some());
+        Ok(())
+    }
+
+    /// A PID-supervised engine whose own `Stop` ended its process but could not
+    /// confirm the processes under it gone (vLLM and its `EngineCore` worker): the
+    /// recorded-PID pass then finds the process already gone, which is a stop, and
+    /// the engine's word is what keeps the service unconfirmed. The record, its
+    /// stop request and the key are kept for the liveness refresh, and the report
+    /// says why.
+    #[test]
+    fn an_engine_stop_that_could_not_confirm_its_descendants_leaves_the_stop_unconfirmed()
+    -> Result<()> {
+        let (root, paths) = temp_app_paths("stop-engine-descendants-unconfirmed");
+        paths.ensure()?;
+        let service_id = "svc-stop-engine-descendants-unconfirmed";
+        seed_service_for_engine(&paths, service_id, 11464, "vllm")?;
+        let key_path = rocm_engine_protocol::endpoint_key_file_path(&paths, service_id);
+        fs::create_dir_all(paths.services_dir())?;
+        fs::write(&key_path, "secret-key")?;
+
+        let report = stop_managed_service_via(
+            &paths,
+            service_id,
+            |_| rocm_core::TerminationOutcome::AlreadyGone,
+            |_, _| {
+                Ok(StopResponse {
+                    stopped: false,
+                    graceful: false,
+                    descendants_unconfirmed: true,
+                })
+            },
+        );
+        let reloaded = load_service_record(&paths, service_id);
+        let key_kept = key_path.exists();
+        fs::remove_dir_all(root).ok();
+
+        let report = report?;
+        assert_eq!(report["stopped"], false, "{report}");
+        assert_eq!(report["engine_stop"]["descendants_unconfirmed"], true);
+        let reloaded = reloaded?;
+        assert_ne!(reloaded.status, "stopped");
+        assert!(reloaded.stop_requested_unix_ms.is_some());
+        assert!(key_kept, "an unconfirmed stop keeps the key");
         Ok(())
     }
 
@@ -983,6 +1038,7 @@ mod tests {
                     Ok(StopResponse {
                         stopped: true,
                         graceful: true,
+                        descendants_unconfirmed: false,
                     })
                 },
             );

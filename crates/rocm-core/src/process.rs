@@ -45,7 +45,7 @@ pub(crate) use bounded::{MAX_QUOTED_OUTPUT_CHARS, truncate_to_chars};
 pub use bounded::{run_bounded, run_with_timeout};
 pub(crate) use tree::{SettledTree, TreeRead, process_tree_identities, read_settled_tree};
 #[cfg(not(windows))]
-pub(crate) use tree::{signal_process_scope, signal_snapshot};
+pub(crate) use tree::{signal_process, signal_snapshot};
 
 /// Outcome of a detached Windows spawn that was briefly watched for an early exit.
 ///
@@ -1366,24 +1366,52 @@ mod tree_properties;
 mod tests {
     use super::*;
 
-    /// `terminate_process_tree` through the wrapper, on a real process: a live one
-    /// is signalled and gone, and one that is already gone is a success, not an
-    /// error, because the goal is met. The cases that are errors (another process
-    /// on the PID, one that cannot be confirmed) are the signalling decision's, and
-    /// are asserted where it is made, in `process::tree`.
+    /// A process tree is stopped through `terminate_process_tree`: the process and
+    /// the one under it are signalled, and a process that is already gone is a
+    /// success, not an error, because the goal is met.
     #[cfg(target_os = "linux")]
     #[test]
-    fn terminating_a_process_tree_signals_a_live_process_and_accepts_one_already_gone() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("300")
+    fn terminating_a_process_tree_signals_the_process_and_the_one_under_it() {
+        use std::io::{BufRead, BufReader};
+
+        let mut root = std::process::Command::new("sh")
+            .args(["-c", "sleep 300 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
             .spawn()
-            .expect("spawn a process to stop");
-        let pid = child.id();
+            .expect("spawn a process with one under it");
+        let mut line = String::new();
+        BufReader::new(root.stdout.take().expect("piped stdout"))
+            .read_line(&mut line)
+            .expect("the PID of the process under it");
+        let under: u32 = line.trim().parse().expect("a PID");
+        let under_identity = crate::proc_lifecycle::ProcessIdentity::capture(under);
+        let pid = root.id();
 
-        terminate_process_tree(pid).expect("a live process is signalled");
-        let status = child.wait().expect("reap it");
-        assert!(!status.success(), "it was ended by the signal: {status:?}");
+        let result = terminate_process_tree(pid);
+        let status = root.wait().expect("reap the root");
+        // The signal is delivered at once but the exit is not, and the process was
+        // handed to init when its parent went, so it is given a moment to go.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut under_state = crate::proc_lifecycle::identity_state(&under_identity);
+        while !matches!(under_state, crate::proc_lifecycle::IdentityState::Gone)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            under_state = crate::proc_lifecycle::identity_state(&under_identity);
+        }
+        if !matches!(under_state, crate::proc_lifecycle::IdentityState::Gone) {
+            let _ = tree::signal_process(under, libc::SIGKILL);
+        }
 
+        result.expect("the tree is signalled");
+        assert!(
+            !status.success(),
+            "the root was ended by the signal: {status:?}"
+        );
+        assert!(
+            matches!(under_state, crate::proc_lifecycle::IdentityState::Gone),
+            "the process under it was signalled too: {under_state:?}"
+        );
         terminate_process_tree(pid).expect("a process that is gone is not an error");
     }
 

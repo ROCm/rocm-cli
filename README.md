@@ -2831,6 +2831,10 @@ gone, while a process under it may still be running:
   not be read for it, or kept changing while it was read. This is reported as
   `exited when asked to stop` when `SIGTERM` was enough, and as `exited` like
   the Windows cases when the stop had to use `SIGKILL`
+- For an engine that ends its own process when asked to stop (vLLM), the
+  engine's own stop could not confirm that the processes under its process are
+  gone; this is reported as `the engine's own stop ended its process, but could
+  not confirm that the processes under it are gone`
 
 It names it because, in each case, one of the processes under it might still be
 running.

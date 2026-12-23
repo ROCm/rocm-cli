@@ -814,7 +814,7 @@ fn mcp_stop_server_reply(service_id: &str, stopped: Value) -> Value {
         // structured result names the PID that could not be confirmed.
         tool_error(
             format!(
-                "Could not confirm that managed service `{service_id}` stopped; a recorded process may still be running. Its record, which names the processes it last recorded, and any endpoint key, which the server may still be enforcing, were kept; see `pid_outcomes`."
+                "Could not confirm that managed service `{service_id}` stopped; a recorded process, or a process under one, may still be running. Its record, which names the processes it last recorded, and any endpoint key, which the server may still be enforcing, were kept; see `pid_outcomes` and `engine_stop`."
             ),
             stopped,
         )

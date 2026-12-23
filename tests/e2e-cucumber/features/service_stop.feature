@@ -22,8 +22,8 @@ Feature: Stopping a managed service
   # this runs on the mock lane every PR.
   #
   # The `Local server stopped` header follows the stop's own verdict, so this
-  # is the confirmed half; service-stop-03 and -04 below are the unconfirmed
-  # one.
+  # is the confirmed half; service-stop-03 to -05 and -18 to -20 below are the
+  # unconfirmed one.
   #
   # Two stops have no scenario. The attached Ctrl-C stop needs a real `rocm
   # serve` launch, which the mock lane cannot make; the `attached_ctrl_c_` unit
@@ -62,7 +62,7 @@ Feature: Stopping a managed service
   # an unreadable `/proc` entry. Neither can be staged from outside `rocmd`,
   # which has no test seam for it, so that half of `stop_server` is covered by
   # `rocmd`'s unit tests. `rocm services stop`'s unconfirmed half is staged
-  # below, in service-stop-03 and -04.
+  # below, in service-stop-03 to -05 and -18 to -20.
 
   @id:service-stop-confirms-a-stop-and-cleans-up
   @requires-os:linux
@@ -87,7 +87,7 @@ Feature: Stopping a managed service
   # the report and the exit status. The seam applies to the one stop the Given
   # sets it up for.
   #
-  # Neither report names a command to run the stop again. A second stop cannot
+  # None of these reports names a command to run the stop again. A second stop cannot
   # be relied on to finish: when the recorded process is gone and only a
   # process under it survived, a second stop finds the recorded one gone and
   # confirms without reaching the survivor.
@@ -177,7 +177,7 @@ Feature: Stopping a managed service
   #
   # No required CI job runs this scenario; "Windows host check" in
   # docs/manual-testing.md says how to run it and what no test reaches on
-  # Windows. Select the Linux scenarios with `-n "service-stop-(0[1-689]|1[0-7])"`,
+  # Windows. Select the Linux scenarios with `-n "service-stop-(0[1-689]|1[0-9]|20)"`,
   # not `-n "service-stop"`, which would run this one on Linux, where it fails
   # for want of PowerShell. No scenario records a matching token before the tree
   # kill, the path a record written by this version takes; it rests on
@@ -385,5 +385,40 @@ Feature: Stopping a managed service
     And the next stop cannot see the whole tree under that process
     When the user stops it with --yes
     Then the CLI reports the stop as not confirmed for a process whose tree was not seen whole
+    And the server's record still names its process and the stop request
+    And the report says the record and the endpoint key were kept, and the key file is still there
+
+  # The same unconfirmed stop for a process that had to be killed: the recorded
+  # process exited after SIGKILL, with the tree under it not seen whole. It
+  # prints the line the Windows tree kill prints, and is reported through the
+  # same `ROCM_E2E_STOP_OUTCOME` seam as service-stop-18, so it shows the report,
+  # the exit status and what is kept.
+
+  @id:service-stop-killed-without-seeing-the-tree-fails-and-keeps-the-record
+  @requires-os:linux
+  Scenario: service-stop-19 - A stop that had to kill its process and did not see the whole tree under it fails, keeps the server's record, and names no retry
+    Given a managed server whose recorded process is running
+    And the next stop kills that process without seeing the whole tree under it
+    When the user stops it with --yes
+    Then the CLI reports the stop as not confirmed for a process that exited after a kill with its tree not seen whole
+    And the server's record still names its process and the stop request
+    And the report says the record and the endpoint key were kept, and the key file is still there
+
+  # An engine whose own stop ends the server's process, as vLLM's does for its
+  # tree, leaves the recorded-process pass nothing to signal: it finds the process
+  # gone, which is a stop. The engine's word that it could not confirm what was
+  # under its process is what keeps the stop unconfirmed, so this runs the
+  # recorded process's stop for real and scripts only the engine's answer, with
+  # the `ROCM_E2E_ENGINE_STOP` seam. It shows the CLI's use of that answer, not
+  # the engine's tree read, which the engine's unit tests cover.
+
+  @id:service-stop-engine-could-not-confirm-its-tree-fails-and-keeps-the-record
+  @requires-os:linux
+  Scenario: service-stop-20 - A stop whose engine could not confirm the processes under its process fails even though the recorded process is gone, and keeps the server's record
+    Given a managed server whose recorded process is running
+    And the server's engine stop ends its process but cannot confirm the processes under it
+    When the user stops it with --yes
+    Then the CLI reports the stop as not confirmed because its engine could not confirm the processes under its process
+    And the recorded process is no longer running
     And the server's record still names its process and the stop request
     And the report says the record and the endpoint key were kept, and the key file is still there

@@ -152,6 +152,22 @@ fn fail_unready_server(child: &mut std::process::Child, state_path: &Path) {
     });
 }
 
+/// The warning for a stop that did not confirm `pid` stopped, or `None` for one
+/// that did. A stop whose verdict says the server's own process is gone and what
+/// was under it is not confirmed has nothing of the server's left to kill, so it
+/// does not say it is killing it.
+fn unconfirmed_stop_warning(pid: u32, outcome: rocm_core::TerminationOutcome) -> Option<String> {
+    let reason = outcome.unconfirmed_reason()?;
+    let then = if outcome.descendants_unconfirmed() {
+        "The processes under it are not reached by the kill that follows."
+    } else {
+        "Killing it; processes under it are not reached by that kill."
+    };
+    Some(format!(
+        "Warning: process {pid} was not confirmed stopped: {reason}. {then}"
+    ))
+}
+
 /// [`fail_unready_server`] with the stop supplied by the caller, so a test can
 /// drive an outcome a real process cannot be made to produce on demand.
 fn fail_unready_server_with(
@@ -162,11 +178,8 @@ fn fail_unready_server_with(
     let already_reaped = matches!(child.try_wait(), Ok(Some(_)));
     if !already_reaped {
         let outcome = stop(child.id());
-        if let Some(reason) = outcome.unconfirmed_reason() {
-            eprintln!(
-                "Warning: process {} was not confirmed stopped: {reason}. Killing it; processes under it are not reached by that kill.",
-                child.id()
-            );
+        if let Some(warning) = unconfirmed_stop_warning(child.id(), outcome) {
+            eprintln!("{warning}");
             let _ = child.kill();
         }
     }
@@ -501,6 +514,26 @@ fn stale_interpreter_hint(command: &Path) -> Option<String> {
     ))
 }
 
+/// What a stop answers for the verdict of its verified termination, or for no
+/// recorded PID (`None`: nothing we can confirm stopping).
+///
+/// `descendants_unconfirmed` is what the caller cannot find out for itself: the
+/// server's own PID is gone once the stop returns, so a caller that goes on to
+/// signal the recorded PIDs finds nothing and cannot see the `EngineCore` worker
+/// under it. Whether that was confirmed gone is said here, or not at all.
+fn stop_response(outcome: Option<rocm_core::TerminationOutcome>) -> StopResponse {
+    let (stopped, graceful) = match outcome {
+        Some(outcome) => (outcome.stopped(), outcome.graceful()),
+        None => (false, false),
+    };
+    StopResponse {
+        stopped,
+        graceful,
+        descendants_unconfirmed: outcome
+            .is_some_and(rocm_core::TerminationOutcome::descendants_unconfirmed),
+    }
+}
+
 pub(crate) fn stop_service(request: StopRequest) -> Result<StopResponse> {
     require_nonempty(&request.service_id, "service_id")?;
     let files = crate::state::service_files(&request.service_id)?;
@@ -514,15 +547,11 @@ pub(crate) fn stop_service(request: StopRequest) -> Result<StopResponse> {
         .map(|identity| {
             rocm_core::terminate_verified(&identity, STOP_SCOPE, STOP_GRACE, request.force)
         });
-    let (stopped, graceful) = match outcome {
-        Some(outcome) => (outcome.stopped(), outcome.graceful()),
-        // No PID recorded: nothing we can confirm stopping.
-        None => (false, false),
-    };
-    if stopped {
+    let response = stop_response(outcome);
+    if response.stopped {
         crate::state::write_terminal_state(&files.state_path, "stopped")?;
     }
-    Ok(StopResponse { stopped, graceful })
+    Ok(response)
 }
 /// Resolve and validate the GPU ordinal before spawning vLLM. An authoritative
 /// empty probe result fails under the adapter's GPU-only policy; `auto` selects
@@ -1033,6 +1062,67 @@ mod tests {
     use super::*;
     use crate::ENGINE_NAME;
     use crate::runtime::VllmRuntime;
+
+    /// The warning of a stop that did not confirm the server stopped says what is
+    /// true of the verdict: a server whose own process is gone is not said to be
+    /// killed, and a confirmed stop prints nothing.
+    #[test]
+    fn the_unconfirmed_stop_warning_matches_the_verdict() {
+        use rocm_core::TerminationOutcome::{
+            DescendantsUnconfirmed, Graceful, TimedOut, TreeNotSeen, Unverified,
+        };
+        assert_eq!(unconfirmed_stop_warning(7, Graceful), None);
+        for outcome in [TimedOut, Unverified] {
+            let warning = unconfirmed_stop_warning(7, outcome).expect("not confirmed");
+            assert!(
+                warning.ends_with("Killing it; processes under it are not reached by that kill.")
+            );
+        }
+        for outcome in [DescendantsUnconfirmed, TreeNotSeen] {
+            let warning = unconfirmed_stop_warning(7, outcome).expect("not confirmed");
+            assert!(
+                warning
+                    .ends_with("The processes under it are not reached by the kill that follows."),
+                "{warning}"
+            );
+            assert!(!warning.contains("Killing it"), "{warning}");
+        }
+    }
+
+    /// What the engine's `Stop` answers for each verdict of the termination: the
+    /// two outcomes that end the server's own process with what was under it not
+    /// confirmed gone say so, so that a caller who finds the server's PID gone
+    /// afterwards does not take that for a confirmed stop; nothing else does, and
+    /// a stop with no recorded PID confirms nothing.
+    #[test]
+    fn a_stop_says_when_the_processes_under_the_server_are_not_confirmed_gone() {
+        use rocm_core::TerminationOutcome::{
+            AlreadyGone, DescendantsUnconfirmed, ExitedBeforeTreeKill, Forced, Graceful,
+            IdentityMismatch, TimedOut, TreeNotSeen, Unverified,
+        };
+        // (outcome, stopped, descendants_unconfirmed)
+        let expected = [
+            (AlreadyGone, true, false),
+            (IdentityMismatch, true, false),
+            (Graceful, true, false),
+            (Forced, true, false),
+            (Unverified, false, false),
+            (TimedOut, false, false),
+            (ExitedBeforeTreeKill, false, false),
+            (DescendantsUnconfirmed, false, true),
+            (TreeNotSeen, false, true),
+        ];
+        for (outcome, stopped, descendants_unconfirmed) in expected {
+            let response = stop_response(Some(outcome));
+            assert_eq!(
+                (response.stopped, response.descendants_unconfirmed),
+                (stopped, descendants_unconfirmed),
+                "{outcome:?}"
+            );
+        }
+        let nothing = stop_response(None);
+        assert!(!nothing.stopped && !nothing.descendants_unconfirmed);
+    }
 
     /// A throwaway directory for the shebang cases. Scoped per test and per
     /// thread so the suite can keep running these concurrently.

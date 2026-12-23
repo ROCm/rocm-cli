@@ -468,6 +468,21 @@ async fn next_stop_tree_not_seen(world: &mut E2eWorld) {
     script_next_stop_outcome(world, "tree_not_seen");
 }
 
+#[given("the next stop kills that process without seeing the whole tree under it")]
+async fn next_stop_kills_without_seeing_the_tree(world: &mut E2eWorld) {
+    script_next_stop_outcome(world, "descendants_unconfirmed");
+}
+
+/// Script the engine's own `Stop` answer for the next `rocm` stop — the
+/// `e2e-test-hooks` seam `ROCM_E2E_ENGINE_STOP`. The recorded processes are
+/// stopped for real.
+#[given("the server's engine stop ends its process but cannot confirm the processes under it")]
+async fn engine_stop_cannot_confirm_its_tree(world: &mut E2eWorld) {
+    world
+        .command_env
+        .push(("ROCM_E2E_ENGINE_STOP", "descendants_unconfirmed".into()));
+}
+
 // ── Given: an engine child the scenario controls ────────────────────
 
 /// The standalone daemon's file name: `rocmd`, with the platform's suffix.
@@ -1458,6 +1473,39 @@ async fn reports_unconfirmed_tree_not_seen(world: &mut E2eWorld) {
             "not confirmed: process {pid} (supervisor) exited when asked to stop, but not every process under it could be seen, so one of them may still be running"
         )),
         "{combined}"
+    );
+    assert_no_retry_line(&combined);
+}
+
+#[then(
+    "the CLI reports the stop as not confirmed for a process that exited after a kill with its tree not seen whole"
+)]
+async fn reports_unconfirmed_killed_tree_not_seen(world: &mut E2eWorld) {
+    let combined = assert_unconfirmed_stop_reported(world);
+    let pid = recorded_pid(world);
+    assert!(
+        combined.contains(&format!(
+            "not confirmed: process {pid} (supervisor) exited, but a process under it may still be running, because not every process under it could be taken down and seen to exit"
+        )),
+        "{combined}"
+    );
+    assert_no_retry_line(&combined);
+}
+
+#[then(
+    "the CLI reports the stop as not confirmed because its engine could not confirm the processes under its process"
+)]
+async fn reports_unconfirmed_by_the_engine(world: &mut E2eWorld) {
+    let combined = assert_unconfirmed_stop_reported(world);
+    assert!(
+        combined.contains(
+            "not confirmed: the engine's own stop ended its process, but could not confirm that the processes under it are gone"
+        ),
+        "{combined}"
+    );
+    assert!(
+        !combined.contains("the engine's own stop failed"),
+        "the engine answered, so this is not a failed stop: {combined}"
     );
     assert_no_retry_line(&combined);
 }
