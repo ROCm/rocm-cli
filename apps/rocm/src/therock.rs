@@ -399,12 +399,17 @@ fn undetermined_target_refusal(
     channel: TheRockChannel,
     reason: &str,
     top_cause: Option<&str>,
+    windows: bool,
 ) -> String {
-    // `rocm diagnose` ranks why no GPU is visible, so it helps only when none was
-    // detected; a GPU of another family or a missing payload is not what it checks.
-    let diagnose = if reason == NO_DETECTED_TARGET_REASON {
+    // `rocm diagnose` has checks for why no GPU is visible (`check_5_amdgpu_blacklisted`
+    // in `diagnose/linux.rs`; `check_wsl_1_gpu_not_exposed` in `diagnose/wsl.rs`), so it
+    // helps only when none was detected; a GPU of another
+    // family or a missing payload is not what it checks. Native Windows has no such
+    // check (see `unresolved_family_message` in `therock/family.rs`), so it is not
+    // named there either.
+    let diagnose = if reason == NO_DETECTED_TARGET_REASON && !windows {
         let top_cause = top_cause.map_or_else(String::new, |text| format!("\n{text}"));
-        format!("\nRun `rocm diagnose` to see which check fails.{top_cause}")
+        format!("\nRun `rocm diagnose` to see what it finds.{top_cause}")
     } else {
         String::new()
     };
@@ -420,10 +425,11 @@ fn undetermined_target_refusal(
 /// `rocm diagnose` ranks first, only when that is the reason (the probe runs on
 /// a refusal, never on an install that goes ahead).
 fn undetermined_target_refusal_here(channel: TheRockChannel, reason: &str) -> String {
-    let top_cause = (reason == NO_DETECTED_TARGET_REASON)
+    let windows = runtime_is_windows();
+    let top_cause = (reason == NO_DETECTED_TARGET_REASON && !windows)
         .then(no_gpu_cause::top_cause)
         .flatten();
-    undetermined_target_refusal(channel, reason, top_cause.as_deref())
+    undetermined_target_refusal(channel, reason, top_cause.as_deref(), windows)
 }
 
 fn ensure_install_format_supported(format: &str) -> Result<()> {
@@ -1455,6 +1461,7 @@ mod tests {
             TheRockChannel::Release,
             "no AMD GPU target was detected on this host",
             None,
+            false,
         );
         assert!(text.contains("no AMD GPU target was detected on this host"));
         assert!(!text.contains("--dry-run"), "{text}");
@@ -1467,14 +1474,19 @@ mod tests {
         );
     }
 
-    /// `rocm diagnose` is named only when no GPU was detected, the one cause it
-    /// ranks. Scenario `runtime-install-sdk-without-gpu-names-cause` proves the
-    /// command runs and reports a cause on a host with no GPU.
+    /// `rocm diagnose` is named only when no GPU was detected on Linux or WSL, the
+    /// one cause it ranks there. Scenario
+    /// `runtime-install-preview-refusal-points-at-diagnose` proves the command runs
+    /// and reports a GPU-path cause on a host with no GPU.
     #[test]
     fn the_undetermined_target_refusal_names_diagnose_only_for_a_missing_gpu() {
         use clap::CommandFactory;
-        let missing =
-            undetermined_target_refusal(TheRockChannel::Release, NO_DETECTED_TARGET_REASON, None);
+        let missing = undetermined_target_refusal(
+            TheRockChannel::Release,
+            NO_DETECTED_TARGET_REASON,
+            None,
+            false,
+        );
         assert!(missing.contains("`rocm diagnose`"), "{missing}");
         assert!(
             crate::cli::Cli::command()
@@ -1486,9 +1498,18 @@ mod tests {
             TheRockChannel::Release,
             "detected GPU target `gfx1100` belongs to family `gfx110X-all`, not the resolved target family `gfx120X-all`",
             Some("ranked first: ignored"),
+            false,
         );
         assert!(!other_family.contains("rocm diagnose"), "{other_family}");
         assert!(!other_family.contains("ranked first"), "{other_family}");
+        // Native Windows: no registered check ranks a missing GPU there.
+        let windows = undetermined_target_refusal(
+            TheRockChannel::Release,
+            NO_DETECTED_TARGET_REASON,
+            None,
+            true,
+        );
+        assert!(!windows.contains("rocm diagnose"), "{windows}");
     }
 
     /// The quoted line follows the pointer to `rocm diagnose` and is absent when
@@ -1502,13 +1523,18 @@ mod tests {
             TheRockChannel::Release,
             NO_DETECTED_TARGET_REASON,
             Some(line),
+            false,
         );
         let pointer = with.find("Run `rocm diagnose`").expect(&with);
         let quoted = with.find(line).expect(&with);
         let examine = with.find("`rocm examine --verbose` shows").expect(&with);
         assert!(examine < pointer && pointer < quoted, "{with}");
-        let without =
-            undetermined_target_refusal(TheRockChannel::Release, NO_DETECTED_TARGET_REASON, None);
+        let without = undetermined_target_refusal(
+            TheRockChannel::Release,
+            NO_DETECTED_TARGET_REASON,
+            None,
+            false,
+        );
         assert_eq!(with.replace(&format!("\n{line}"), ""), without);
     }
 

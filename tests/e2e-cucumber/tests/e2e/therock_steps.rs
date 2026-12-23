@@ -1459,6 +1459,16 @@ async fn preview_reports_the_refusal_with_its_plan(world: &mut E2eWorld) {
         !err.contains("preview the plan with `--dry-run`"),
         "the refusal still sends the user to --dry-run:\n{err}"
     );
+    assert!(
+        err.contains("`rocm examine --verbose`"),
+        "the refusal should point at the detected GPU details:\n{err}"
+    );
+    if cfg!(windows) {
+        assert!(
+            !err.contains("`rocm diagnose`"),
+            "native Windows should point at hardware examination:\n{err}"
+        );
+    }
 }
 
 #[when("the user previews a wheel SDK install for family gfx120X-all pinned to ROCm 10.0.0")]
