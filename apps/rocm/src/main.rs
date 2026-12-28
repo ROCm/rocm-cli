@@ -129,10 +129,10 @@ mod update_cmd;
 // `therock_install_version_selector` (from `install_cmd.rs`) is re-imported for
 // the same reason: `chat/mcp_bridge.rs` reaches it as
 // `crate::therock_install_version_selector`.
-// `build_codex_bridge_gpu_snapshot` and `builtin_codex_bridge_engine_inventory`
-// (from `bridge_snapshot.rs`) are re-imported only so `chat/mcp_bridge.rs` keeps
-// reaching them as `crate::<name>`; `build_codex_bridge_snapshot` is called from
-// `dispatch()` as well.
+// `build_codex_bridge_gpu_snapshot`, `build_codex_bridge_snapshot` and
+// `builtin_codex_bridge_engine_inventory` (from `bridge_snapshot.rs`) are
+// re-imported only so `chat/mcp_bridge.rs` keeps reaching them as
+// `crate::<name>`.
 // The clap command tree and its value enums (from `cli.rs`) are re-imported so
 // every module keeps reaching them as `crate::Command`, `crate::Provider` and so
 // on; `main.rs` itself matches on `Command` in `dispatch()`.
@@ -182,17 +182,13 @@ use crate::model_fit::{
 };
 use crate::runtimes_cmd::{current_runtime_manifest, runtimes};
 use crate::serve_cmd::{ServeArgs, serve};
-use crate::service_control::run_internal_sandbox_tool;
 use crate::service_log_follow::follow_service_logs;
 // Reached only as `super::service_action_approved` from
 // `advised_commands.rs`'s test, so a non-test build does not carry it.
 #[cfg(test)]
 use crate::services_cmd::service_action_approved;
 use crate::services_cmd::services;
-use crate::services_text::{
-    render_internal_status_text, render_logs_browser_text, render_logs_text,
-    render_service_logs_text,
-};
+use crate::services_text::{render_logs_browser_text, render_logs_text, render_service_logs_text};
 use crate::setup_cmd::{render_setup_status_text, setup};
 use crate::uninstall::uninstall;
 use crate::uninstall_plan::UninstallOptions;
@@ -755,31 +751,6 @@ fn dispatch(cli: Cli) -> Result<()> {
             parse_engine_recipe_json_arg(engine_recipe_json)?,
         ),
         Some(Command::EngineStdio { engine }) => run_builtin_engine_stdio(&engine),
-        Some(Command::InternalStatus) => {
-            let paths = AppPaths::discover()?;
-            print!("{}", render_internal_status_text(&paths)?);
-            Ok(())
-        }
-        Some(Command::InternalBridgeSnapshot { pretty }) => {
-            let paths = AppPaths::discover()?;
-            let snapshot = build_codex_bridge_snapshot(&paths)?;
-            if pretty {
-                println!("{}", serde_json::to_string_pretty(&snapshot)?);
-            } else {
-                println!("{}", serde_json::to_string(&snapshot)?);
-            }
-            Ok(())
-        }
-        Some(Command::InternalSandboxRun {
-            tool,
-            service_id,
-            allow_native_fallback,
-        }) => {
-            let paths = AppPaths::discover()?;
-            let value = run_internal_sandbox_tool(&paths, tool, service_id, allow_native_fallback)?;
-            println!("{}", serde_json::to_string_pretty(&value)?);
-            Ok(())
-        }
         Some(Command::McpCall {
             name,
             arguments_json,
@@ -1731,17 +1702,14 @@ pub(crate) mod tests {
         use clap_complete::Shell;
         // The hidden, internal-only verbs that `--help` omits and that must
         // therefore never appear in any generated completion script. These are
-        // matched as substrings of the generated text, so the hidden `status`
-        // verb is intentionally excluded here: it would collide with the
-        // visible `comfyui status` / `setup status` subcommands. The hidden
-        // `status` verb is covered by name equality in
-        // `completion_command_excludes_hidden_subcommands` instead.
+        // matched as substrings of the generated text, so a hidden verb that
+        // shares its name with a visible subcommand (`status` once did, next
+        // to `comfyui status` / `setup status`) belongs only in the name
+        // equality check of `completion_command_excludes_hidden_subcommands`.
         let hidden = [
             "__engine-serve-http",
             "__engine-stdio",
             "mcp-call",
-            "sandbox-run",
-            "bridge-snapshot",
             "bootstrap",
         ];
         for &shell in Shell::value_variants() {
@@ -1784,10 +1752,7 @@ pub(crate) mod tests {
             "__engine-serve-http",
             "__engine-stdio",
             "mcp-call",
-            "sandbox-run",
-            "bridge-snapshot",
             "bootstrap",
-            "status",
         ] {
             assert!(
                 !names.iter().any(|n| n == hidden),
@@ -2783,25 +2748,6 @@ pub(crate) mod tests {
         crate::test_support::assert_each_call_gets_its_own_root(|| test_paths("same-label").0);
     }
 
-    // ---- Phase 9: reroute dispatch (bare `rocm` + interactive `rocm chat`) ----
-    //
-    // The interactive branches require a real TTY (`interactive_terminal()`),
-    // which is unavailable in CI, and the dash visuals are trust-prior. These
-    // tests instead PROVE the dispatch TARGET changed: the two interactive
-    // handlers now call `dash::run_chat` and no longer call `tui::run`. We read
-    // this source file at test time and assert on the handler bodies.
-    fn main_rs_source() -> String {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("src")
-            .join("main.rs");
-        fs::read_to_string(path).expect("read apps/rocm/src/main.rs")
-    }
-
-    /// Extract the body of `fn launch_default()` (brace-balanced).
-    fn launch_default_body(src: &str) -> String {
-        slice_braced_block(src, "fn launch_default() -> Result<()> {")
-    }
-
     /// Return the brace-balanced block that follows `opener` (which must end in
     /// `{`), including the contents but excluding the trailing brace's tail.
     pub(crate) fn slice_braced_block(src: &str, opener: &str) -> String {
@@ -2828,8 +2774,7 @@ pub(crate) mod tests {
         src[brace_start..end].to_string()
     }
 
-    /// Strip `//` line comments so assertions key on real code, not the prose
-    /// comments that still mention `tui::run` for documentation.
+    /// Strip `//` line comments so assertions key on real code, not prose.
     pub(crate) fn strip_line_comments(block: &str) -> String {
         block
             .lines()
@@ -2839,30 +2784,6 @@ pub(crate) mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
-    }
-
-    #[test]
-    fn dash_run_chat_is_the_bare_and_chat_dispatch_target() {
-        // Symbol exists with the expected signature (bare `rocm` / `rocm chat`
-        // interactive target). Coercing to the fn pointer fails to compile if
-        // the entrypoint is removed or its signature drifts; casting the pointer
-        // to an address gives the binding a real effect (no underscore-bind).
-        let target: fn(bool, ChatInferenceParams, bool) -> Result<()> = dash::run_chat;
-        assert_ne!(target as usize, 0);
-    }
-
-    #[test]
-    fn launch_default_routes_to_dash_run_chat_not_tui() {
-        let src = main_rs_source();
-        let body = strip_line_comments(&launch_default_body(&src));
-        assert!(
-            body.contains("dash::run_launcher(false)"),
-            "bare `rocm` interactive branch must route to the launcher; body:\n{body}"
-        );
-        assert!(
-            !body.contains("tui::run"),
-            "launch_default must NOT call tui::run after the reroute; body:\n{body}"
-        );
     }
 
     /// Native-Windows vLLM is refused for both serve and install, and each

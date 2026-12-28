@@ -873,20 +873,6 @@ pub(crate) fn load_managed_service(
     Ok(record)
 }
 
-pub(crate) fn render_internal_status_text(paths: &AppPaths) -> Result<String> {
-    let services = load_managed_services(paths)?;
-    let mut output = String::new();
-    let _ = writeln!(output, "rocmd status");
-    let _ = writeln!(output, "  config dir: {}", paths.config_dir.display());
-    let _ = writeln!(output, "  data dir: {}", paths.data_dir.display());
-    let _ = writeln!(
-        output,
-        "  policy: built into rocm; no separate rocmd binary is required"
-    );
-    let _ = writeln!(output, "  services: {}", services.len());
-    Ok(output)
-}
-
 /// Whether a `stop_internal_managed_service` report (see `service_control.rs`)
 /// confirms that every recorded process is gone. A report without the verdict
 /// counts as unconfirmed, so a missing field can never read as a completed

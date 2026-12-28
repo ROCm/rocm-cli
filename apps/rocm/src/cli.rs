@@ -489,22 +489,6 @@ pub(crate) enum Command {
     },
     #[command(name = "__engine-stdio", hide = true)]
     EngineStdio { engine: String },
-    #[command(name = "status", hide = true)]
-    InternalStatus,
-    #[command(name = "bridge-snapshot", hide = true)]
-    InternalBridgeSnapshot {
-        #[arg(long)]
-        pretty: bool,
-    },
-    #[command(name = "sandbox-run", hide = true)]
-    InternalSandboxRun {
-        #[arg(value_enum)]
-        tool: SandboxToolArg,
-        #[arg(long)]
-        service_id: Option<String>,
-        #[arg(long)]
-        allow_native_fallback: bool,
-    },
     #[command(name = "mcp-call", hide = true)]
     McpCall {
         name: String,
