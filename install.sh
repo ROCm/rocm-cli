@@ -348,9 +348,6 @@ write_minimal_config_if_missing() {
   "telemetry": {
     "mode": "local"
   },
-  "permissions": {
-    "mode": "ask"
-  },
   "setup": {
     "completed": false
   }

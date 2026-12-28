@@ -13,7 +13,6 @@ use std::io::{self, Read};
 use anyhow::{Context, Result, bail};
 use rocm_core::{AppPaths, RocmCliConfig, interactive_terminal};
 
-use crate::cli_audit::record_cli_audit_event;
 use crate::runtimes_cmd::active_runtime_marker_path;
 use crate::{ConfigCommand, provider_keys, provider_name, providers};
 
@@ -90,21 +89,6 @@ pub(crate) fn config(command: ConfigCommand) -> Result<()> {
             })?;
             println!("telemetry mode set to {}", mode.as_str());
             println!("  policy: {}", telemetry_policy_summary(&config.telemetry));
-        }
-        ConfigCommand::SetPermissions { mode } => {
-            update(&|config| {
-                config.permissions.mode = mode.as_str().to_owned();
-                Ok(())
-            })?;
-            record_cli_audit_event(
-                &paths,
-                "permissions",
-                "set_mode",
-                "info",
-                format!("permissions mode set to {}", mode.as_str()),
-                None,
-            );
-            println!("permissions mode set to {}", mode.as_str());
         }
         ConfigCommand::SetPlannerProvider { provider } => {
             let provider = provider_name(provider);

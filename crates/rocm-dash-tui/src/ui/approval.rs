@@ -6,7 +6,7 @@
 //!
 //! A **render + event seam only**: it renders an [`ApprovalRequest`] and reports
 //! the user's [`ApprovalVerdict`]. What an approval actually does (run a CLI
-//! command, enable full access, approve a proposal) stays CLI-side. The module
+//! command, approve a proposal) stays CLI-side. The module
 //! holds no mutating capability and does not touch the read-only chat seam
 //! ([`crate::agent::AgentClient`]).
 

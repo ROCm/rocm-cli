@@ -85,7 +85,6 @@ pub(crate) const KNOWN_COMMAND_SURFACE: &[&str] = &[
     "rocm config set-default-engine",
     "rocm config set-default-runtime",
     "rocm config set-telemetry",
-    "rocm config set-permissions",
     "rocm logs",
     "rocm dash",
     "rocm uninstall",

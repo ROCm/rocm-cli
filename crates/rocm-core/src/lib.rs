@@ -123,9 +123,8 @@ pub use codex_bridge::{CodexBridgeEngine, CodexBridgeGpuSnapshot, CodexBridgeSna
 pub use command_capture::{CommandCapture, CommandOutcome, command_capture_text};
 pub use config::{
     BuiltinWatcherSpec, ConfigLock, DashboardDaemonConfig, EngineUserConfig, ManagedToolConfig,
-    PERMISSIONS_MODE_ASK, PERMISSIONS_MODE_FULL_ACCESS, RocmCliConfig, SetupConfig,
-    TELEMETRY_MODE_LOCAL, TELEMETRY_MODE_OFF, TelemetryConfig, WatcherMode, builtin_watcher,
-    builtin_watchers,
+    RocmCliConfig, SetupConfig, TELEMETRY_MODE_LOCAL, TELEMETRY_MODE_OFF, TelemetryConfig,
+    WatcherMode, builtin_watcher, builtin_watchers,
 };
 pub use confirm::{
     interactive_terminal, require_yes_or_interactive, require_yes_or_interactive_with,

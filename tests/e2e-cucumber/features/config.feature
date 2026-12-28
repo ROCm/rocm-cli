@@ -28,14 +28,8 @@ Feature: Configuration mutations
     When the user turns telemetry off
     Then the CLI confirms the telemetry mode and states the policy
 
-  @id:config-permissions-mode-confirmed
-  Scenario: config-04 - Choosing a permissions mode is confirmed
-    Given a fresh CLI configuration
-    When the user selects a permissions mode
-    Then the CLI confirms the permissions mode
-
   @id:config-set-engine-requires-target
-  Scenario: config-05 - Configuring an engine requires a target
+  Scenario: config-04 - Configuring an engine requires a target
     Given a fresh CLI configuration
     When the user configures an engine without saying what to change
     Then the CLI refuses and explains a target is required
@@ -43,7 +37,7 @@ Feature: Configuration mutations
     Then the CLI confirms the engine configuration was updated
 
   @id:config-provider-enable-disable
-  Scenario: config-06 - Enabling and disabling a cloud provider is confirmed
+  Scenario: config-05 - Enabling and disabling a cloud provider is confirmed
     Given a fresh CLI configuration
     When the user enables a cloud provider
     Then the CLI confirms the provider is enabled for prompt sending
@@ -51,7 +45,7 @@ Feature: Configuration mutations
     Then the CLI confirms the provider is disabled
 
   @id:config-local-provider-not-toggleable
-  Scenario: config-07 - The always-on local provider cannot be toggled as a cloud provider
+  Scenario: config-06 - The always-on local provider cannot be toggled as a cloud provider
     Given a fresh CLI configuration
     When the user tries to enable the local provider
     Then the CLI refuses and explains the local provider is always enabled
@@ -62,7 +56,7 @@ Feature: Configuration mutations
   # present and cannot be disabled the same way, so the failure premise only holds
   # on Linux. The no-echo property it verifies is the security-relevant contract.
   @id:config-provider-key-no-secret-storage @requires-os:linux
-  Scenario: config-08 - Saving a provider key without secure storage fails without leaking the key
+  Scenario: config-07 - Saving a provider key without secure storage fails without leaking the key
     Given a machine with no secure secret storage
     When the user saves a provider API key
     Then the CLI reports it could not save the key securely
@@ -78,7 +72,7 @@ Feature: Configuration mutations
   # it gives — and what it says each one does is checked. Repairing the file is
   # not exercised here.
   @id:config-unreadable-settings-not-guessed
-  Scenario: config-09 - A settings file the CLI cannot read stops it instead of hiding the user's runtimes
+  Scenario: config-08 - A settings file the CLI cannot read stops it instead of hiding the user's runtimes
     Given the CLI's settings file was cut short just after it recorded a custom ROCm folder holding an installed runtime
     When the user checks the CLI version without naming a data folder
     Then the CLI refuses, naming the settings file, the recorded folder and how to recover
@@ -100,7 +94,7 @@ Feature: Configuration mutations
   # while the file it points at gets the new settings. These are Unix
   # permissions and links, so the scenarios run on Linux only.
   @id:config-save-keeps-a-private-settings-file-private @requires-os:linux
-  Scenario: config-10 - Changing a setting keeps a private settings file private
+  Scenario: config-09 - Changing a setting keeps a private settings file private
     Given a settings file that only its owner can read
     When the user turns telemetry off
     Then the CLI confirms the telemetry mode and states the policy
@@ -108,7 +102,7 @@ Feature: Configuration mutations
     And the settings file records telemetry as off
 
   @id:config-save-keeps-a-linked-settings-file-linked @requires-os:linux
-  Scenario: config-11 - Changing a setting through a linked settings file keeps the link
+  Scenario: config-10 - Changing a setting through a linked settings file keeps the link
     Given a settings file that is a link to a file kept elsewhere
     When the user turns telemetry off
     Then the CLI confirms the telemetry mode and states the policy
@@ -119,7 +113,7 @@ Feature: Configuration mutations
   # and saves the whole file back. Run side by side, a command that loaded
   # before another saved used to write its stale copy over that save, so a
   # setting the user had just changed quietly went back to what it was, while
-  # both commands reported success. Seven commands here each change their own
+  # both commands reported success. Six commands here each change their own
   # setting over and over at the same time (setters, clear commands and each
   # set-engine flag), and before every change check that their previous one is
   # still in the file. No GPU, no network: mock lane. Against binaries without
@@ -129,9 +123,9 @@ Feature: Configuration mutations
   # seconds of lane time); `an_update_that_cannot_get_the_lock_says_so_and_changes_nothing`
   # in crates/rocm-core/src/config.rs drives it with a short timeout.
   @id:config-concurrent-changes-all-kept
-  Scenario: config-12 - Settings changed by commands running at the same time are all kept
+  Scenario: config-11 - Settings changed by commands running at the same time are all kept
     Given a fresh CLI configuration
-    When seven commands change different settings over and over at the same time
+    When six commands change different settings over and over at the same time
     Then every one of those commands succeeded
     And no command found a change it had made undone
     And the settings file keeps the last value each command set
