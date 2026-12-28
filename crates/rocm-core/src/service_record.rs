@@ -252,8 +252,9 @@ impl std::fmt::Display for ManagedServiceNotFound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "No local server named `{}`. See `rocm services list --all`.",
-            self.service_id
+            "No local server named `{}`. See `{}`.",
+            self.service_id,
+            crate::service_hints::services_list_all_hint()
         )
     }
 }

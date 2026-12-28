@@ -27,8 +27,7 @@ use crate::managed_service_status::{
     load_managed_services, local_server_sidebar_status, managed_service_is_live,
     managed_service_sidebar_counts, refresh_managed_service_runtime_liveness,
 };
-use crate::service_hints::{self, service_action_past_tense};
-use crate::shell_quote::shell_quote;
+use crate::service_hints::{self, PruneHint, service_action_past_tense};
 use crate::{SandboxToolArg, cli_lifecycle_log_path};
 
 pub(crate) fn render_logs_text(paths: &AppPaths) -> String {
@@ -295,17 +294,23 @@ fn write_past_attempts_hint(output: &mut String, past_attempts: usize, newest_id
         output,
         "Past attempts: {past_attempts} local server record(s) that are no longer running."
     );
-    let _ = writeln!(output, "  See them: rocm services list --all");
+    let _ = writeln!(
+        output,
+        "  See them: {}",
+        service_hints::services_list_all_hint()
+    );
     if let Some(id) = newest_id {
-        // Quoted like every other `rocm services … <id>` hint, so the line is
-        // the argv it names even for an id that is not one inert word.
         let _ = writeln!(
             output,
-            "  Read the newest: rocm services logs {}",
-            shell_quote(id)
+            "  Read the newest: {}",
+            service_hints::services_logs_hint(id)
         );
     }
-    let _ = writeln!(output, "  Reclaim the space: rocm services prune");
+    let _ = writeln!(
+        output,
+        "  Reclaim the space: {}",
+        service_hints::services_prune_hint(PruneHint::Plain)
+    );
 }
 
 /// The `anthropic endpoint:` row of a service listing.
@@ -449,8 +454,8 @@ fn render_services_text_with_devices(
         }
         let _ = writeln!(
             output,
-            "  logs: rocm services logs {}",
-            shell_quote(&record.service_id)
+            "  logs: {}",
+            service_hints::services_logs_hint(&record.service_id)
         );
         if matches!(
             record.status.as_str(),
@@ -810,7 +815,8 @@ fn render_unconfirmed_service_stop(output: &serde_json::Value) -> String {
     if record_changed {
         let _ = writeln!(
             text,
-            "  check: `rocm services` lists what the record names now"
+            "  check: `{}` lists what the record names now",
+            service_hints::services_overview_hint()
         );
     }
     text

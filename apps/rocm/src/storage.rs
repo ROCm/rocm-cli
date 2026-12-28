@@ -33,6 +33,7 @@ use crate::runtimes_cmd::{
     ActiveRuntimeMarker, InstallRootDecision, active_runtime_marker_path,
     should_remove_runtime_install_root,
 };
+use crate::service_hints::{self, PruneHint};
 use crate::uninstall_plan::{
     UninstallPlan, UninstallPlanEntry, confirm_proceeding_with, remove_path,
 };
@@ -613,10 +614,11 @@ pub(crate) fn build_report(paths: &AppPaths, config: &RocmCliConfig) -> Result<S
         PathUsage::measure(
             "local server records",
             paths.services_dir(),
-            Some(
-                "one record plus the engine log per local server launch, kept after it stops; list them with `rocm services list --all`, reclaim the space with `rocm services prune`"
-                    .to_owned(),
-            ),
+            Some(format!(
+                "one record plus the engine log per local server launch, kept after it stops; list them with `{}`, reclaim the space with `{}`",
+                service_hints::services_list_all_hint(),
+                service_hints::services_prune_hint(PruneHint::Plain)
+            )),
         ),
     ];
 

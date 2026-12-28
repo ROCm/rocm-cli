@@ -24,7 +24,7 @@
 //! Everything downstream of this module — engine requests, service records,
 //! readiness, supervision, recovery — keeps its concrete `u16` contract.
 
-use crate::service_hints;
+use crate::service_hints::{self, ServiceRef};
 use anyhow::{Result, bail};
 use rocm_core::{DEFAULT_LOCAL_HOST, DEFAULT_LOCAL_PORT, LoopbackPortLease};
 use std::io;
@@ -410,7 +410,7 @@ fn resolve_serve_port_in(
                  Stop an unused server with `{}`{ways_out}.",
                 range.first,
                 range.last,
-                service_hints::service_action_hint("stop", "<service-id>")
+                service_hints::service_stop_hint(ServiceRef::Placeholder)
             );
         }
     }

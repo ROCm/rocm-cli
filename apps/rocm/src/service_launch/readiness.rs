@@ -1052,8 +1052,9 @@ pub(crate) fn managed_engine_exit_failure_detail(service_id: &str, log_path: &Pa
     } else {
         format!(
             "managed engine for service `{service_id}` exited unexpectedly; inspect {} \
-             (or `rocm services logs {service_id}`)\n\nrecent service log output:\n{}",
+             (or `{}`)\n\nrecent service log output:\n{}",
             log_path.display(),
+            service_hints::services_logs_hint(service_id),
             recent_lines.join("\n")
         )
     }
@@ -1381,6 +1382,25 @@ mod tests {
         assert!(detail.contains("svc-dead-1"), "{detail}");
         assert!(detail.contains("exited unexpectedly"), "{detail}");
         assert!(detail.contains("FATAL: HOME is unset"), "{detail}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Mutation: printing the id bare in the `rocm services logs` command fails
+    // this for an id that is not one inert word.
+    #[test]
+    fn exit_failure_detail_quotes_the_service_id_in_the_log_command() {
+        let (root, paths) = test_paths("exit-failure-detail-quoted-id");
+        paths.ensure().expect("ensure paths");
+        let log_path = paths.service_log_path("odd-id");
+        fs::create_dir_all(log_path.parent().expect("log parent")).expect("mkdir log dir");
+        fs::write(&log_path, "FATAL: HOME is unset\n").expect("write log");
+
+        let detail = managed_engine_exit_failure_detail("odd id", &log_path);
+
+        assert!(
+            detail.contains("(or `rocm services logs 'odd id'`)"),
+            "{detail}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

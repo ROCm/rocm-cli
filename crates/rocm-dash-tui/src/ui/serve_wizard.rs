@@ -33,6 +33,7 @@ use crate::ui::folder_browser::{FolderBrowser, FolderOutcome, draw_folder_browse
 use crate::ui::job_console::{ConsoleOutcome, cancel_job, console_esc_closes, on_console_key};
 use crate::ui::model_picker::{ModelPicker, ModelRecipeSummary, PickerOutcome, draw_model_picker};
 use crate::ui::panel::{self, BoxRole};
+use crate::ui::service_hints;
 use crate::ui::theme::Theme;
 use crate::ui::widgets::{apply_char_key, apply_char_key_filtered};
 
@@ -902,10 +903,10 @@ fn detach_running_request(model: &str, focused_host: bool) -> ApprovalRequest {
         // Honest about what leaving does NOT undo: a managed launch spawns its
         // engine session-detached (`service_launch::spawn`), so a server that
         // already came up outlives this window and keeps its port and GPU.
-        body.push(
-            "A managed server that already started keeps running — check `rocm services`."
-                .to_string(),
-        );
+        body.push(format!(
+            "A managed server that already started keeps running — check `{}`.",
+            service_hints::services_overview_hint()
+        ));
         body.push("Approve: stop this launch and return to the menu.".to_string());
     } else {
         body.push(
