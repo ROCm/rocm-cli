@@ -1237,7 +1237,11 @@ version = \"3.0.0\"
         )
         .expect("plant gh stub");
         let git = |args: &[&str]| {
-            let status = Command::new("git")
+            let mut git = Command::new("git");
+            // A hook run from a linked worktree exports `GIT_DIR`, which would
+            // point this fixture's git at the repository being pushed.
+            crate::affected::scrub_git_env(&mut git);
+            let status = git
                 .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
                 .args(args)
                 .current_dir(&repo)
@@ -1260,7 +1264,10 @@ version = \"3.0.0\"
             bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let out = Command::new("bash")
+        let mut bash = Command::new("bash");
+        // The script runs git in the fixture repository, not the pushed one.
+        crate::affected::scrub_git_env(&mut bash);
+        let out = bash
             .arg("-c")
             .arg(&script)
             .current_dir(&repo)
