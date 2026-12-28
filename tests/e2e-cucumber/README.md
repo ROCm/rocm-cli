@@ -32,7 +32,7 @@ tests/e2e-cucumber/
 ├── README.md
 ├── expectations.toml             # per-scenario known-bug (xfail) matrix, keyed by @id
 │
-├── features/                     # .feature files — one per feature area
+├── features/                     # .feature files — one per feature area; a subfolder is read too
 │   ├── chat.feature
 │   ├── examine.feature
 │   ├── model_serving.feature
@@ -112,7 +112,7 @@ $env:E2E_ALSO_RUN_IDS = "comfyui-uv-install-failure-names-log,comfyui-uv-install
 cargo xtask e2e
 ```
 
-A green run does not show that every scenario ran: a scenario that resolves to skip, such as an opt-in set whose variable is not set or a capability the host lacks, leaves the run green. The run writes `results/platform.json` (`PlatformManifest` in [`src/expectation.rs`](src/expectation.rs)) with the probed host capability and every scenario's resolution, so a skipped scenario and its reason can be read there. A `-n`/`--tags` filter bypasses that resolution, as described under "Lane verdict" below, and a run with `ROCM_CLI_BINARY` set tests that prebuilt binary instead of building the change.
+A green run does not show that every scenario ran: a scenario that resolves to skip, such as an opt-in set whose variable is not set or a capability the host lacks, leaves the run green. The run writes `results/platform.json` (`PlatformManifest` in [`src/expectation.rs`](src/expectation.rs)) with the probed host capability and every scenario's resolution, so a skipped scenario and its reason can be read there, and the leaf commands of the `rocm` under test (`command_surface`, read from its help by [`src/command_surface.rs`](src/command_surface.rs)), which the consolidated report counts its command coverage against. A `-n`/`--tags` filter bypasses that resolution, as described under "Lane verdict" below, and a run with `ROCM_CLI_BINARY` set tests that prebuilt binary instead of building the change.
 
 ## Environment variables
 

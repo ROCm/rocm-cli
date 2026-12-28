@@ -2348,8 +2348,12 @@ async fn run_suite() {
         })
         .collect();
     let executed: Vec<&str> = actual.iter().map(|(id, _)| id.as_str()).collect();
-    let (post_run, manifest) =
+    let (post_run, mut manifest) =
         lane_verdict::finish_run(cap, versions, &resolved, &executed, gpu_declaration);
+    // The commands of the binary these scenarios just drove, for the coverage
+    // report's denominator.
+    manifest.command_surface =
+        e2e_cucumber::command_surface::of_binary(std::path::Path::new(&rocm_binary()));
     print_lane_notes(&post_run.notes);
 
     // Write the platform.json sidecar (probed capability + every resolution,

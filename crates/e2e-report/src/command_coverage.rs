@@ -9,7 +9,7 @@
 //! the `Grid`/reconciliation model itself — this is a separate concern
 //! bolted onto the same consolidated markdown output.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::consolidated::PlatformReport;
@@ -27,71 +27,36 @@ struct CommandKey {
     engine: String,
 }
 
+/// Commands in the recorded surface that are plumbing, not product behaviour
+/// worth an E2E of their own: they print a shell script generated from the
+/// command tree and change nothing on the machine.
+const NOT_MEASURED: &[&str] = &["rocm completions"];
+
 /// The `rocm` command surface we measure coverage against — the denominator.
 ///
-/// Curated from the CLI's own `--help` tree (top-level subcommands and their
-/// meaningful second-level subcommands), normalized to the `rocm <base>` shape
-/// that `record_command`'s signature produces (see `derive_subcommand`). Pure
-/// `help`/`completions` plumbing is intentionally excluded — they aren't product
-/// behaviour worth an E2E. When the CLI gains a command, add it here so the
-/// coverage % reflects the real surface (a deliberate, reviewable denominator
-/// beats silently drifting).
-pub(crate) const KNOWN_COMMAND_SURFACE: &[&str] = &[
-    "rocm remote targets",
-    "rocm remote serve",
-    "rocm remote doctor",
-    "rocm remote status",
-    "rocm remote attach",
-    "rocm remote stop",
-    "rocm examine",
-    "rocm diagnose",
-    "rocm fix",
-    "rocm version",
-    "rocm setup status",
-    "rocm setup reset",
-    "rocm chat",
-    "rocm install sdk",
-    "rocm install driver",
-    "rocm update",
-    "rocm runtimes list",
-    "rocm runtimes activate",
-    "rocm runtimes rollback",
-    "rocm runtimes uninstall",
-    "rocm runtimes import",
-    "rocm runtimes adopt",
-    "rocm storage report",
-    "rocm storage remove-old-installs",
-    "rocm storage remove-downloads",
-    "rocm engines list",
-    "rocm engines install",
-    "rocm engines shell",
-    "rocm model",
-    "rocm serve",
-    "rocm comfyui status",
-    "rocm comfyui install",
-    "rocm comfyui start",
-    "rocm comfyui stop",
-    "rocm comfyui logs",
-    "rocm comfyui models-path",
-    "rocm services list",
-    "rocm services logs",
-    "rocm services stop",
-    "rocm services restart",
-    "rocm automations list",
-    "rocm automations enable",
-    "rocm automations disable",
-    "rocm config show",
-    "rocm config set-engine",
-    "rocm config set-default-engine",
-    "rocm config set-default-runtime",
-    "rocm config set-telemetry",
-    "rocm logs",
-    "rocm dash",
-    "rocm uninstall",
-];
+/// Not a list kept here: each platform's run records the commands of the very
+/// binary it tested (`command_surface` in `platform.json`, which the harness
+/// reads from that binary's own help), so a command added to or removed from
+/// the command tree moves the denominator with no edit here. The entries are
+/// the leaf commands, in the `rocm <base>` shape `record_command`'s signature
+/// produces (see `derive_subcommand`): a command group that only holds
+/// subcommands is not itself a command to cover. The help lists only commands
+/// the CLI shows, so a hidden command is not in the surface, as it was not in
+/// the list this replaced; the one plumbing command the help does list is left
+/// out by [`NOT_MEASURED`].
+///
+/// The union over every report, so an artifact without the field does not
+/// shrink it. Empty when no report recorded one (artifacts that predate it).
+fn command_surface(reports: &[PlatformReport]) -> BTreeSet<&str> {
+    reports
+        .iter()
+        .flat_map(|r| r.command_surface().iter().map(String::as_str))
+        .filter(|cmd| !NOT_MEASURED.contains(cmd))
+        .collect()
+}
 
 /// Normalize a recorded command signature to its base `rocm <base>` form for
-/// matching against `KNOWN_COMMAND_SURFACE` — drops the behaviour-shaping
+/// matching against the command surface — drops the behaviour-shaping
 /// suffixes `record_command` appends (` --engine`, ` (default engine)`).
 fn command_base(sig: &str) -> &str {
     sig.split(" --engine")
@@ -103,42 +68,46 @@ fn command_base(sig: &str) -> &str {
         .trim()
 }
 
-/// The `KNOWN_COMMAND_SURFACE` entry a recorded command exercises, if any.
+/// The `surface` entry a recorded command exercises, if any.
 ///
 /// A recorded base carries positionals the surface entry does not — e.g.
 /// `rocm serve Qwen/Qwen2.5-1.5B-Instruct` exercises the surface command
 /// `rocm serve`. Match by the LONGEST surface entry that is a word-boundary
 /// prefix of the base, so a two-word command (`rocm install sdk`) wins over any
 /// shorter prefix and `rocm serve <model>` maps to `rocm serve`.
-fn matched_surface_command(base: &str) -> Option<&'static str> {
-    KNOWN_COMMAND_SURFACE
+fn matched_surface_command<'a>(surface: &BTreeSet<&'a str>, base: &str) -> Option<&'a str> {
+    surface
         .iter()
         .copied()
         .filter(|cmd| base == *cmd || base.starts_with(&format!("{cmd} ")))
         .max_by_key(|cmd| cmd.len())
 }
 
-/// Coverage of the known command surface: `(covered, total, uncovered_sorted)`.
+/// Coverage of the command surface: `(covered, total, uncovered_sorted)`, or
+/// `None` when no report recorded a surface to measure against.
 /// A command counts as covered if any platform ran a matching invocation.
 pub(crate) fn command_coverage_summary(
     reports: &[PlatformReport],
-) -> (usize, usize, Vec<&'static str>) {
-    use std::collections::BTreeSet;
-    let mut exercised: BTreeSet<&'static str> = BTreeSet::new();
+) -> Option<(usize, usize, Vec<String>)> {
+    let surface = command_surface(reports);
+    if surface.is_empty() {
+        return None;
+    }
+    let mut exercised: BTreeSet<&str> = BTreeSet::new();
     for r in reports {
         for c in &r.commands {
-            if let Some(cmd) = matched_surface_command(command_base(&c.subcommand)) {
+            if let Some(cmd) = matched_surface_command(&surface, command_base(&c.subcommand)) {
                 exercised.insert(cmd);
             }
         }
     }
-    let uncovered: Vec<&'static str> = KNOWN_COMMAND_SURFACE
+    let uncovered: Vec<String> = surface
         .iter()
-        .copied()
         .filter(|cmd| !exercised.contains(*cmd))
+        .map(|cmd| (*cmd).to_owned())
         .collect();
-    let total = KNOWN_COMMAND_SURFACE.len();
-    (total - uncovered.len(), total, uncovered)
+    let total = surface.len();
+    Some((total - uncovered.len(), total, uncovered))
 }
 
 /// Build the "which rocm commands are exercised, with which models/engines, on
@@ -200,15 +169,25 @@ pub(crate) fn command_coverage_markdown(reports: &[PlatformReport]) -> String {
         return String::new();
     }
 
-    let (covered, total, uncovered) = command_coverage_summary(reports);
-    let pct = (covered * 100).checked_div(total).unwrap_or(0);
+    let coverage = command_coverage_summary(reports);
 
     let mut out = String::from("\n### Command coverage\n\n");
-    let _ = writeln!(
-        out,
-        "**CLI surface coverage: {covered}/{total} commands ({pct}%)** exercised by \
-         at least one platform.\n"
-    );
+    match &coverage {
+        Some((covered, total, _)) => {
+            let pct = (covered * 100).checked_div(*total).unwrap_or(0);
+            let _ = writeln!(
+                out,
+                "**CLI surface coverage: {covered}/{total} commands ({pct}%)** exercised by \
+                 at least one platform.\n"
+            );
+        }
+        // Artifacts that predate the recorded surface: the table below is still
+        // true, a percentage of an unknown total is not.
+        None => out.push_str(
+            "_These runs did not record the CLI's command list, so no surface \
+             coverage is computed._\n\n",
+        ),
+    }
     out.push_str("_Which `rocm` commands are exercised, with which engine, per platform. ");
     out.push_str(
         "✅ ran and worked here · ❌ ran but did not work here · `n/a` not run on this \
@@ -249,6 +228,9 @@ pub(crate) fn command_coverage_markdown(reports: &[PlatformReport]) -> String {
 
     // Fold-out list of the command surface NOT yet exercised by any platform, so
     // the coverage % is actionable rather than just a number.
+    let uncovered = coverage
+        .map(|(_, _, uncovered)| uncovered)
+        .unwrap_or_default();
     if !uncovered.is_empty() {
         let _ = write!(
             out,
@@ -277,27 +259,38 @@ mod tests {
 
     #[test]
     fn matched_surface_command_maps_positionals_and_prefers_longest() {
+        // `rocm install` is in the surface here only to show the longer entry
+        // beats it; the real tree lists leaf commands.
+        let surface = BTreeSet::from([
+            "rocm install",
+            "rocm install sdk",
+            "rocm serve",
+            "rocm version",
+        ]);
         // Regression: a serve command embeds the model in its base, so it must
         // still map to the surface entry `rocm serve` (was counted uncovered).
         assert_eq!(
-            matched_surface_command("rocm serve Qwen/Qwen2.5-1.5B-Instruct"),
+            matched_surface_command(&surface, "rocm serve Qwen/Qwen2.5-1.5B-Instruct"),
             Some("rocm serve")
         );
         assert_eq!(
-            matched_surface_command("rocm serve Qwen3-0.6B-GGUF"),
+            matched_surface_command(&surface, "rocm serve Qwen3-0.6B-GGUF"),
             Some("rocm serve")
         );
         // Longest-prefix wins: a two-word surface command is not shadowed by a
         // shorter one, and `rocm install sdk` maps to itself, not `rocm install`.
         assert_eq!(
-            matched_surface_command("rocm install sdk"),
+            matched_surface_command(&surface, "rocm install sdk"),
             Some("rocm install sdk")
         );
-        // A bare exact match still works; an unknown command matches nothing.
+        // A bare exact match still works; an unknown command matches nothing,
+        // and a command that merely starts with a surface entry's letters is
+        // not that command.
         assert_eq!(
-            matched_surface_command("rocm version"),
+            matched_surface_command(&surface, "rocm version"),
             Some("rocm version")
         );
-        assert_eq!(matched_surface_command("rocm bogus"), None);
+        assert_eq!(matched_surface_command(&surface, "rocm bogus"), None);
+        assert_eq!(matched_surface_command(&surface, "rocm serves"), None);
     }
 }
