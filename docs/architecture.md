@@ -102,7 +102,7 @@ Look here before hand-rolling output or UI, and read a component's source file f
 
 `rocm-core`:
 
-- [confirm.rs](../crates/rocm-core/src/confirm.rs): the `[y/N]` prompt, shared by the CLI and [fix/consent.rs](../crates/rocm-core/src/fix/consent.rs), and `require_yes_or_interactive`, the guard in front of a `--yes`-gated command.
+- [confirm.rs](../crates/rocm-core/src/confirm.rs): `ask_yes_no`, the one `[y/N]` prompt every confirmation goes through (the CLI commands and [fix/consent.rs](../crates/rocm-core/src/fix/consent.rs) alike), and `require_yes_or_interactive`, the one guard in front of it that says whether anybody can answer (stdin and stdout both a terminal).
 - [recovery_hint.rs](../crates/rocm-core/src/recovery_hint.rs): the `Try: <command>` footer of a refusal.
 - [exit_code.rs](../crates/rocm-core/src/exit_code.rs): the exit codes `rocm` ends with. A command takes its code from this table.
 

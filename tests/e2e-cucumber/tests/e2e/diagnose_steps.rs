@@ -1197,6 +1197,28 @@ async fn user_applies_fix_without_agreeing(world: &mut E2eWorld) {
     world.cli_rc = Some(rc);
 }
 
+// Not compiled off Unix: the scenario is `@requires-os:linux`, so the lane that
+// runs it has this step. The harness pseudo-terminal helper is Unix-only.
+#[cfg(unix)]
+#[when(
+    "the user asks the CLI to apply it from a terminal with its output piped, without agreeing to the change"
+)]
+async fn user_applies_fix_from_terminal_with_piped_output(world: &mut E2eWorld) {
+    let fix_id = world.model_name.clone().expect("no fix id set");
+    let home = fix_home(world).display().to_string();
+    // Same command as `user_applies_fix_without_agreeing`, but its stdin is a
+    // terminal: the only thing that differs from diagnose-08 is the one the
+    // refusal used to ignore.
+    let (stdout, stderr, rc) = crate::run_rocm_with_terminal_stdin(
+        world,
+        &["fix", &fix_id, "--device-index", "1"],
+        &[("HOME", home.as_str()), ("SHELL", "/bin/bash")],
+    );
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
 #[when("the user asks the CLI to apply the approved fix")]
 async fn user_applies_approved_fix(world: &mut E2eWorld) {
     let fix_id = world.model_name.clone().expect("no fix id set");
@@ -2481,6 +2503,16 @@ async fn assert_interactive_decline_reported(world: &mut E2eWorld) {
         screen.contains("Not confirmed; refusing to apply."),
         "the terminal must show the same decline message the non-interactive \
          path reports, on screen:\n{screen}"
+    );
+}
+
+#[then("the CLI did not ask for confirmation")]
+async fn assert_no_confirmation_was_asked(world: &mut E2eWorld) {
+    // The question is written to stdout, which in a piped run is what is captured.
+    let stdout = world.cli_output.as_deref().unwrap_or("");
+    assert!(
+        !stdout.contains("[y/N]"),
+        "a run whose output is piped must not print a question nobody can see:\n{stdout}"
     );
 }
 

@@ -1151,8 +1151,9 @@ hardware, not something an install or a setting can put right.
   not a preview of the change on this machine.
 - `--yes` skips the interactive confirmation once you've reviewed it. Without
   it, a fix that changes files or settings asks `[y/N]` (default: no). When
-  stdin is not a terminal it prints the plan and refuses with exit code 5,
-  changing nothing; answering no also exits 5. Fixes that only print steps
+  stdin or stdout is not a terminal (a script, or output piped to another
+  command) it prints the plan and refuses with exit code 5, changing nothing;
+  answering no also exits 5. Fixes that only print steps
   never ask.
 - `--device-index` pins the discrete GPU index for `fix-9-igpu-dgpu`, marked
   NEEDS-ARG; without it, that fix only prints the `rocminfo` (Linux) or

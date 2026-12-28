@@ -13,7 +13,7 @@
 //! (`SdkInstallApproval`). The words each outcome prints come from
 //! `preapproved_install_line`, `fresh_install_line`,
 //! `refuse_non_interactive_message` and `confirm_overwrite_existing_sdk`, which
-//! reads the answer through `prompt_yes_no`.
+//! asks through `rocm_core::confirm::ask_yes_no`.
 //!
 //! Builds on `source` and `version`, and reaches the registry through
 //! `runtime_registry` rather than `runtimes_cmd`.
@@ -23,7 +23,7 @@ use super::version::{compare_version_strings, runtime_version_display, version_r
 use crate::runtime_registry::{
     InstalledRuntimeManifest, load_runtime_manifests_reporting_unparsed,
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rocm_core::{AppPaths, RocmCliConfig};
 use std::cmp::Ordering;
 use std::path::PathBuf;
@@ -434,15 +434,12 @@ pub(super) fn confirm_overwrite_existing_sdk(
     // The host-newer ROCm explanation is already emitted as a visible progress
     // line before this prompt on the real install path, so it is not repeated
     // here.
-    prompt_yes_no("Replace the existing ROCm SDK as the active default? [y/N]: ")
+    rocm_core::confirm::ask_yes_no(OVERWRITE_QUESTION)
 }
 
-fn prompt_yes_no(prompt: &str) -> Result<bool> {
-    rocm_core::confirm::print_prompt(&mut std::io::stdout(), prompt)
-        .context("failed to write confirmation prompt")?;
-    rocm_core::confirm::read_answer(&mut std::io::stdin().lock(), &mut std::io::stdout())
-        .context("failed to read confirmation response")
-}
+/// The question [`confirm_overwrite_existing_sdk`] asks, without the `[y/N]` that
+/// `rocm_core::confirm::ask_yes_no` adds.
+const OVERWRITE_QUESTION: &str = "Replace the existing ROCm SDK as the active default?";
 
 #[cfg(test)]
 mod tests {
@@ -452,6 +449,19 @@ mod tests {
     use super::*;
     use crate::runtime_registry::runtime_manifest_path;
     use std::fs;
+
+    /// The question the SDK-replace prompt asks, and the line the user sees: it
+    /// is asked through the one shared prompt, so the question carries no `[y/N]`
+    /// of its own and the shared suffix ends it. This pins the bytes of that line;
+    /// the refusal outside a terminal that comes before it is
+    /// `sdk_install_approval_only_prompts_when_an_active_default_is_displaced` below.
+    #[test]
+    fn the_replace_question_is_asked_with_the_shared_yes_no_suffix() {
+        assert_eq!(
+            rocm_core::confirm::yes_no_prompt(OVERWRITE_QUESTION),
+            "Replace the existing ROCm SDK as the active default? [y/N]: "
+        );
+    }
 
     /// Register `manifest` and make it the active default runtime, the way a
     /// completed `install sdk` does.

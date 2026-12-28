@@ -410,8 +410,9 @@ pub(crate) enum Command {
         fix_id: Option<String>,
         /// Skip the interactive confirmation (use after approving the plan).
         /// Without it, a fix that changes files or settings asks `[y/N]`
-        /// (default: no); when stdin is not a terminal it prints the plan and
-        /// refuses with exit 5, changing nothing. Answering no also exits 5.
+        /// (default: no); when stdin or stdout is not a terminal (a script, a
+        /// pipe) it prints the plan and refuses with exit 5, changing nothing.
+        /// Answering no also exits 5.
         /// Fixes that only print steps never ask.
         #[arg(long)]
         yes: bool,
@@ -1471,7 +1472,8 @@ mod tests {
         //                          the refusal without a terminal, each with the record checked);
         //                          `without_a_terminal_a_stop_or_restart_is_refused_with_the_command_that_clears_it`,
         //                          `a_no_at_the_prompt_runs_nothing_and_leaves_the_record_as_it_was`
-        //   fix                    diagnose-08, `consent_without_prompt` unit tests
+        //   fix                    diagnose-08 (no terminal), diagnose-142 (stdin a terminal, output piped),
+        //                          `non_interactive_shell_refuses_instead_of_proceeding`
         //   install driver         driver-install-02
         //   engines install        `system_package_install_action` unit tests
         //   runtimes activate and rollback   runtime-lifecycle-11 and -14

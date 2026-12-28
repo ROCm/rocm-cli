@@ -22,6 +22,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use rocm_core::confirm::ask_yes_no;
 use rocm_core::{
     AppPaths, RocmCliConfig, format_bytes, interactive_terminal, require_yes_or_interactive_with,
 };
@@ -34,9 +35,7 @@ use crate::runtimes_cmd::{
     should_remove_runtime_install_root,
 };
 use crate::service_hints::{self, PruneHint};
-use crate::uninstall_plan::{
-    UninstallPlan, UninstallPlanEntry, confirm_proceeding_with, remove_path,
-};
+use crate::uninstall_plan::{UninstallPlan, UninstallPlanEntry, proceed_question, remove_path};
 use crate::{StorageCommand, therock};
 
 /// Recent installs kept per retention bucket by default (see
@@ -1067,7 +1066,9 @@ pub(crate) fn render_downloads_plan(plan: &UninstallPlan, dry_run: bool) -> Stri
 /// nobody to answer the prompt, so `--yes` is required (same rule as
 /// `rocm uninstall`).
 fn approved(action: &str, yes: bool) -> Result<bool> {
-    approved_with(action, yes, interactive_terminal, confirm_proceeding_with)
+    approved_with(action, yes, interactive_terminal, |action| {
+        ask_yes_no(&proceed_question(action))
+    })
 }
 
 /// [`approved`] with the terminal probe and the way to ask passed in, so a test
