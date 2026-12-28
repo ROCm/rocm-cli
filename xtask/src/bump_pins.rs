@@ -606,7 +606,7 @@ fn render_body(proposal: &Proposal) -> String {
          \n\
          - `runtime-deps.toml`: the version\n\
          - `EMBEDDABLE_LINUX_SHA256` and `EMBEDDABLE_WINDOWS_SHA256` in \
-         `engines/lemonade/src/install.rs`: `{linux_sha256}` and `{windows_sha256}`, as \
+         `{INSTALL_FILE}`: `{linux_sha256}` and `{windows_sha256}`, as \
          downloaded and, where GitHub reports a digest for the asset, equal to it\n\
          - `LINUX_LEMOND_NEEDS` beside them: glibc {glibc}, OpenSSL {openssl}, from \
          `objdump -T lemond` on the Linux archive\n\
