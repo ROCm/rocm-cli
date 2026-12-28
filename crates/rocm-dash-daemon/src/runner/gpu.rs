@@ -49,8 +49,6 @@ impl GpuStage {
         let detect_plan = amd_smi_detect_plan(
             opts.amd_smi_binary.clone(),
             opts.amd_smi_skip_device_preflight,
-            opts.amd_smi_gpu_reachable,
-            opts.amd_smi_host_kfd_device.clone(),
         );
         let (init_tx, init_rx) = tokio::sync::oneshot::channel::<Detection>();
         tokio::spawn(async move {
@@ -58,9 +56,8 @@ impl GpuStage {
                 AmdSmiDetectPlan::SkipDevicePreflight(binary) => {
                     AmdSmiCollector::detect_with_binary_skipping_device_preflight(binary).await
                 }
-                AmdSmiDetectPlan::Detect(binary, gpu_reachable, host_kfd_device) => {
-                    AmdSmiCollector::detect_with_binary(binary, gpu_reachable, &host_kfd_device)
-                        .await
+                AmdSmiDetectPlan::Detect(binary) => {
+                    AmdSmiCollector::detect_with_binary(binary).await
                 }
             };
             let info = match &gpu {
@@ -172,9 +169,9 @@ impl GpuStage {
                 }
             }
         } else if self.init_done {
-            // If the caller passed `amd_smi_gpu_reachable: true` (in practice,
-            // only the WSL wiring in `apps/rocm/src/dash.rs` does — it gates the
-            // rocm-core verdict on `is_wsl_host()`) and amd-smi *still* found
+            // If the caller passed `amd_smi_wsl_gpu_reachable: true` (in practice,
+            // only `apps/rocm/src/dash.rs` does, from `rocm_core::wsl_gpu_reachable`,
+            // which is true on a WSL host only) and amd-smi *still* found
             // nothing, that's a real contradiction worth calling out — plumbing
             // readiness (e.g. `wsl_rocdxg_ready`) is not the same as amd-smi
             // enumerating a supported GPU, and a generic "device inaccessible"

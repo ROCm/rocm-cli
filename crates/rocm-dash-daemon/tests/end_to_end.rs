@@ -628,8 +628,8 @@ async fn slow_gpu_detection_does_not_delay_service_discovery() {
     );
 }
 
-/// `amd_smi_gpu_reachable: true` (the rocm-core verdict — KFD/DRM on Linux,
-/// ROCDXG bridge on WSL) is a plumbing-presence signal, not proof that amd-smi
+/// `amd_smi_wsl_gpu_reachable: true` (the rocm-core verdict on a WSL host: the
+/// ROCDXG bridge is ready) is a plumbing-presence signal, not proof that amd-smi
 /// can actually enumerate a supported GPU. On WSL, ROCDXG can report ready on
 /// an APU/GPU model ROCm does not support at all, so `amd-smi version` still
 /// fails. That contradiction must produce a warning that says so, distinct
@@ -652,11 +652,11 @@ async fn gpu_reachable_but_amd_smi_failing_warns_of_the_contradiction_not_inacce
     let handle = tokio::spawn(async move {
         let opts = runner::RunnerOptions {
             amd_smi_binary: Some(fake_bin),
-            // Force the fake through the real detection path, mirroring how
-            // `apps/rocm` threads `rocm_core::has_usable_amd_gpu()` through:
-            // `amd_smi_gpu_reachable: true` alone satisfies the real pre-flight.
-            amd_smi_skip_device_preflight: false,
-            amd_smi_gpu_reachable: true,
+            // Force the fake through detection on a GPU-less host. The flag
+            // below only words the warning; the real pre-flight would decline
+            // here and the contradiction message would never be reached.
+            amd_smi_skip_device_preflight: true,
+            amd_smi_wsl_gpu_reachable: true,
             disable_vllm_metrics: true,
             ..Default::default()
         };
@@ -711,36 +711,28 @@ async fn gpu_reachable_but_amd_smi_failing_warns_of_the_contradiction_not_inacce
     );
 }
 
-/// The production wiring (`apps/rocm/src/dash.rs` threading
-/// `is_wsl_host() && rocm_core::has_usable_amd_gpu()` into
-/// `RunnerOptions.amd_smi_gpu_reachable`) is only exercised through
-/// `AmdSmiCollector::detect_with_binary`'s real device pre-flight —
-/// `amd_smi_skip_device_preflight: false` here, unlike the tests above.
-/// Without this, the `gpu_reachable` OR-branch in `preflight_passes` could be
-/// reverted and nothing would fail (the branch is a symmetric OR, so swapping
-/// its two `bool` arguments is behaviour-preserving and not something an
-/// integration test at this layer can catch either way).
+/// The real pre-flight keeps `amd-smi` from running on a host with no usable
+/// GPU: with `amd_smi_skip_device_preflight: false` the fake must never produce
+/// telemetry. The pre-flight is `rocm_core::amd_smi_preflight_passes`, which
+/// reads the host itself; the test skips where that verdict is `true` (a
+/// readable `/dev/kfd`, or a WSL host with a reachable GPU), since the fake
+/// would then rightly run.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gpu_reachable_without_kfd_lets_amd_smi_run_through_the_real_preflight() {
+async fn a_host_the_preflight_declines_never_runs_amd_smi() {
     use rocm_core::fake_executable::write_fake_executable;
 
-    if std::fs::OpenOptions::new()
-        .read(true)
-        .open("/dev/kfd")
-        .is_ok()
-    {
+    if rocm_core::amd_smi_preflight_passes() {
         eprintln!(
-            "skipping: this test requires no accessible /dev/kfd, so it exercises the \
-             reachability OR-branch rather than the device-node one"
+            "skipping: this test requires a host the pre-flight declines, but this host passes it"
         );
         return;
     }
 
     let dir = tempfile::tempdir().unwrap();
 
-    // Succeeds on every subcommand `version`/`metric --json`/`static --json`/
-    // `topology --json` all get called; only `metric` needs a real payload.
+    // If this ran it would prove telemetry, but the pre-flight must reject it
+    // first.
     let fake = dir.path().join("amd-smi-ok");
     write_fake_executable(&fake,
         "#!/bin/sh\ncase \"$1\" in\n  metric) echo '{\"gpu_data\":[{\"gpu\":0}]}' ;;\n  *) echo '{}' ;;\nesac\n",
@@ -753,89 +745,6 @@ async fn gpu_reachable_without_kfd_lets_amd_smi_run_through_the_real_preflight()
         let opts = runner::RunnerOptions {
             amd_smi_binary: Some(fake_bin),
             amd_smi_skip_device_preflight: false,
-            amd_smi_gpu_reachable: true,
-            disable_vllm_metrics: true,
-            ..Default::default()
-        };
-        runner::run_loop(
-            Some(Duration::from_millis(50)),
-            tx,
-            Arc::new(Mutex::new(SnapshotRing::new(512))),
-            Arc::new(Mutex::new(BenchRing::new(4))),
-            None,
-            opts,
-        )
-        .await;
-    });
-
-    // See the comment on the same shape above: an outer deadline, not a
-    // per-message timeout, so a reverted preflight (never emitting a
-    // non-empty `gpus`) fails red at 10s instead of hanging forever.
-    let overall = Duration::from_secs(10);
-    let mut found = false;
-    let _ = timeout(overall, async {
-        loop {
-            match rx.recv().await {
-                Ok(Event::Snapshot(snap)) if !snap.gpus.is_empty() => {
-                    found = true;
-                    break;
-                }
-                Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    })
-    .await;
-
-    handle.abort();
-    let _ = handle.await;
-
-    assert!(
-        found,
-        "gpu_reachable: true must let the real device pre-flight pass and the fake amd-smi \
-         produce telemetry within 10s, even with no accessible /dev/kfd on this host"
-    );
-}
-
-/// Sibling of the above with `amd_smi_gpu_reachable: false`: pins the negative
-/// direction (reachability false must not let the fake `amd-smi` run without
-/// an accessible `/dev/kfd`). Relies on this test host having no accessible
-/// `/dev/kfd` (true in CI and on this WSL host, which is the whole premise of
-/// the WSL amd-smi detection this PR adds) — on a dev machine with a real,
-/// readable GPU device this precondition doesn't hold, so the test skips
-/// itself instead of failing red.
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gpu_unreachable_without_kfd_never_runs_amd_smi() {
-    use rocm_core::fake_executable::write_fake_executable;
-
-    if std::fs::OpenOptions::new()
-        .read(true)
-        .open("/dev/kfd")
-        .is_ok()
-    {
-        eprintln!("skipping: this test requires no accessible /dev/kfd, but this host has one");
-        return;
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-
-    // Same fake as above: if this ran, it would prove telemetry, but the
-    // pre-flight must reject it first since neither OR-condition holds.
-    let fake = dir.path().join("amd-smi-ok");
-    write_fake_executable(&fake,
-        "#!/bin/sh\ncase \"$1\" in\n  metric) echo '{\"gpu_data\":[{\"gpu\":0}]}' ;;\n  *) echo '{}' ;;\nesac\n",
-    )
-    .unwrap();
-
-    let (tx, mut rx) = broadcast::channel::<Event>(512);
-    let fake_bin = fake.into_os_string();
-    let handle = tokio::spawn(async move {
-        let opts = runner::RunnerOptions {
-            amd_smi_binary: Some(fake_bin),
-            amd_smi_skip_device_preflight: false,
-            amd_smi_gpu_reachable: false,
             disable_vllm_metrics: true,
             ..Default::default()
         };
@@ -860,8 +769,7 @@ async fn gpu_unreachable_without_kfd_never_runs_amd_smi() {
                 Ok(Event::Snapshot(snap)) => {
                     assert!(
                         snap.gpus.is_empty(),
-                        "amd-smi must never run when neither gpu_reachable nor a readable \
-                         /dev/kfd hold"
+                        "amd-smi must never run when the pre-flight declines the host"
                     );
                     snapshots_seen += 1;
                     if snapshots_seen >= 5 {

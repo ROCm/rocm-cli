@@ -61,15 +61,15 @@ mod tests {
     const ALLOWED_CALLERS: &[(&str, &str)] = &[
         (
             "crates/rocm-core/src/amd_smi.rs",
-            "defines the resolver, and calls it from `amd_smi_json` — the one \
-             synchronous launch path, and the only place the `/dev/kfd` pre-flight runs",
+            "defines the resolver and the pre-flight `amd_smi_preflight_passes`, the one \
+             statement of the `/dev/kfd` rule, and calls the resolver from `amd_smi_json` — \
+             the synchronous launch path, which runs that pre-flight before it spawns",
         ),
         (
             "apps/rocm/src/dash.rs",
             "resolves the path for the dashboard collector rather than launching anything \
-             itself; `rocm-dash-collectors` runs its own pre-flight (`preflight_passes`) on \
-             the same device, through the same shared `rocm_core::device_readable_bounded` \
-             probe, before it spawns",
+             itself; `rocm-dash-collectors` calls `rocm_core::amd_smi_preflight_passes`, the \
+             same pre-flight `amd_smi_json` runs, before it spawns",
         ),
     ];
 
@@ -145,6 +145,10 @@ mod tests {
         }
     }
 
+    /// The pre-flight every launch site runs, which [`ALLOWED_CALLERS`]'s reasons
+    /// name.
+    const PREFLIGHT: &str = "amd_smi_preflight_passes";
+
     /// This file, which the scan must skip.
     ///
     /// Not an exemption like [`ALLOWED_CALLERS`]: this file spawns nothing. Its
@@ -209,6 +213,39 @@ mod tests {
              (EAI-8457):\n{}",
             violations.join("\n")
         );
+    }
+
+    #[test]
+    fn the_launch_sites_run_the_one_core_preflight() {
+        // The reasons above say each exempt site is safe because it runs
+        // `PREFLIGHT`; nothing else reads that. A launch site that stopped
+        // calling it, or a rename that left the reasons naming a function
+        // that no longer exists, would leave the exemption standing on prose.
+        let root = repo_root();
+        let read = |relative: &str| {
+            std::fs::read_to_string(root.join(relative))
+                .unwrap_or_else(|e| panic!("cannot read `{relative}`: {e}"))
+        };
+        let defined = format!("pub fn {PREFLIGHT}(");
+        assert!(
+            read("crates/rocm-core/src/amd_smi.rs").contains(&defined),
+            "`{PREFLIGHT}` is no longer defined in crates/rocm-core/src/amd_smi.rs; update \
+             ALLOWED_CALLERS and PREFLIGHT to the function that now states the rule"
+        );
+        let called = format!("rocm_core::{PREFLIGHT}");
+        assert!(
+            read("crates/rocm-dash-collectors/src/amd_smi.rs").contains(&called),
+            "the dashboard collector no longer calls `{called}`, so its `amd-smi` launch is \
+             not behind the pre-flight"
+        );
+        for (file, reason) in ALLOWED_CALLERS {
+            if *file == "crates/rocm-core/src/amd_smi.rs" || *file == "apps/rocm/src/dash.rs" {
+                assert!(
+                    reason.contains(PREFLIGHT),
+                    "ALLOWED_CALLERS entry `{file}` must name `{PREFLIGHT}`: {reason:?}"
+                );
+            }
+        }
     }
 
     #[test]

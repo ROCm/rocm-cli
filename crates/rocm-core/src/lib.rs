@@ -102,7 +102,9 @@ pub mod uv;
 pub mod vllm_fatal;
 pub mod vllm_oom;
 pub mod windows_driver;
-pub use amd_smi::{amd_smi_json, device_readable_bounded, resolve_amd_smi_binary};
+pub use amd_smi::{
+    amd_smi_json, amd_smi_preflight_passes, resolve_amd_smi_binary, wsl_gpu_reachable,
+};
 pub use anthropic_endpoint::{
     ANTHROPIC_ENDPOINT_MODE_STATE_KEY, ANTHROPIC_ENDPOINT_URL_STATE_KEY, AnthropicEndpointMode,
     anthropic_endpoint_ready, publish_anthropic_endpoint, wait_for_published_anthropic_endpoint,

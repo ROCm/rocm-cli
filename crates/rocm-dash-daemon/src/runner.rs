@@ -43,9 +43,6 @@ use crate::persist::SessionWriter;
 use crate::snapshot_ring::SnapshotRing;
 
 use chrono::{DateTime, Utc};
-/// The real `/dev/kfd`, re-exported so callers without a direct
-/// `rocm-dash-collectors` dependency can resolve their host-root view of it.
-pub use rocm_dash_collectors::amd_smi::KFD_DEVICE;
 use rocm_dash_collectors::bench_tail::CsvBenchTailer;
 use rocm_dash_collectors::docker::DockerDiscovery;
 use rocm_dash_collectors::host::HostCollector;
@@ -111,26 +108,18 @@ pub struct RunnerOptions {
     /// `amd_smi_binary` at a deliberately-slow fake script flips this, so the
     /// off-critical-path detection behaviour is genuinely exercised.
     pub amd_smi_skip_device_preflight: bool,
-    /// Precomputed GPU-reachability verdict (from `rocm_core::has_usable_amd_gpu`)
-    /// that lets the amd-smi device pre-flight pass without a readable
-    /// `/dev/kfd` — the WSL case, where that verdict is the same one `serve`
-    /// and `examine` already act on. This crate has no `rocm-core` dependency
-    /// to compute it with; `rocm-dash-collectors`, which does have one since
-    /// EAI-8457, still takes it threaded through rather than recomputing it, so
-    /// the dashboard cannot reach a different verdict about the same host than
-    /// `serve` and `examine` did. The caller (`apps/rocm`) computes it once and
-    /// passes the answer through both. `false` (the default) preserves the
-    /// bare-metal-only `/dev/kfd` check.
-    pub amd_smi_gpu_reachable: bool,
-    /// Where the caller's hardware probes put `/dev/kfd`.
+    /// Whether `rocm_core::wsl_gpu_reachable` found a reachable GPU on a WSL
+    /// host, which only chooses the warning's wording when `amd-smi` still finds
+    /// nothing: plumbing readiness (a WSL host whose ROCDXG bridge is ready) is
+    /// not the same as `amd-smi` enumerating a supported GPU, so that case is
+    /// named instead of the bare-metal "device inaccessible" text.
     ///
-    /// This is `rocm_core::host_path`'s answer, threaded in like
-    /// `amd_smi_gpu_reachable`. The amd-smi pre-flight needs both this and
-    /// the real `/dev/kfd` to be readable, so a simulated host root can hide
-    /// the runner's GPU but never start `amd-smi` on a host without one.
-    /// Defaults to the real [`KFD_DEVICE`], and equals it in every build
-    /// without a simulated root, which leaves the pre-flight unchanged.
-    pub amd_smi_host_kfd_device: PathBuf,
+    /// It is not a pre-flight input. Whether `amd-smi` may run at all is decided
+    /// inside `rocm_dash_collectors::amd_smi::AmdSmiCollector::detect_with_binary`
+    /// by `rocm_core::amd_smi_preflight_passes`, which reads the same verdict
+    /// itself. This crate has no `rocm-core` dependency to compute it with, so
+    /// the caller (`apps/rocm`) passes the answer.
+    pub amd_smi_wsl_gpu_reachable: bool,
     /// **Test-only.** When set, cycle timestamps come from the logical clock
     /// this file controls instead of `Utc::now()` — see [`TestClockDirective`]
     /// for the file's grammar. Production callers leave this unset; E2E
@@ -157,8 +146,7 @@ impl Default for RunnerOptions {
             services_dir: None,
             amd_smi_binary: None,
             amd_smi_skip_device_preflight: false,
-            amd_smi_gpu_reachable: false,
-            amd_smi_host_kfd_device: PathBuf::from(KFD_DEVICE),
+            amd_smi_wsl_gpu_reachable: false,
             test_clock_offset_path: None,
         }
     }
@@ -287,24 +275,17 @@ fn parse_test_clock_directive(value: &str) -> Option<TestClockDirective> {
 /// test can assert on without spawning the task or touching a real binary.
 enum AmdSmiDetectPlan {
     SkipDevicePreflight(OsString),
-    /// Binary, `gpu_reachable` verdict, host-root view of `/dev/kfd`.
-    Detect(OsString, bool, PathBuf),
+    Detect(OsString),
 }
 
 /// `amd_smi_binary: None` means "no override", not "no detection" — it still
-/// runs the real pre-flight against the literal `amd-smi` command name, with
-/// the same threaded `gpu_reachable` verdict and `host_kfd_device` as an
-/// explicit binary.
-fn amd_smi_detect_plan(
-    binary: Option<OsString>,
-    skip_device_preflight: bool,
-    gpu_reachable: bool,
-    host_kfd_device: PathBuf,
-) -> AmdSmiDetectPlan {
+/// runs the real pre-flight against the literal `amd-smi` command name, as an
+/// explicit binary does.
+fn amd_smi_detect_plan(binary: Option<OsString>, skip_device_preflight: bool) -> AmdSmiDetectPlan {
     match binary {
         Some(binary) if skip_device_preflight => AmdSmiDetectPlan::SkipDevicePreflight(binary),
-        Some(binary) => AmdSmiDetectPlan::Detect(binary, gpu_reachable, host_kfd_device),
-        None => AmdSmiDetectPlan::Detect("amd-smi".into(), gpu_reachable, host_kfd_device),
+        Some(binary) => AmdSmiDetectPlan::Detect(binary),
+        None => AmdSmiDetectPlan::Detect("amd-smi".into()),
     }
 }
 
@@ -463,7 +444,7 @@ impl RunLoop {
             .sample(
                 self.tick_count,
                 self.cadence.sysinfo_refresh,
-                self.opts.amd_smi_gpu_reachable,
+                self.opts.amd_smi_wsl_gpu_reachable,
                 &mut warnings,
             )
             .await;
@@ -887,36 +868,21 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
 
-    /// Pins the `None` binary arm specifically: a revert back to hardcoding
-    /// `false` here (rather than threading `gpu_reachable` through, as the
-    /// `Some` arm already does) would not be caught by any integration test,
-    /// since exercising it end to end needs a real or PATH-resolved `amd-smi`
-    /// binary named literally `amd-smi`.
+    /// Pins the `None` binary arm specifically: it must still run the real
+    /// pre-flight, against the literal `amd-smi` command name. Exercising it end
+    /// to end needs a real or PATH-resolved `amd-smi` binary named literally
+    /// `amd-smi`, so no integration test reaches it.
     #[test]
-    fn detect_plan_threads_gpu_reachable_through_the_none_binary_arm() {
-        match amd_smi_detect_plan(None, false, true, PathBuf::from("/fake-root/dev/kfd")) {
-            AmdSmiDetectPlan::Detect(binary, gpu_reachable, host_kfd_device) => {
-                assert_eq!(binary, OsString::from("amd-smi"));
-                assert!(gpu_reachable);
-                assert_eq!(host_kfd_device, PathBuf::from("/fake-root/dev/kfd"));
-            }
-            AmdSmiDetectPlan::SkipDevicePreflight(_) => panic!("expected Detect"),
-        }
-
-        match amd_smi_detect_plan(None, false, false, PathBuf::from(KFD_DEVICE)) {
-            AmdSmiDetectPlan::Detect(_, gpu_reachable, _) => assert!(!gpu_reachable),
+    fn detect_plan_runs_the_preflight_against_the_bare_name_when_no_binary_is_given() {
+        match amd_smi_detect_plan(None, false) {
+            AmdSmiDetectPlan::Detect(binary) => assert_eq!(binary, OsString::from("amd-smi")),
             AmdSmiDetectPlan::SkipDevicePreflight(_) => panic!("expected Detect"),
         }
     }
 
     #[test]
     fn detect_plan_skip_preflight_takes_priority_over_an_explicit_binary() {
-        match amd_smi_detect_plan(
-            Some("fake-amd-smi".into()),
-            true,
-            false,
-            PathBuf::from(KFD_DEVICE),
-        ) {
+        match amd_smi_detect_plan(Some("fake-amd-smi".into()), true) {
             AmdSmiDetectPlan::SkipDevicePreflight(binary) => {
                 assert_eq!(binary, OsString::from("fake-amd-smi"));
             }

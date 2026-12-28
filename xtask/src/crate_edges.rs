@@ -15,10 +15,10 @@
 //!
 //! Invariant 3 binds the presentation layer only. `rocm-dash-collectors` *does*
 //! depend on `rocm-core` (EAI-8457): it spawns `amd-smi` for the dashboard's
-//! GPU metrics and gates that spawn on the same `/dev/kfd` device, so it shares
-//! `rocm_core::device_readable_bounded` rather than restating the bounded open
-//! and its probe budget. A second copy of that primitive would be free to drift
-//! from the gate it belongs to. The TUI keeps the stricter rule.
+//! GPU metrics and gates that spawn on `rocm_core::amd_smi_preflight_passes`
+//! rather than restating the `/dev/kfd` rule and its bounded open. A second
+//! copy of that rule would be free to drift from the gate it belongs to. The
+//! TUI keeps the stricter rule.
 //!
 //! A literal cycle check would be a no-op: Cargo's resolver already rejects
 //! dependency cycles among normal/build dependencies. The value here is
