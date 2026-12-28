@@ -3756,51 +3756,54 @@ async fn user_sends_anthropic_messages_request(world: &mut E2eWorld) {
     .await;
 }
 
-/// The tool the tool-use scenario offers, and the argument it requires.
-const ANTHROPIC_TOOL_NAME: &str = "get_weather";
-const ANTHROPIC_TOOL_ARGUMENT: &str = "city";
-
 #[when("the user sends a tool-use request to the Anthropic messages endpoint")]
 async fn user_sends_anthropic_tool_use_request(world: &mut E2eWorld) {
-    // The tool is named in `tool_choice` so the reply does not depend on the
-    // model choosing to call it: what is under test is the translation of the
-    // definition out and of the call back, not the model's judgement.
-    post_anthropic_messages(
-        world,
-        serde_json::json!({
-            "model": "claude-sonnet-4-5",
-            "max_tokens": 1024,
-            "tools": [{
-                "name": ANTHROPIC_TOOL_NAME,
-                "description": "Get the current weather for a city.",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {ANTHROPIC_TOOL_ARGUMENT: {"type": "string"}},
-                    "required": [ANTHROPIC_TOOL_ARGUMENT],
-                },
-            }],
-            "tool_choice": {"type": "tool", "name": ANTHROPIC_TOOL_NAME},
-            "messages": [{"role": "user", "content": "What is the weather in Oslo?"}],
-        }),
-    )
-    .await;
+    post_anthropic_messages(world, e2e_cucumber::tool_use_evidence::anthropic_request()).await;
 }
 
-fn anthropic_tool_use_block(world: &E2eWorld) -> serde_json::Value {
+/// The `tool_use` block of the reply. A reply with none fails the step with what
+/// tells the causes apart (see [`e2e_cucumber::tool_use_evidence`]) and the
+/// service's evidence (see [`service_evidence`]), because the reply alone cannot
+/// say why the call came back as text.
+///
+/// The service's evidence is read first: the probes make the engine generate
+/// further replies, and read after them the log tail that
+/// [`e2e_cucumber::serve_log::service_log_tail`] quotes would hold their lines
+/// rather than the failing request's.
+async fn anthropic_tool_use_block(world: &mut E2eWorld) -> serde_json::Value {
+    use e2e_cucumber::tool_use_evidence::{
+        anthropic_request, failure_message, find_tool_use_block, probe_engine,
+    };
     let reply = world
         .anthropic_response
-        .as_ref()
+        .clone()
         .expect("no Anthropic response");
-    reply["content"]
-        .as_array()
-        .and_then(|blocks| blocks.iter().find(|block| block["type"] == "tool_use"))
-        .cloned()
-        .unwrap_or_else(|| panic!("no tool_use content block in the reply: {reply}"))
+    if let Some(block) = find_tool_use_block(&reply) {
+        return block.clone();
+    }
+    let endpoint = world.endpoint.clone();
+    let service = service_evidence(endpoint.clone(), world.chat_evidence_inputs()).await;
+    let probes = match &endpoint {
+        Some(endpoint) => {
+            // The flat budget (`inference_timeout_secs` in tests/e2e.rs), not the
+            // scenario's (`inference_timeout_for`, in the same file), which is
+            // floored by the scenario's `serve_timeout_override`: the probes make
+            // several requests in turn (see `probe_engine`), so an inflated budget
+            // would be paid for each of them on a failure path.
+            let budget = Duration::from_secs(crate::inference_timeout_secs());
+            probe_engine(endpoint, world.model_name.as_deref(), budget).await
+        }
+        None => "  (no endpoint recorded, so the engine was not asked)".to_owned(),
+    };
+    panic!(
+        "{}\n{service}",
+        failure_message(&reply, &anthropic_request(), &probes)
+    );
 }
 
 #[then("the response contains a tool_use content block")]
 async fn assert_anthropic_tool_use_block(world: &mut E2eWorld) {
-    let block = anthropic_tool_use_block(world);
+    let block = anthropic_tool_use_block(world).await;
     assert!(
         block["id"].as_str().is_some_and(|id| !id.is_empty()),
         "the tool_use block has no id: {block}"
@@ -3814,13 +3817,14 @@ async fn assert_anthropic_tool_use_block(world: &mut E2eWorld) {
 
 #[then("the tool_use block names a tool and arguments from the request")]
 async fn assert_anthropic_tool_use_names_request_tool(world: &mut E2eWorld) {
-    let block = anthropic_tool_use_block(world);
-    assert_eq!(block["name"], ANTHROPIC_TOOL_NAME, "{block}");
+    use e2e_cucumber::tool_use_evidence::{TOOL_ARGUMENT, TOOL_NAME};
+    let block = anthropic_tool_use_block(world).await;
+    assert_eq!(block["name"], TOOL_NAME, "{block}");
     assert!(
-        block["input"][ANTHROPIC_TOOL_ARGUMENT]
+        block["input"][TOOL_ARGUMENT]
             .as_str()
             .is_some_and(|city| !city.is_empty()),
-        "the tool_use input has no `{ANTHROPIC_TOOL_ARGUMENT}` argument: {block}"
+        "the tool_use input has no `{TOOL_ARGUMENT}` argument: {block}"
     );
 }
 

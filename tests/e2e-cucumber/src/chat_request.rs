@@ -215,7 +215,10 @@ fn chat_body(
 ///
 /// The reason, with every id the server listed, when the reply names no model
 /// or none of them is `expected`.
-fn pick_model(models: &serde_json::Value, expected: Option<&str>) -> Result<String, String> {
+pub(crate) fn pick_model(
+    models: &serde_json::Value,
+    expected: Option<&str>,
+) -> Result<String, String> {
     let ids: Vec<&str> = models["data"]
         .as_array()
         .map(|data| data.iter().filter_map(|m| m["id"].as_str()).collect())
@@ -247,7 +250,7 @@ fn pick_model(models: &serde_json::Value, expected: Option<&str>) -> Result<Stri
 /// with the real cause reachable only through `source()`. That ambiguity cost a
 /// full log archaeology once (a 10s client timeout that read as a dead server),
 /// so classify the error and unwind the source chain into the panic message.
-fn describe_request_error(error: &reqwest::Error) -> String {
+pub(crate) fn describe_request_error(error: &reqwest::Error) -> String {
     use std::{error::Error as _, fmt::Write as _};
 
     let kind = if error.is_timeout() {
