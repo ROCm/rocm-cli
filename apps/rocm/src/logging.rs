@@ -15,6 +15,8 @@ use rocm_core::AppPaths;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 
+use crate::cli::Command;
+
 /// File name prefix for the daily-rotated client log
 /// (`~/.rocm/logs/rocm-cli.log.<date>`), sibling to the daemon's
 /// `rocmdashd.log` under the same canonical `AppPaths` root.
@@ -36,12 +38,14 @@ const DEFAULT_FILTER: &str = "warn,rocm=info,rocm_dash_tui=info,rocm_dash_daemon
 ///
 /// `rocm uninstall` does not: it inspects and deletes the folders the logger
 /// would create, so starting the logger first made a dry run list a `logs`
-/// folder it had just made. In a direct invocation the subcommand is the first
-/// argument, because `rocm` has no global flags and does not abbreviate
-/// subcommand names; an uninstall reached from `rocm chat` or a freeform
-/// request runs under a logger that was already started.
-pub fn is_enabled_for(raw_args: &[String]) -> bool {
-    raw_args.first().is_none_or(|arg| arg != "uninstall")
+/// folder it had just made. The decision is made on the parsed command, so a
+/// flag in front of the command does not change it. `None` is an invocation
+/// that parsed to no command: a bare `rocm`, or one that did not parse
+/// (`--help`, `--version`, a usage error, a plain-language request), which logs
+/// as before. An uninstall reached from `rocm chat` or a freeform request runs
+/// under a logger that was already started.
+pub const fn is_enabled_for(command: Option<&Command>) -> bool {
+    !matches!(command, Some(Command::Uninstall { .. }))
 }
 
 /// Initialize the process-wide `tracing` subscriber, writing to a daily-
@@ -153,7 +157,10 @@ fn prune_old_logs(log_dir: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use clap::{CommandFactory, Parser};
+
     use super::*;
+    use crate::cli::Cli;
 
     fn temp_paths(name: &str) -> (PathBuf, AppPaths) {
         // Use the OS temp dir (not the repo tree) so tests never litter the
@@ -181,23 +188,43 @@ mod tests {
         )
     }
 
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|arg| (*arg).to_string()).collect()
+    /// What the logger gate decides for `rocm <args>`: the command the
+    /// arguments parse to, or none when they parse to no command.
+    fn gate(args: &[&str]) -> bool {
+        let cli = Cli::try_parse_from(std::iter::once("rocm").chain(args.iter().copied())).ok();
+        is_enabled_for(cli.as_ref().and_then(|cli| cli.command.as_ref()))
     }
 
     #[test]
-    fn uninstall_is_the_only_invocation_that_skips_the_log_file() {
+    fn uninstall_is_the_only_command_that_skips_the_log_file() {
         // The scenario `uninstall-06` proves the behavior (a dry run creates and
         // lists nothing); this pins which invocations that applies to.
-        assert!(!is_enabled_for(&args(&["uninstall"])));
-        assert!(!is_enabled_for(&args(&["uninstall", "--dry-run"])));
-        assert!(is_enabled_for(&args(&[])));
-        assert!(is_enabled_for(&args(&["examine"])));
-        assert!(is_enabled_for(&args(&["--help"])));
+        assert!(!gate(&["uninstall"]));
+        assert!(!gate(&["uninstall", "--dry-run"]));
+        assert!(!gate(&["uninstall", "--yes", "--keep-binaries"]));
+        assert!(gate(&[]));
+        assert!(gate(&["examine"]));
         // `runtimes uninstall` removes one runtime, not the folders the logger
-        // writes to, and a longer word is not the subcommand.
-        assert!(is_enabled_for(&args(&["runtimes", "uninstall", "x"])));
-        assert!(is_enabled_for(&args(&["uninstall-all"])));
+        // writes to.
+        assert!(gate(&["runtimes", "uninstall", "x"]));
+        // An invocation that parses to no command logs as it always did: help,
+        // version, a usage error, a longer or shortened word, a plain-language
+        // request.
+        assert!(gate(&["--help"]));
+        assert!(gate(&["--version"]));
+        assert!(gate(&["uninstall-all"]));
+        assert!(gate(&["uninstal"]));
+        assert!(gate(&["is rocm installed?"]));
+        // Every other top-level command that parses on its own logs.
+        let mut others = 0;
+        for sub in Cli::command().get_subcommands() {
+            let name = sub.get_name();
+            if name != "uninstall" && Cli::try_parse_from(["rocm", name]).is_ok() {
+                assert!(gate(&[name]), "`rocm {name}` should open the log file");
+                others += 1;
+            }
+        }
+        assert!(others > 0, "no top-level command parsed on its own");
     }
 
     /// Logging usually creates the data folder first; when it does, the
