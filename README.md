@@ -3561,6 +3561,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 - [Developer manual QA](https://github.com/ROCm/rocm-cli/blob/main/docs/manual-testing.md)
 - [Engine plugin policy](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md)
 - [vLLM adapter](https://github.com/ROCm/rocm-cli/blob/main/docs/vllm.md)
+- [UX guidelines and CLI output style](https://github.com/ROCm/rocm-cli/blob/main/docs/ux-guidelines.md)
 - [JSON output](https://github.com/ROCm/rocm-cli/blob/main/docs/json-output.md)
 - [LLM tool use](https://github.com/ROCm/rocm-cli/blob/main/docs/llm-tool-use.md)
 - [Automations](https://github.com/ROCm/rocm-cli/blob/main/docs/automations.md)

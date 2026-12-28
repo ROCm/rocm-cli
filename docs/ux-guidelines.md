@@ -160,7 +160,114 @@ Command navigability follow-up notes:
   daemon policy out of first-visible TUI screens unless the user opens an
   explicit advanced/debug view.
 
-## Machine-Readable Output
+## Default Command Output
 
-Text for a person is the default. See [json-output.md](json-output.md) for
-`--json`.
+The sections above are about the interactive screens: guided setup and the
+dashboard. This section is the style of every other command, the ones that print
+to a terminal and exit, such as `rocm install sdk`, `rocm serve`,
+`rocm services` and `rocm examine`. It describes what those commands do today.
+The flags, defaults and exact wording of one command belong to its `--help`
+text, and the shared pieces to the files linked below, so they are named here and
+not copied. The audience rules at the top apply to this output too.
+
+### What happened
+
+- Say what the command did or found in words a user would use, then stop. A
+  command that finishes a change ends with a short summary of what was installed
+  or changed and what is now active. Anything else it has to report, such as a
+  warning or a note about something it left in place, comes before the summary,
+  so the summary is the last thing on screen.
+- A completion report is a headline with no indent and its details as indented
+  `key: value` lines ([cli_report.rs](../apps/rocm/src/cli_report.rs),
+  `ActionReport`). A listing is a heading per item with indented `key: value`
+  rows under it, as in `rocm services list`. A listing that marks a row with a
+  glyph explains it in a `legend:` line (`write_marked_row`, same file).
+- The default output is short. `rocm examine` prints a result that fits one
+  screen and names the commands for the longer forms. Detail a user does not need
+  in order to act, such as folders, runtime keys and package lists, is left to
+  `--verbose` or to the listing command that owns it.
+- A command that asks before it changes the machine says what it will change,
+  then asks `[y/N]` on stdout. An empty answer is no. `--yes` approves ahead of
+  time. With neither a terminal on stdin and stdout nor `--yes`, the command
+  refuses and changes nothing ([confirm.rs](../crates/rocm-core/src/confirm.rs),
+  `require_yes_or_interactive`). `--dry-run`, where a command has it, prints the
+  plan and changes nothing.
+
+### The next command
+
+- When there is one obvious next step, the output ends with a line naming it, as
+  `rocm examine` and `rocm diagnose` do: ``Next step: run `rocm install sdk`.`` The
+  command is written as the user would type it, with a `<placeholder>` only for a
+  value the user has to choose. Where no `rocm` command applies, the line is left
+  out rather than filled with a vague one.
+- A listing row carries the command for that row: `rocm services list` ends each
+  server with `logs:` and `stop:` or `restart:` lines, and `rocm diagnose` gives
+  each cause an `apply with:` line.
+- A refusal that knows the one command which clears it ends with a blank line and
+  `Try: <command>`, built by [recovery_hint.rs](../crates/rocm-core/src/recovery_hint.rs).
+  The footer names one command. Advice that takes two steps is written by hand.
+- Every command the CLI advises must exist and accept the flags it is given;
+  [advised_commands.rs](../apps/rocm/src/advised_commands.rs) runs the advice
+  through the real argument parser ([AGENTS.md](../AGENTS.md) section 3 states
+  the rule).
+
+### `--verbose`
+
+`--verbose` is a flag of single commands, not a global one, and a command's
+`--help` says whether it has the flag and what it adds. Without it a command
+prints the short form above.
+
+- On `rocm examine`, `rocm model` and `rocm install sdk` it adds detail to the
+  same output. `install sdk --dry-run` prints the whole plan with or without it,
+  and `examine --verbose` cannot be combined with `--json`.
+- On `rocm serve` it does something else: it keeps the terminal attached to the
+  server and streams the engine log, the same as `--foreground`.
+
+### `--json`
+
+[json-output.md](json-output.md) owns the rules and the list of commands that
+have `--json`. In short:
+
+- It is opt-in per command, and leaving it out never changes the text.
+- It prints one JSON document to stdout and nothing else. Progress, warnings and
+  other diagnostics go to stderr, so a script can parse all of stdout.
+- A failing command prints its error to stderr, prints nothing to stdout and
+  exits 1 unless it documents its own code; errors are not JSON today. A command
+  without `--json` rejects the flag as a usage error.
+- A script reads `--json` and the exit code, not the text, which is written for a
+  person.
+
+### Streams, terminals and colour
+
+- stdout carries the result the user asked for and, today, the `[y/N]` prompt.
+  stderr carries errors, progress and status. An error is printed as
+  `Error: <message>` on stderr and the command exits 1. Terminal control
+  characters are removed from it first, because an error can quote text the CLI
+  did not write.
+- A spinner or status line for a long operation is drawn on stderr, and only when
+  stderr is a terminal ([cli_progress.rs](../apps/rocm/src/cli_progress.rs)).
+  Piped or redirected, nothing is drawn and no control characters are written.
+- A command can print a different form when stdout is not a terminal. `rocm serve`
+  shows an animated summary on a terminal and plain `key: value` lines, ending in
+  `readiness: <status>`, when piped. The plain form leaves out the notes that
+  only the summary carries.
+- The CLI's own text has no colour. The escape sequences it writes are the cursor
+  control of the terminal-only spinner and of `rocm logs --service <id> --follow`
+  when stdout is a terminal. Help and usage errors are styled by clap's defaults.
+  Colour that carries meaning is a dashboard rule, above.
+- Text the CLI writes is kept to plain ASCII (`...` for an ellipsis, `-` for a
+  dash), because a Windows console on a legacy code page turns other punctuation
+  into garbage once output is redirected. Tests check this for several commands.
+  The spinner is the exemption; the module doc of `cli_progress.rs` says why.
+
+### Exit codes
+
+- 0 is success. 1 is a failure, with the error on stderr. 2 is a command line the
+  argument parser rejects, with a usage message on stderr before the command runs.
+- A command that needs more says so in its own documentation: `rocm examine
+  --check` exits 3 when the machine is not ready to run a model, and `rocm fix`
+  publishes a set of its own.
+- A typed no at a `[y/N]` prompt exits 5 in the commands that
+  `DECLINED_EXIT_CODE` in [confirm.rs](../crates/rocm-core/src/confirm.rs) lists.
+  A refusal for lack of a terminal and `--yes` exits 1 in those commands, and 5
+  in `rocm fix`.
