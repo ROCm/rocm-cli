@@ -48,7 +48,7 @@ use crate::paths;
 const PIN_FILE: &str = "runtime-deps.toml";
 
 /// The source recording the archive digests and the Linux host needs.
-const INSTALL_FILE: &str = "engines/lemonade/src/install.rs";
+pub(crate) const INSTALL_FILE: &str = "engines/lemonade/src/install.rs";
 
 /// How long one archive download may take.
 const FETCH_TIMEOUT: Duration = Duration::from_mins(10);

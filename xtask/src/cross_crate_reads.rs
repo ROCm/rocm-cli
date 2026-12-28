@@ -43,7 +43,9 @@ use crate::affected::{self, Graph, Selection};
 ///
 /// - `*.rs`: xtask's contract tests scan every Rust source file in the repo
 ///   (`ascii_output_contract`, `env_mutation_contract`) and the pinned-key test
-///   reads `apps/rocm/src/therock/fetch.rs`.
+///   reads `apps/rocm/src/therock/fetch.rs`. It is also what selects xtask for
+///   `engines/lemonade/src/install.rs`, which `bump_pins` reads through a const
+///   the drift guard cannot see; see the comment on the row.
 /// - `README.md`, `docs/`, `skills/`: `rocm`'s `advised_commands` test checks
 ///   every `rocm ...` command shown there, `rocm` compiles in the assistant
 ///   skill, and xtask's tests read the pinned release key under `docs/keys` and
@@ -154,12 +156,13 @@ mod tests {
 
     use super::*;
 
-    /// `bump_pins` reads this file through a const, which the drift guard below
-    /// cannot see, so the row that covers it is held here instead.
+    /// `bump_pins` reads this file through `INSTALL_FILE`, which the drift guard
+    /// below cannot see, so the row that covers it is held here, against that
+    /// same const.
     #[test]
     fn the_lemonade_install_source_selects_xtask() {
         assert!(CROSS_CRATE_READS.iter().any(|(pattern, readers)| {
-            read_pattern_matches(pattern, "engines/lemonade/src/install.rs")
+            read_pattern_matches(pattern, crate::bump_pins::INSTALL_FILE)
                 && readers.contains(&"xtask")
         }));
     }
@@ -1003,7 +1006,8 @@ mod tests {
     /// the directory with `rocm_core::test_scratch::TestRoot` instead.
     ///
     /// What the reader checks can see is limited. A path held in a const
-    /// (`SHARED_PREFLIGHT` in `workflow_contract.rs`) is not seen at all. An
+    /// (`SHARED_PREFLIGHT` in `workflow_contract.rs`, `INSTALL_FILE` in
+    /// `bump_pins.rs`) is not seen at all. An
     /// `include_str!`/`include_bytes!` literal, a
     /// `env!("CARGO_MANIFEST_DIR")` chain that ends in literal `.join("...")`
     /// segments, and a `repo_root().join("...")` call with a literal path name
