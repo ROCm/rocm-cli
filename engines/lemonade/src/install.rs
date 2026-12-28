@@ -43,7 +43,8 @@ const MAX_EMBEDDABLE_SEARCH_DEPTH: usize = 4;
 /// Digests of the pinned embeddable archives. Unlike the archive names and
 /// URLs, these cannot be derived from the version in `runtime-deps.toml`: each
 /// release has its own digest, so bumping the pin means recording the new pair
-/// here as well.
+/// here as well; `cargo xtask bump-pins propose` does, and `check` compares the
+/// pinned archives with them.
 const EMBEDDABLE_WINDOWS_SHA256: &str =
     "1bfa0673cc5e3a4c7ae69c0294331318eac2f200c2f525a478949000fc3070c7";
 const EMBEDDABLE_LINUX_SHA256: &str =
@@ -53,12 +54,13 @@ const EMBEDDABLE_LINUX_SHA256: &str =
 /// `objdump -T lemond` (the newest `GLIBC_*` and `OPENSSL_*` versions listed).
 /// A host older than either is refused before download and before `lemond`
 /// starts; see [`crate::host_libraries`]. Like the digests, these belong to one
-/// release: re-read them on every bump and record that archive's digest here,
-/// which a unit test holds equal to [`EMBEDDABLE_LINUX_SHA256`]. A release can
+/// release: `cargo xtask bump-pins propose` re-reads them on every bump and
+/// records that archive's digest here, which a unit test holds equal to
+/// [`EMBEDDABLE_LINUX_SHA256`]. A release can
 /// raise them: the `lemond` of Lemonade 2026.45.3 and 2026.46.2 needs glibc 2.43
 /// and OpenSSL 3.2.0, which Ubuntu 24.04 does not have
 /// (<https://github.com/lemonade-sdk/lemonade/issues/4123>), so neither was
-/// pinned. 2026.47.1 is built on Ubuntu 24.04 again and needs what 2026.44.1 did.
+/// pinned.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) const LINUX_LEMOND_NEEDS: crate::host_libraries::LemondHostNeeds =
     crate::host_libraries::LemondHostNeeds {
@@ -1070,9 +1072,9 @@ mod tests {
 
     #[test]
     fn pinned_archive_digests_are_two_distinct_sha256_hex_strings() {
-        // A digest is pasted by hand on every bump and only a live download
-        // checks it, so a dropped character or a value pasted twice would
-        // otherwise pass every offline test.
+        // Only a live download checks a digest against its archive, so a
+        // dropped character or a value recorded twice would otherwise pass
+        // every offline test.
         for digest in [EMBEDDABLE_LINUX_SHA256, EMBEDDABLE_WINDOWS_SHA256] {
             assert_eq!(digest.len(), 64, "{digest}");
             assert!(

@@ -76,6 +76,7 @@ const ALLOWLIST: &[(&str, &str)] = &[
     ("rocm-engine-vllm", "rocm-engine-protocol"),
     ("xtask", "e2e-report"),
     ("xtask", "rocm-core"),
+    ("xtask", "rocm-deps"),
     ("e2e-cucumber", "e2e-report"),
 ];
 

@@ -43,7 +43,9 @@ use crate::affected::{self, Graph, Selection};
 ///
 /// - `*.rs`: xtask's contract tests scan every Rust source file in the repo
 ///   (`ascii_output_contract`, `env_mutation_contract`) and the pinned-key test
-///   reads `apps/rocm/src/therock/fetch.rs`.
+///   reads `apps/rocm/src/therock/fetch.rs`. It is also what selects xtask for
+///   `engines/lemonade/src/install.rs`, which `bump_pins` reads through a const
+///   the drift guard cannot see; see the comment on the row.
 /// - `README.md`, `docs/`, `skills/`: `rocm`'s `advised_commands` test checks
 ///   every `rocm ...` command shown there, `rocm` compiles in the assistant
 ///   skill, and xtask's tests read the pinned release key under `docs/keys` and
@@ -72,6 +74,10 @@ use crate::affected::{self, Graph, Selection};
 ///   committed matrix to check that the hint still reads every `bug` row the
 ///   e2e crate's rows carry.
 pub(crate) const CROSS_CRATE_READS: &[(&str, &[&str])] = &[
+    // Also what selects xtask for `engines/lemonade/src/install.rs`, which
+    // `the_rewrites_match_the_repository_files` (bump_pins.rs) reads through the
+    // `INSTALL_FILE` const, a path the drift guard cannot see; the test
+    // `the_lemonade_install_source_selects_xtask` holds it to this row.
     ("*.rs", &["xtask"]),
     ("README.md", &["rocm", "xtask"]),
     ("docs/", &["rocm", "xtask"]),
@@ -149,6 +155,17 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
+
+    /// `bump_pins` reads this file through `INSTALL_FILE`, which the drift guard
+    /// below cannot see, so the row that covers it is held here, against that
+    /// same const.
+    #[test]
+    fn the_lemonade_install_source_selects_xtask() {
+        assert!(CROSS_CRATE_READS.iter().any(|(pattern, readers)| {
+            read_pattern_matches(pattern, crate::bump_pins::INSTALL_FILE)
+                && readers.contains(&"xtask")
+        }));
+    }
 
     // ---- the widening rule ----
 
@@ -989,7 +1006,8 @@ mod tests {
     /// the directory with `rocm_core::test_scratch::TestRoot` instead.
     ///
     /// What the reader checks can see is limited. A path held in a const
-    /// (`SHARED_PREFLIGHT` in `workflow_contract.rs`) is not seen at all. An
+    /// (`SHARED_PREFLIGHT` in `workflow_contract.rs`, `INSTALL_FILE` in
+    /// `bump_pins.rs`) is not seen at all. An
     /// `include_str!`/`include_bytes!` literal, a
     /// `env!("CARGO_MANIFEST_DIR")` chain that ends in literal `.join("...")`
     /// segments, and a `repo_root().join("...")` call with a literal path name
