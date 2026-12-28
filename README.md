@@ -42,19 +42,18 @@ For the full documentation, see the
 <!-- platform-support-table-start -->
 | Platform | Prebuilt binary | Notes |
 |---|---|---|
-| Linux (x86_64) | Yes | Ubuntu 24.04 or newer; full support, including the live dashboard and the Lemonade, vLLM, and AIM engines |
-| Windows (x86_64) | Yes | CLI and Lemonade serving; live dashboard shows GPU/CPU/memory and running managed servers, without per-server throughput; no vLLM or AIM |
-| WSL2 (x86_64) | Yes (Linux binary) | Ubuntu 24.04 or newer; includes the live dashboard; GPU serving is confirmed only for Lemonade in the end-to-end test run on Strix Halo and for vLLM on a pre-release ROCm 10.2 SDK; AIM is not yet verified |
+| Linux (x86_64) | Yes | Ubuntu 24.04 or newer; full support |
+| Windows (x86_64) | Yes | Engine support and the live dashboard differ from Linux; see below |
+| WSL2 (x86_64) | Yes (Linux binary) | Ubuntu 24.04 or newer |
 | macOS | No | No official installer, release, CI, or QA coverage |
 <!-- platform-support-table-end -->
 
 For WSL2 setup and diagnosis, see [docs/wsl.md](docs/wsl.md).
 
-Live dashboard telemetry works on Windows too: GPU/CPU/memory and the managed
-servers `rocm services list` reports. Per-server throughput and Docker-discovered
-instances need the `rocmdashd` unix socket, so they're Linux/WSL2 only (see
-[Interactive interfaces](#interactive-interfaces)). vLLM
-serving is Linux or WSL2 only (see [docs/vllm.md](docs/vllm.md)).
+Which engines run on which platform is in the
+[compatibility matrix](https://rocm.docs.amd.com/projects/rocm-cli/en/latest/compatibility.html).
+What the live dashboard shows on Windows, which is less than on Linux and WSL2,
+is in [Interactive interfaces](#interactive-interfaces).
 
 The minimum supported Linux release, native or under WSL2, is Ubuntu 24.04. On
 other distributions the equivalent requirement is glibc 2.38 with
@@ -162,20 +161,17 @@ directory to your shell `PATH`.
 On Linux, when fish is installed (`fish` is on `PATH`, or fish's config folder
 already exists), the installer also adds that directory to `PATH` in fish's
 `config.fish` and installs fish completions. It does this even when the login
-shell is bash, zsh, or ksh. Fish's config folder is `$XDG_CONFIG_HOME/fish`
-when that variable is an absolute path, else `~/.config/fish`. A
-`completions/rocm.fish` that is already there and that the installer did not
-write (your own file, or a link) is left as it is: the installer prints a note
-that completions were not installed, and `rocm uninstall` leaves it too.
+shell is bash, zsh, or ksh. A `completions/rocm.fish` that is already there and
+that the installer did not write (your own file, or a link) is left as it is:
+the installer prints a note that completions were not installed, and
+`rocm uninstall` leaves it too.
 
-Setting `ROCM_CLI_UPDATE_SHELL_PATH=0` skips every shell profile, fish's and
-its completions included. Both installers read their on/off switches
-(`ROCM_CLI_UPDATE_SHELL_PATH`, `ROCM_CLI_REQUIRE_SIGNATURE`, plus
-`ROCM_CLI_DOWNLOAD_ONLY` in `install.sh` and `ROCM_CLI_UPDATE_USER_PATH` in
-`install.ps1`) the same way: `1`, `true`, `yes` or `on` turns one on and `0`,
-`false`, `no` or `off` turns it off, in any case. An unset, empty or blank
-value keeps the switch's default. Any other value, such as `ture`, stops the
-installer with an error before anything is downloaded. Rerun the installer any time to upgrade.
+To keep the installer from changing your shell profiles, set
+`ROCM_CLI_UPDATE_SHELL_PATH=0`. The installer variables, which include where
+fish's config folder is and how the installers read their on/off values, are
+listed in
+[Environment variables](https://github.com/ROCm/rocm-cli/blob/main/docs/rocm-docs/environment-variables.md#installer-variables).
+Rerun the installer any time to upgrade.
 `rocm uninstall` removes the binaries and the fish completions the installer
 wrote for them, and undoes the `PATH` change too when no other program lives
 in that directory.
@@ -596,7 +592,8 @@ dashboard presents five tabs (switch with `Tab`/`Shift+Tab` or number keys
 
 Live mode works on Windows too, showing GPU/CPU/memory and the managed servers
 `rocm services list` reports. Per-server throughput and Docker-discovered
-instances need the Unix domain socket telemetry, so they are Linux/WSL2 only.
+instances need the `rocmdashd` Unix domain socket, which Windows lacks, so they
+are Linux/WSL2 only and only Linux and WSL2 get the full live view.
 Use `rocm dash --demo` for a synthetic session that runs
 anywhere without a GPU or daemon.
 
@@ -1512,9 +1509,8 @@ $env:UV_SYSTEM_CERTS = "true"
 ```
 
 The proxy variables (`HTTPS_PROXY` and the others) are covered in the
-installation guide's
-[Behind a proxy](https://github.com/ROCm/rocm-cli/blob/main/docs/rocm-docs/install/installation.md#behind-a-proxy)
-section.
+[Proxies](https://github.com/ROCm/rocm-cli/blob/main/docs/rocm-docs/environment-variables.md#proxies)
+section of the environment variables page.
 
 #### Driver installation
 
@@ -3016,10 +3012,9 @@ For `rocm dash`:
 - `--demo` runs a deterministic synthetic session with no GPU or daemon needed.
   It works on all platforms.
 - `--replay <file>` replays a recorded newline-delimited JSON (NDJSON) session.
-- Live mode works on Windows too, showing GPU/CPU/memory and the managed
-  servers `rocm services list` reports. There's no `rocmdashd` unix socket
-  there, so per-server throughput and Docker-discovered instances are missing
-  (Linux and WSL2 get the full live view).
+- Live mode works on Windows too, with a reduced view; see
+  [Interactive interfaces](https://github.com/ROCm/rocm-cli/blob/main/README.md#interactive-interfaces)
+  for what is missing.
 
 ### Bench
 
@@ -3528,9 +3523,10 @@ fpath=(~/.zsh/completions $fpath)
 autoload -Uz compinit && compinit
 ```
 
-For fish, the Linux installer writes this file when fish is installed (under
-`$XDG_CONFIG_HOME/fish` when that is an absolute path). To refresh it, run the
-installer again. A file you write with the command below carries no installer
+For fish, the Linux installer writes this file when fish is installed (in fish's
+config folder, which `XDG_CONFIG_HOME` sets: see the
+[installer variables](https://github.com/ROCm/rocm-cli/blob/main/docs/rocm-docs/environment-variables.md#installer-variables)).
+To refresh it, run the installer again. A file you write with the command below carries no installer
 marker line, so `rocm uninstall` leaves it in place:
 
 ```bash

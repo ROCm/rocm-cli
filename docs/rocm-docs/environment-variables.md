@@ -35,9 +35,10 @@ the source by a test.
 - **Installer switch:** `install.sh` and `install.ps1` read these the same way.
   `1`, `true`, `yes`, or `on` turns the switch on and `0`, `false`, `no`, or `off`
   turns it off, without regard to case and ignoring spaces, tabs, and line breaks around the value. An
-  unset, empty, or blank variable keeps the switch's default. Any other value
-  stops the installer with an error that names the variable, before it
-  downloads or changes anything, instead of being read as on or off.
+  unset, empty, or blank variable keeps the switch's default. Any other value,
+  such as a misspelling like `ture`, stops the installer with an error that
+  names the variable, before it downloads or changes anything, instead of being
+  read as on or off.
 - **Number of seconds:** a whole number greater than zero. A value that is blank,
   zero, or not a number is ignored and the default applies.
 - **Paths:** an empty value counts as unset, with two exceptions. An empty
@@ -154,34 +155,55 @@ See [Remote machines](commands.md#remote-machines-preview) and
 ## Proxies
 
 The commands that download files follow the standard proxy variables, each also
-in lower case, and the lower-case name wins. Some requests still connect directly.
-For what is covered and what `NO_PROXY` accepts, see
-[Behind a proxy](install/installation.md#behind-a-proxy). The last two rows,
-`SSL_CERT_FILE` and `UV_SYSTEM_CERTS`, are not proxy routing: they say which
-certificates to trust on a network that re-signs HTTPS traffic.
+in lower case, and the lower-case name wins when both are set. That covers,
+among others, the managed `uv`, the SDK tarball catalog and archives, ComfyUI
+and Lemonade installs, the AIM image metadata hint and the `rocmd` artifact
+prefetch. Some requests still connect directly: downloads of GGUF model metadata
+from the Hugging Face hub, the provider requests of `rocm chat`, the
+`rocm bench load` model probe and the `rocmd` Anthropic bridge. (The dashboard
+chat's own clients read the proxy variables themselves.) The `pip` and `uv`
+steps of an install read the same variables themselves, and `rocmd` reads the
+environment it was started with. The last two rows, `SSL_CERT_FILE` and
+`UV_SYSTEM_CERTS`, are not proxy routing: they say which certificates to trust
+on a network that re-signs HTTPS traffic.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` | not set | The proxy for `https://` URLs, for `http://` URLs, and for either when the specific one is not set. Only an `http://` proxy address works: an `https://` address is reported once on stderr and the request goes direct, and a `socks5://` address makes the request fail. A blank value counts as unset. |
-| `NO_PROXY` | not set | Comma-separated hosts that skip the proxy. |
+| `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` | not set | The proxy for `https://` URLs, for `http://` URLs, and for either when the specific one is not set. A blank value counts as unset. Only an `http://` proxy address works: an `https://` address is reported once on stderr and the request goes direct, and a `socks5://` address makes the request fail. |
+| `NO_PROXY` | not set | Comma-separated hosts that skip the proxy: `example.com` and `.example.com` cover the host and its subdomains, `*` covers everything, and `host:port` limits an entry to one port (a URL without a port is on 80 or 443). A CIDR range is not interpreted. |
 | `SSL_CERT_FILE` | not set | A PEM file of trusted root certificates, for networks that re-sign HTTPS traffic. Read by ROCm CLI's downloads and by `uv`. See "Behind a corporate proxy" in [ROCm installation](commands.md#rocm-installation) for what the file must hold. |
 | `UV_SYSTEM_CERTS` | not set | Set to `true` to make `uv` trust the operating system's certificate store. Read by `uv` only. See "Behind a corporate proxy" in [ROCm installation](commands.md#rocm-installation) for the `uv` versions that read it. |
+
+For example:
+
+```bash
+export HTTPS_PROXY=http://proxy.example.com:3128
+export NO_PROXY=localhost,.example.com
+rocm install sdk
+```
+
+Requests to `localhost` and other loopback addresses never use the proxy. A
+proxy URL may carry credentials (`http://user:password@host:port`), which are
+sent for `https://` downloads; a plain `http://` download through an
+authenticated proxy is sent without them. The proxy is chosen from the URL a
+request starts at, so a redirect to another host keeps it.
 
 ## Installer variables
 
 These are read by `install.sh` and `install.ps1`, not by `rocm`. See
-[Installing ROCm CLI](install/installation.md).
+[Installing ROCm CLI](install/installation.md) for what the installers do,
+including the `PATH` change and the fish completions.
 
 | Variable | Default | What it does |
 |---|---|---|
 | `ROCM_CLI_CHANNEL` | `release` | The release channel, `nightly`, or `pr-<number>`. Read by `install.ps1` only; `install.sh` takes the channel as its first argument. |
 | `ROCM_CLI_INSTALL_DIR` | `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows) | Where the `rocm` and `rocmd` binaries are installed. |
-| `ROCM_CLI_UPDATE_SHELL_PATH` | `1` | An installer switch. `install.sh` adds the install folder to your shell's `PATH` unless this is off (`0`, `false`, `no` or `off`), which skips every shell profile. `install.ps1` skips the user `PATH` change when it is off. |
+| `ROCM_CLI_UPDATE_SHELL_PATH` | `1` | An installer switch. Off skips the `PATH` change: `install.sh` changes no shell profile, fish's `config.fish` and the fish completions included, and `install.ps1` skips the user `PATH` change. |
 | `ROCM_CLI_UPDATE_USER_PATH` | `1` | An installer switch, read by `install.ps1` only: off skips the user `PATH` change. |
 | `ROCM_CLI_SHELL_NAME` | the name of the shell in `SHELL`, or `sh` when it is not set | Read by `install.sh`: the shell whose profile receives the `PATH` change, for a run where `SHELL` does not name your shell, such as a container. A blank value counts as unset. |
 | `ROCM_CLI_SHELL_PROFILE` | the profile of that shell: `~/.bashrc` for bash, `~/.zshrc` for zsh, `~/.kshrc` for ksh, fish's `config.fish`, and `~/.profile` for any other | Read by `install.sh`: the profile file that receives the `PATH` change. A blank value counts as unset. It replaces only the login shell's profile; fish's configuration is still updated when fish is installed. |
 | `ROCM_CLI_GITHUB_REPO` | `ROCm/rocm-cli` | The GitHub repository the installer reads releases from, for example a fork. |
-| `XDG_CONFIG_HOME` | `~/.config` | Read by `install.sh`: when it is an absolute path, fish's configuration folder is `$XDG_CONFIG_HOME/fish`. |
+| `XDG_CONFIG_HOME` | `~/.config` | Read by `install.sh`: when it is an absolute path, fish's configuration folder is `$XDG_CONFIG_HOME/fish`, otherwise `~/.config/fish`. |
 | `GH_TOKEN` | not set | Not read by the installers themselves. A `pr-<number>` channel downloads a CI artifact through the GitHub CLI, which uses `GH_TOKEN` when it is set. The GitHub CLI can instead be signed in with `gh auth login`. |
 | `NO_COLOR` | not set | With a non-empty value, the installers print no color. |
 
