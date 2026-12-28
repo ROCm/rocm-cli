@@ -72,6 +72,9 @@ use crate::affected::{self, Graph, Selection};
 ///   committed matrix to check that the hint still reads every `bug` row the
 ///   e2e crate's rows carry.
 pub(crate) const CROSS_CRATE_READS: &[(&str, &[&str])] = &[
+    // Also what selects xtask for `engines/lemonade/src/install.rs`, which its
+    // `bump_pins` tests read through a const path the drift guard cannot see:
+    // narrowing this row needs a row of its own for that file.
     ("*.rs", &["xtask"]),
     ("README.md", &["rocm", "xtask"]),
     ("docs/", &["rocm", "xtask"]),
