@@ -22,7 +22,7 @@ use super::{
     save_manifest, source_path_from_app_root, source_swap, unfinished_install_advice,
 };
 use crate::cli_progress::AnimatedSpinner;
-use crate::freeform_planner::format_structured_tool_call;
+use crate::rocm_argv::format_structured_tool_call;
 use crate::runtime_adopt::SetupRecovery;
 use crate::therock;
 use anyhow::{Context, Result, bail};

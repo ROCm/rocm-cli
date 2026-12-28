@@ -627,6 +627,19 @@ async fn setup_mock_custom_port(world: &mut E2eWorld) {
     world.mock = Some(mock);
 }
 
+#[given("a model is being served")]
+pub(crate) async fn setup_model_server(world: &mut E2eWorld) {
+    let mock = MockServer::start("TestModel/E2E-1B").await;
+    world.endpoint = Some(mock.base_url());
+    world.model_name = Some("TestModel/E2E-1B".to_string());
+    world.mock = Some(mock);
+}
+
+#[given("the model is registered with the CLI")]
+async fn register_model_with_cli(world: &mut E2eWorld) {
+    world.register_mock_service();
+}
+
 #[given("the default serve port is occupied")]
 async fn occupy_default_serve_port(world: &mut E2eWorld) {
     let _ = ensure_serve_port_free().await;
@@ -3563,6 +3576,32 @@ async fn list_services_until(world: &mut E2eWorld, done: impl Fn(&str) -> bool) 
 }
 
 // ── Then ───────────────────────────────────────────────────────────
+
+#[then("the served model is listed")]
+async fn assert_model_listed(world: &mut E2eWorld) {
+    let output = world
+        .cli_output
+        .as_ref()
+        .expect("no services query was run");
+    let model = world.model_name.as_deref().expect("no model name set");
+    assert!(
+        output.contains(model),
+        "served model {model} not found in services list:\n{output}"
+    );
+}
+
+#[then("the served model endpoint is listed")]
+async fn assert_model_endpoint_listed(world: &mut E2eWorld) {
+    let output = world
+        .cli_output
+        .as_ref()
+        .expect("no services query was run");
+    let port = world.mock.as_ref().expect("no mock server running").port();
+    assert!(
+        output.contains(&port.to_string()),
+        "served model endpoint (port {port}) not found in services list:\n{output}"
+    );
+}
 
 #[then("serving stops after one automatic retry")]
 async fn assert_lemonade_preparation_retry_is_bounded(world: &mut E2eWorld) {

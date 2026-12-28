@@ -142,6 +142,17 @@ pub(crate) fn recipe_preferred_engine<'a>(
         })
 }
 
+/// The recipe's first preferred engine, unless it is AIM with another engine
+/// listed behind it. AIM is host-gated (GPU family, platform, Hugging Face
+/// token), so a caller that names an engine up front leaves it to the host
+/// default instead of emitting an explicit `--engine aim` that `rocm serve`
+/// would never override. An AIM-only recipe has no alternative and keeps AIM.
+pub(crate) fn recipe_leading_engine(recipe: &ModelRecipeRecord) -> Option<&str> {
+    let first = recipe.preferred_engines.first()?;
+    (!(first.eq_ignore_ascii_case("aim") && recipe.preferred_engines.len() > 1))
+        .then_some(first.as_str())
+}
+
 pub(crate) fn model_recipe_supports_engine(recipe: &ModelRecipeRecord, engine: &str) -> bool {
     recipe
         .preferred_engines
@@ -485,6 +496,23 @@ mod tests {
             serve_model_ref_for_engine("qwen32b", Some(&qwen32b), "vllm"),
             "Qwen/Qwen3-32B-FP8"
         );
+    }
+
+    #[test]
+    fn recipe_leading_engine_leaves_host_gated_aim_to_the_host_default() {
+        // `Qwen/Qwen3-32B` lists `aim` first with `vllm` behind it.
+        let mut recipe = resolve_builtin_model_recipe("Qwen/Qwen3-32B").expect("catalogued id");
+        assert_eq!(
+            recipe.preferred_engines.first().map(String::as_str),
+            Some("aim")
+        );
+        assert_eq!(recipe_leading_engine(&recipe), None);
+        recipe.preferred_engines = vec!["AIM".to_owned()];
+        assert_eq!(recipe_leading_engine(&recipe), Some("AIM"));
+        recipe.preferred_engines = vec!["vllm".to_owned(), "aim".to_owned()];
+        assert_eq!(recipe_leading_engine(&recipe), Some("vllm"));
+        recipe.preferred_engines.clear();
+        assert_eq!(recipe_leading_engine(&recipe), None);
     }
 
     #[test]

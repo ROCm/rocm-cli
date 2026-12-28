@@ -14,7 +14,8 @@ use super::wire::OpenAiSseEmitter;
 use super::{ProviderStreamEvent, SseBytesEmitter};
 use anyhow::{Context, Result, bail};
 use rocm_core::{
-    connect_tcp_stream, format_host_port, read_http_response_bounded_bytes, write_all_tcp_stream,
+    connect_tcp_stream, format_host_port, parse_http_endpoint, read_http_response_bounded_bytes,
+    write_all_tcp_stream,
 };
 use std::io::{BufRead, BufReader, Read};
 use std::time::Duration;
@@ -452,22 +453,6 @@ fn read_chunked_sse_body<R: BufRead>(
     Ok(())
 }
 
-fn parse_http_endpoint(endpoint_url: &str) -> Option<(String, u16)> {
-    let without_scheme = endpoint_url.trim().strip_prefix("http://")?;
-    let authority = without_scheme.split('/').next()?.trim();
-    if authority.is_empty() {
-        return None;
-    }
-    if let Some(rest) = authority.strip_prefix('[') {
-        let end = rest.find(']')?;
-        let host = rest[..end].to_owned();
-        let port = rest[end + 1..].strip_prefix(':')?.parse().ok()?;
-        return Some((host, port));
-    }
-    let (host, port) = authority.rsplit_once(':')?;
-    Some((host.to_owned(), port.parse().ok()?))
-}
-
 #[cfg(test)]
 mod proptests;
 
@@ -598,14 +583,6 @@ mod tests {
                 headers
             ),
             r#"{"error":{"message""#
-        );
-    }
-
-    #[test]
-    fn local_provider_endpoint_parser_supports_ipv6_loopback() {
-        assert_eq!(
-            parse_http_endpoint("http://[::1]:11435/v1"),
-            Some(("::1".to_owned(), 11435))
         );
     }
 
