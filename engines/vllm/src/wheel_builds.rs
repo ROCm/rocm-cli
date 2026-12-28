@@ -5,9 +5,7 @@
 use anyhow::{Result, anyhow, bail};
 use rocm_core::rocm_install::rocm_release_triple;
 
-use crate::discover_builds::{
-    DiscoverVersion, VLLM_ROCM_DISCOVER_BUILD_TABLE, vllm_rocm_discover_build,
-};
+use crate::discover_builds::{VLLM_ROCM_DISCOVER_BUILD_TABLE, vllm_rocm_discover_build};
 
 /// Known-good `(ROCm SDK version, vLLM version, ABI tag)` combinations for
 /// `uv pip install vllm`, keyed by the ROCm SDK version recorded in the
@@ -34,35 +32,6 @@ const VLLM_ROCM_BUILD_TABLE: &[VllmRocmBuild] = &[VllmRocmBuild {
 /// what lets [`vllm_rocm_build_from_index_url`] recover the build a custom
 /// index serves and keep the requirement pinned to it.
 const VLLM_ROCM_INDEX_PREFIX: &str = "https://wheels.vllm.ai/rocm";
-/// The torchaudio release confirmed on hardware for `rocm_sdk_version`'s ROCm
-/// `major.minor` line: the row's [`DiscoverVersion::Exact`] torchaudio, if it
-/// has one. `None` for a line with no row, or whose row still matches a series,
-/// because nothing has verified which build of that series works.
-///
-/// Read by `rocm install sdk` as well as by this crate's discovery, so the SDK
-/// and its vLLM install pin the same torchaudio from this one table.
-pub(crate) fn verified_torchaudio_release(rocm_sdk_version: &str) -> Option<&'static str> {
-    match vllm_rocm_discover_build(rocm_sdk_version)?.torchaudio_version {
-        DiscoverVersion::Exact(release) => Some(release),
-        DiscoverVersion::Series(_) => None,
-    }
-}
-
-/// The torch and torchvision series (`major.minor` prefixes, e.g. `("2.13",
-/// "0.28")`) the discover table pairs for `rocm_sdk_version`'s ROCm `major.minor`
-/// line. `None` for a line with no row.
-///
-/// Read by `rocm install sdk` so the SDK resolves the same pair the vLLM install
-/// realigns onto. Left to `uv`, torch resolves to the newest build on the index
-/// while torchvision's metadata names no exact torch, so the two can land on a
-/// pair whose torchvision cannot register its operators.
-pub(crate) fn verified_torch_stack_series(
-    rocm_sdk_version: &str,
-) -> Option<(&'static str, &'static str)> {
-    let build = vllm_rocm_discover_build(rocm_sdk_version)?;
-    Some((build.torch_version_prefix, build.torchvision_version_prefix))
-}
-
 /// Whether `recorded` (a runtime manifest's live `rocm_sdk.__version__` probe)
 /// and `table_key` (a literal key in [`VLLM_ROCM_DISCOVER_BUILD_TABLE`]) share
 /// a ROCm SDK major version, ignoring minor, patch, and any dev/pre-release
@@ -519,44 +488,6 @@ mod tests {
             VllmInstallRoute::Static
         );
         assert_eq!(vllm_install_route(None, None), VllmInstallRoute::Static);
-    }
-    /// Only an exact torchaudio pin counts as verified: the 10.1 row's
-    /// `2.11.0.2` is, the 10.0 row's `2.11` series is not, and a line with no
-    /// row has nothing to offer. `rocm install sdk` reads this same answer.
-    #[test]
-    fn verified_torchaudio_release_is_only_an_exact_row_pin() {
-        assert_eq!(verified_torchaudio_release("10.1.0"), Some("2.11.0.2"));
-        assert_eq!(
-            verified_torchaudio_release("10.1.0a20260928"),
-            Some("2.11.0.2")
-        );
-        assert_eq!(verified_torchaudio_release("10.0.0"), None);
-        // The 10.2 row's torchaudio is a series match, hardware-unverified.
-        assert_eq!(verified_torchaudio_release("10.2.0"), None);
-        assert_eq!(verified_torchaudio_release("7.2.3"), None);
-    }
-    /// The SDK resolves the pair this table verified, not whatever `uv` finds
-    /// newest, and a line with no row is left to `uv`.
-    #[test]
-    fn verified_torch_stack_series_is_the_row_pairing() {
-        assert_eq!(
-            verified_torch_stack_series("10.1.0"),
-            Some(("2.13", "0.28"))
-        );
-        assert_eq!(
-            verified_torch_stack_series("10.1.0a20260928"),
-            Some(("2.13", "0.28"))
-        );
-        assert_eq!(
-            verified_torch_stack_series("10.0.0"),
-            Some(("2.12", "0.27"))
-        );
-        assert_eq!(
-            verified_torch_stack_series("10.2.0"),
-            Some(("2.14", "0.29"))
-        );
-        assert_eq!(verified_torch_stack_series("10.3.0"), None);
-        assert_eq!(verified_torch_stack_series("7.2.3"), None);
     }
     /// An unknown 10.x line fails closed rather than silently resolving the
     /// static table's 7.2.3 pin, which is the whole point of keeping

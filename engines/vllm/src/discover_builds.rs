@@ -2,53 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-/// Whether `recorded` and `table_key` name the same ROCm `major.minor` line,
-/// ignoring patch and any dev/pre-release suffix. See
-/// [`vllm_rocm_discover_build`] for why the line, not the exact release, is
-/// what a discover row covers. Lives here, beside the table, so that
-/// `runtime.rs` and `wheel_builds.rs` can both match against it without either
-/// importing the other's discover-build code.
-pub(crate) fn rocm_sdk_series_matches(recorded: &str, table_key: &str) -> bool {
-    rocm_series(recorded).is_some_and(|version| Some(version) == rocm_series(table_key))
-}
-
-/// The `(major, minor)` of a ROCm version string, ignoring patch and any
-/// dev/pre-release suffix.
-pub(crate) fn rocm_series(version: &str) -> Option<(u64, u64)> {
-    let mut parts = version.trim().split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor: String = parts
-        .next()?
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    Some((major, minor.parse().ok()?))
-}
-
-/// How a [`VllmRocmDiscoverBuild`] row constrains the release discovery may
-/// resolve for one package.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DiscoverVersion {
-    /// `{pkg}=={series}.*`: the newest release in the series.
-    Series(&'static str),
-    /// `{pkg}=={release}`: exactly this release. Under PEP 440 a specifier
-    /// without a local version still matches any `+rocm…` local version of
-    /// it, but not a longer release such as `{release}.2`. Needed where AMD
-    /// publishes rebuilds as extra release segments (torchaudio
-    /// `2.11.0`/`2.11.0.2`/`2.11.0.3`, each paired with a different torch), so
-    /// a series match would pick the rebuild for the wrong torch.
-    Exact(&'static str),
-}
-
-impl DiscoverVersion {
-    /// The requirement handed to `uv` for `pkg`.
-    pub(crate) fn requirement(self, pkg: &str) -> String {
-        match self {
-            Self::Series(series) => format!("{pkg}=={series}.*"),
-            Self::Exact(release) => format!("{pkg}=={release}"),
-        }
-    }
-}
+use anyhow::{Context, Result};
+use rocm_core::rocm_install::rocm_sdk_series_matches;
+use rocm_core::torch_stack::{self, TorchStackPins};
 
 /// Where a [`VllmRocmDiscoverBuild`] row gets its torch, torchvision and
 /// torchaudio from.
@@ -85,27 +41,25 @@ pub(crate) struct VllmRocmDiscoverBuild {
     pub(crate) vllm_version_prefix: &'static str,
     pub(crate) flash_attn_version_prefix: &'static str,
     pub(crate) amd_aiter_version_prefix: &'static str,
-    pub(crate) torch_version_prefix: &'static str,
-    /// torchvision's version prefix is always the ROCm "Next" torch minor
-    /// plus 15 (torch 2.12 pairs with torchvision 0.27); torchaudio has no
-    /// such rule and is hardcoded per row to whatever AMD has actually
-    /// published for it. `torch_stack_pins` discovers the trio together for a
-    /// `Discover` row, or checks the installed SDK trio against these constraints
-    /// for a `FromInstalledSdk` row before retaining it.
-    pub(crate) torchvision_version_prefix: &'static str,
-    /// [`DiscoverVersion::Exact`] wherever the row's index publishes more than
-    /// one rebuild of a torchaudio series, which `whl-next` does (`2.11.0`,
-    /// `2.11.0.2`, `2.11.0.3`, each paired with a different torch): a series
-    /// match takes the newest, i.e. the rebuild for some *other* row's torch.
-    /// [`DiscoverVersion::Series`] is only safe on an index that serves one
-    /// build per series.
-    ///
-    /// An [`DiscoverVersion::Exact`] torchaudio is also the hardware-verified
-    /// build for the row's ROCm line, and `rocm install sdk` pins it too, via
-    /// [`verified_torchaudio_release`](crate::wheel_builds::verified_torchaudio_release): set one only for a build confirmed to
-    /// load against the row's torch on real hardware, never as a guess.
-    pub(crate) torchaudio_version: DiscoverVersion,
     pub(crate) torch_stack: TorchStack,
+}
+
+impl VllmRocmDiscoverBuild {
+    /// The row's torch, torchvision and torchaudio pins, read from
+    /// `rocm_core::torch_stack::TORCH_STACK_TABLE` so that `rocm install sdk`
+    /// resolves the same stack for the line. A [`TorchStack::Discover`] row
+    /// resolves them from its index, a [`TorchStack::FromInstalledSdk`] row
+    /// checks the SDK's installed trio against them.
+    /// `every_discover_row_has_torch_pins_and_no_others_exist` holds that table to
+    /// this one's lines, so the error is not reachable for a row of this table.
+    pub(crate) fn torch_pins(&self) -> Result<&'static TorchStackPins> {
+        torch_stack::torch_stack_for(self.rocm_sdk_version).with_context(|| {
+            format!(
+                "no torch stack is recorded for ROCm {}",
+                self.rocm_sdk_version
+            )
+        })
+    }
 }
 
 /// Every ROCm SDK `major.minor` line the engine installs by live wheel
@@ -128,17 +82,6 @@ pub(crate) const VLLM_ROCM_DISCOVER_BUILD_TABLE: &[VllmRocmDiscoverBuild] = &[
         vllm_version_prefix: "0.27",
         flash_attn_version_prefix: "2.8",
         amd_aiter_version_prefix: "0.1",
-        torch_version_prefix: "2.12",
-        torchvision_version_prefix: "0.27",
-        // Still a series match, unlike the 10.1 row below, and unverified
-        // against `whl-next` now that both rows read from it: that index is
-        // flat across ROCm lines, so a series match here can resolve a
-        // `+rocm10.1.0` wheel, which `ensure_rocm_local_version_matches`
-        // rejects. Left as-is rather than pinned blind -- which torchaudio
-        // rebuild pairs with 10.0's torch 2.12 needs a live 10.0 box to
-        // establish, and this row has no coverage on the self-hosted lanes.
-        // `rocm install sdk` reads this field too: see `torchaudio_version`.
-        torchaudio_version: DiscoverVersion::Series("2.11"),
         torch_stack: TorchStack::Discover,
     },
     VllmRocmDiscoverBuild {
@@ -154,27 +97,6 @@ pub(crate) const VLLM_ROCM_DISCOVER_BUILD_TABLE: &[VllmRocmDiscoverBuild] = &[
         vllm_version_prefix: "0.29",
         flash_attn_version_prefix: "2.8",
         amd_aiter_version_prefix: "0.1",
-        // 2.13, not 2.12: AMD's own `rocm/vllm:rocm10.1.0_..._vllm-0.29.0`
-        // image (whose Dockerfile build args pin `TORCH_VERSION=2.13.0`,
-        // `TORCHVISION_VERSION=0.28.0`) builds this exact vllm release
-        // against torch 2.13, not 2.12. `vllm` 0.29's own `_rocm_C.abi3.so`
-        // needs a `c10::NotImplementedError` constructor symbol torch
-        // 2.12.0+rocm10.1.0 does not export.
-        torch_version_prefix: "2.13",
-        torchvision_version_prefix: "0.28",
-        // Exact, not `2.11.*`: `whl-next` publishes three `+rocm10.1.0`
-        // torchaudio builds, `2.11.0`, `2.11.0.2` and `2.11.0.3`. `2.11.0` is
-        // a CPU-only rebuild (no `libamdhip64`/`libc10_hip`/`libtorch_hip`
-        // in its `.so`s) that predates torch's stable-ABI split and does not
-        // reference the `torch_exception_get_what` / `torch_new_stable_ivalue`
-        // symbols torch 2.13 exports. `2.11.0.2` and `2.11.0.3` are both HIP
-        // builds against that same stable ABI (confirmed on a live Strix Halo
-        // box: torch 2.13.0+rocm10.1.0 exports both symbols as `T`, and
-        // torchaudio 2.11.0.2 imports them as `U`); a series match would
-        // resolve the newest, `2.11.0.3`, so keep the known-good build exact.
-        // `rocm install sdk` pins this same build for the 10.1 line: see
-        // `torchaudio_version`.
-        torchaudio_version: DiscoverVersion::Exact("2.11.0.2"),
         // A series pin (`torch==2.13.*`) can resolve to another ROCm line on
         // mixed indexes. Reuse the SDK's own stack for this row too.
         torch_stack: TorchStack::FromInstalledSdk,
@@ -202,15 +124,6 @@ pub(crate) const VLLM_ROCM_DISCOVER_BUILD_TABLE: &[VllmRocmDiscoverBuild] = &[
         vllm_version_prefix: "0.32",
         flash_attn_version_prefix: "2.8",
         amd_aiter_version_prefix: "0.1",
-        // 2.14 or newer, not 2.13: with `torch 2.13.0+rocm10.1.0`,
-        // `import vllm._C` fails on the undefined symbol
-        // `_ZN3c104cuda19CUDAErrorLogCaptureC1Ev`; 2.14 imports cleanly.
-        torch_version_prefix: "2.14",
-        torchvision_version_prefix: "0.29",
-        // A series match, not Exact: an Exact pin would make `rocm install
-        // sdk` treat it as verified for a 10.2 SDK, which nobody has run on a
-        // GPU.
-        torchaudio_version: DiscoverVersion::Series("2.11"),
         torch_stack: TorchStack::FromInstalledSdk,
     },
 ];
@@ -271,29 +184,33 @@ mod tests {
         assert!(vllm_rocm_discover_build("10.1.0a20260822").is_some());
         assert!(vllm_rocm_discover_build("999.0.0").is_none());
     }
-    /// A series renders with the `.*` that lets `uv` take the newest release
-    /// in it; an exact release renders bare, so it cannot.
+    /// The discover table and the torch stack table in `rocm-core` serve the same
+    /// ROCm lines: a discover row without pins would fail its install, and pins
+    /// without a discover row would be a line `rocm install sdk` pins that the
+    /// engine does not install for.
     #[test]
-    fn discover_version_renders_series_and_exact_requirements() {
-        assert_eq!(
-            DiscoverVersion::Series("2.11").requirement("torchaudio"),
-            "torchaudio==2.11.*"
-        );
-        // No trailing `.*`: that would also admit the `2.11.0.2`/`2.11.0.3`
-        // rebuilds an exact pin exists to exclude.
-        assert_eq!(
-            DiscoverVersion::Exact("2.11.0").requirement("torchaudio"),
-            "torchaudio==2.11.0"
-        );
+    fn every_discover_row_has_torch_pins_and_no_others_exist() {
+        for build in VLLM_ROCM_DISCOVER_BUILD_TABLE {
+            let pins = build.torch_pins().unwrap_or_else(|err| panic!("{err:#}"));
+            assert!(
+                rocm_sdk_series_matches(build.rocm_sdk_version, pins.rocm_line),
+                "{} got the pins of {}",
+                build.rocm_sdk_version,
+                pins.rocm_line
+            );
+        }
+        for pins in torch_stack::TORCH_STACK_TABLE {
+            assert!(
+                vllm_rocm_discover_build(pins.rocm_line).is_some(),
+                "the torch stack table pins {}, which has no discover row",
+                pins.rocm_line
+            );
+        }
     }
     /// The 10.1 row must reach the staging host for vLLM, which is only
     /// published there, and keeps its torch stack from the SDK runtime the
     /// install is targeting, then realigns from the index that runtime's
-    /// manifest recorded.
-    /// Its torchaudio is pinned exactly: a `2.11.*` match resolves the
-    /// newest rebuild, `2.11.0.3`; `2.11.0.2` is the lower of the two builds
-    /// confirmed (on a live Strix Halo box) to load against torch 2.13
-    /// (therock-next-09). 10.0 keeps the production frameworks index for
+    /// manifest recorded. 10.0 keeps the production frameworks index for
     /// vLLM. The live half of this is therock-next-09.
     #[test]
     fn discover_rows_select_their_own_indexes() {
@@ -319,18 +236,6 @@ mod tests {
             "https://stable.repo.amd.com/rocm/whl-next/"
         );
         assert_eq!(ten_one.vllm_version_prefix, "0.29");
-        // 2.13/0.28, not 2.12/0.27: the pair AMD's own
-        // `rocm/vllm:...vllm-0.29.0` image builds this vllm release against.
-        assert_eq!(ten_one.torch_version_prefix, "2.13");
-        assert_eq!(ten_one.torchvision_version_prefix, "0.28");
-        // `whl-next` carries `2.11.0`, `2.11.0.2` and `2.11.0.3` for
-        // `+rocm10.1.0`; `2.11.0` is CPU-only, and a series match would
-        // resolve the newest, `2.11.0.3`, not the confirmed-working
-        // `2.11.0.2`, so this must stay exact and never a series.
-        assert_eq!(
-            ten_one.torchaudio_version,
-            DiscoverVersion::Exact("2.11.0.2")
-        );
 
         let ten_two = vllm_rocm_discover_build("10.2.0a20261022").expect("10.2 has a discover row");
         assert_eq!(
@@ -344,9 +249,6 @@ mod tests {
             "https://nightly.repo.amd.com/rocm/whl-next/"
         );
         assert_eq!(ten_two.vllm_version_prefix, "0.32");
-        // 2.14, not 2.13: vLLM 0.32's `_C` needs a torch 2.14 symbol.
-        assert_eq!(ten_two.torch_version_prefix, "2.14");
-        assert_eq!(ten_two.torchvision_version_prefix, "0.29");
         // The row keeps the SDK's own stack rather than rediscovering series
         // pins on an index that can publish several ROCm lines at once.
         assert_eq!(ten_two.torch_stack, TorchStack::FromInstalledSdk);

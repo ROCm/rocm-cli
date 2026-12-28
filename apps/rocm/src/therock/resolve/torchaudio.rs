@@ -97,14 +97,15 @@ pub(in crate::therock) fn unverified_torchaudio_note(pin: &TorchaudioPin) -> Opt
 /// Python and platform's builds on the index).
 ///
 /// `verified_release` comes first: it is the release confirmed on hardware for
-/// this ROCm line ([`rocm_engine_vllm::verified_torchaudio_release`], read from
-/// the vLLM ROCm 10.x discover-build table so the SDK and its vLLM install pin
-/// the same build). Recency alone is not a safe choice among builds sharing a
-/// `+rocm<version>` label: `whl-next` publishes `2.11.0`, `2.11.0.2` and
-/// `2.11.0.3` all as `+rocm10.1.0`, and `2.11.0` is a CPU-only rebuild with no
-/// HIP kernels, which nothing in the version or label distinguishes. Only when
-/// no verified release is recorded, or it is not published here, does this fall
-/// back to [`latest_build_for_rocm`], and the returned basis says so.
+/// this ROCm line ([`rocm_core::torch_stack::verified_torchaudio_release`], read
+/// from the table the vLLM engine's install reads too, so the SDK and its vLLM
+/// install pin the same build). Recency alone is not a safe choice among
+/// builds sharing a `+rocm<version>` label: `whl-next` publishes `2.11.0`,
+/// `2.11.0.2` and `2.11.0.3` all as `+rocm10.1.0`, and `2.11.0` is a CPU-only
+/// rebuild with no HIP kernels, which nothing in the version or label
+/// distinguishes. Only when no verified release is recorded, or it is not
+/// published here, does this fall back to [`latest_build_for_rocm`], and the
+/// returned basis says so.
 ///
 /// Refuses when no build for `rocm_version` is published at all, or when none of
 /// the published builds' versions can be read — the second is not the first,
@@ -172,9 +173,9 @@ fn published_build_of(versions: &[String], release: &str) -> Option<String> {
 ///
 /// The fallback for [`torchaudio_pin`] only, never the first choice: newest is
 /// not a safe discriminator among builds sharing a `+rocm<version>` label (see
-/// there for the CPU-only `2.11.0+rocm10.1.0` precedent, and the vLLM engine's
-/// ROCm 10.x discover-build table, which pins `2.11.0.2` exactly for the same
-/// reason). Nothing on the index pairs a torchaudio build with a torch build,
+/// there for the CPU-only `2.11.0+rocm10.1.0` precedent, and the torch stack
+/// table in `rocm-core`, which pins `2.11.0.2` exactly for the same reason).
+/// Nothing on the index pairs a torchaudio build with a torch build,
 /// so this assumes the newest torchaudio of a ROCm build is the one built
 /// against that build's torch — the same choice `uv` made unaided when the
 /// pinned build was also the newest one on the index.
@@ -433,19 +434,31 @@ mod tests {
         Ok(())
     }
 
-    /// The verified release the SDK reads is the vLLM engine's: 10.1 has one,
-    /// 10.0 has none yet. Pins the wiring, not the table (which the engine's
-    /// own tests own), so a change to it is seen here as a deliberate choice.
+    /// The pin the SDK takes for 10.1 is the release `rocm-core`'s torch stack
+    /// table verifies, not the newest of the three `+rocm10.1.0` builds, and 10.0,
+    /// which has none verified yet, falls back to the newest. Pins the wiring
+    /// from the table to the pin (the table's own tests own its values).
     #[test]
-    fn torchaudio_verified_release_comes_from_the_vllm_discover_table() {
-        assert_eq!(
-            rocm_engine_vllm::verified_torchaudio_release("10.1.0"),
-            Some("2.11.0.2")
-        );
-        assert_eq!(
-            rocm_engine_vllm::verified_torchaudio_release("10.0.0"),
-            None
-        );
+    fn torchaudio_pin_takes_the_release_the_torch_stack_table_verifies() -> Result<()> {
+        let builds = rocm10_1_torchaudio_builds();
+        let pin = torchaudio_pin(
+            &builds,
+            "10.1.0",
+            rocm_core::torch_stack::verified_torchaudio_release("10.1.0"),
+            "https://index.test",
+        )?;
+        assert_eq!(pin.version, "2.11.0.2+rocm10.1.0");
+        assert_eq!(pin.basis, TorchaudioPinBasis::Verified);
+
+        let ten_zero_builds = ["2.11.0+rocm10.0.0", "2.11.0.2+rocm10.0.0"].map(str::to_owned);
+        let ten_zero = torchaudio_pin(
+            &ten_zero_builds,
+            "10.0.0",
+            rocm_core::torch_stack::verified_torchaudio_release("10.0.0"),
+            "https://index.test",
+        )?;
+        assert_eq!(ten_zero.basis, TorchaudioPinBasis::NoVerifiedRelease);
+        Ok(())
     }
 
     /// A version the parser cannot read is left out, never guessed at: a newer

@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT
 
 use anyhow::{Context, Result, anyhow, bail};
+use rocm_core::rocm_install::{rocm_sdk_series_matches, rocm_series};
+use rocm_core::torch_stack::VersionPin;
 use rocm_core::{
     AppPaths, TENSORIZER_PYTHON314_FIX, command_failure_detail, ensure_uv_binary,
     split_local_version, tensorizer_override_requirement, uv_command_env, uv_pip_freeze_args,
@@ -12,10 +14,7 @@ use rocm_engine_protocol::{InstallRequest, InstallResponse};
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 
-use crate::discover_builds::{
-    DiscoverVersion, TorchStack, VllmRocmDiscoverBuild, rocm_sdk_series_matches, rocm_series,
-    vllm_rocm_discover_build,
-};
+use crate::discover_builds::{TorchStack, VllmRocmDiscoverBuild, vllm_rocm_discover_build};
 use crate::flash_attn_smoke::{
     FlashAttnInstall, existing_flash_attn, flash_attn_pin, smoke_test_flash_attn,
 };
@@ -513,7 +512,7 @@ fn install_vllm_with_uv(
     }
 }
 /// Resolves the exact requirement `uv` would install for `pkg` constrained
-/// by `version` (see [`DiscoverVersion::requirement`]) from `index_url`,
+/// by `version` (see [`VersionPin::requirement`]) from `index_url`,
 /// without installing anything.
 ///
 /// `uv` has no `pip download` command (and never has — it's a declined
@@ -535,13 +534,13 @@ fn discover_pinned_requirement(
     python: &Path,
     index_url: &str,
     pkg: &str,
-    version: DiscoverVersion,
+    version: VersionPin,
 ) -> Result<String> {
     discover_pinned_requirement_for(uv, paths, python, index_url, pkg, &version.requirement(pkg))
 }
 
 /// [`discover_pinned_requirement`] for a requirement already spelled out, so a
-/// version learned at run time (not only a [`DiscoverVersion`] baked into a
+/// version learned at run time (not only a [`VersionPin`] baked into a
 /// build row) can be confirmed against `index_url` the same way.
 fn discover_pinned_requirement_for(
     uv: &Path,
@@ -605,14 +604,11 @@ fn torch_stack_pins(
     build: &VllmRocmDiscoverBuild,
 ) -> Result<Vec<String>> {
     match build.torch_stack {
-        TorchStack::Discover => ["torch", "torchvision", "torchaudio"]
+        TorchStack::Discover => build
+            .torch_pins()?
+            .packages()
             .into_iter()
-            .map(|pkg| {
-                let version = match pkg {
-                    "torch" => DiscoverVersion::Series(build.torch_version_prefix),
-                    "torchvision" => DiscoverVersion::Series(build.torchvision_version_prefix),
-                    _ => build.torchaudio_version,
-                };
+            .map(|(pkg, version)| {
                 discover_pinned_requirement(uv, paths, python, build.torch_index_url, pkg, version)
             })
             .collect(),
@@ -637,10 +633,10 @@ fn torch_stack_pins(
 /// Whether an installed `release` (a `uv pip freeze` version, with any `+local` part)
 /// satisfies `wanted`: a series takes any release inside it, an exact pin takes that
 /// release and no longer one, with the same meaning as PEP 440 `==release`.
-fn stack_release_matches(release: &str, wanted: DiscoverVersion) -> bool {
+fn stack_release_matches(release: &str, wanted: VersionPin) -> bool {
     match wanted {
-        DiscoverVersion::Series(series) => release.starts_with(&format!("{series}.")),
-        DiscoverVersion::Exact(exact) => split_local_version(release).0 == exact,
+        VersionPin::Series(series) => release.starts_with(&format!("{series}.")),
+        VersionPin::Exact(exact) => split_local_version(release).0 == exact,
     }
 }
 /// [`torch_stack_pins`] for a [`TorchStack::FromInstalledSdk`] row, from the
@@ -650,14 +646,15 @@ fn stack_release_matches(release: &str, wanted: DiscoverVersion) -> bool {
 /// and be built for the row's ROCm line, so a runtime whose torch is not the
 /// one the vLLM wheel was built against is refused instead of silently kept.
 fn installed_torch_stack_pins(freeze: &str, build: &VllmRocmDiscoverBuild) -> Result<Vec<String>> {
-    let wanted = [
-        ("torch", DiscoverVersion::Series(build.torch_version_prefix)),
-        (
-            "torchvision",
-            DiscoverVersion::Series(build.torchvision_version_prefix),
-        ),
-        ("torchaudio", build.torchaudio_version),
-    ];
+    check_installed_stack(freeze, build, build.torch_pins()?.packages())
+}
+
+/// [`installed_torch_stack_pins`] against an explicit `wanted` trio.
+fn check_installed_stack(
+    freeze: &str,
+    build: &VllmRocmDiscoverBuild,
+    wanted: [(&'static str, VersionPin); 3],
+) -> Result<Vec<String>> {
     wanted
         .into_iter()
         .map(|(pkg, wanted_release)| {
@@ -679,8 +676,8 @@ fn installed_torch_stack_pins(freeze: &str, build: &VllmRocmDiscoverBuild) -> Re
                     "the ROCm SDK runtime has `{pin}`, but vLLM for ROCm {} needs `{pkg}` {}",
                     build.rocm_sdk_version,
                     match wanted_release {
-                        DiscoverVersion::Series(series) => format!("{series}.x"),
-                        DiscoverVersion::Exact(release) => release.to_owned(),
+                        VersionPin::Series(series) => format!("{series}.x"),
+                        VersionPin::Exact(release) => release.to_owned(),
                     }
                 );
             }
@@ -765,7 +762,7 @@ fn discover_vllm_companion_pin(
     build: &VllmRocmDiscoverBuild,
     vllm_resolution: Option<&str>,
     pkg: &str,
-    series: DiscoverVersion,
+    series: VersionPin,
 ) -> Result<(String, Option<String>)> {
     let mut fallback_note = None;
     let mut discovered_pin = None;
@@ -886,7 +883,7 @@ fn discover_vllm_pin_for_line(
     python: &Path,
     build: &VllmRocmDiscoverBuild,
 ) -> Result<(String, Option<String>)> {
-    let mut requirement = DiscoverVersion::Series(build.vllm_version_prefix).requirement("vllm");
+    let mut requirement = VersionPin::Series(build.vllm_version_prefix).requirement("vllm");
     let mut skipped: Vec<String> = Vec::new();
     loop {
         let pin = match discover_pinned_requirement_for(
@@ -1373,7 +1370,7 @@ fn install_vllm_rocm10_discover_collecting(
         build,
         vllm_resolution.as_deref(),
         "flash-attn",
-        DiscoverVersion::Series(build.flash_attn_version_prefix),
+        VersionPin::Series(build.flash_attn_version_prefix),
     )?;
     let (amd_aiter, amd_aiter_note) = discover_vllm_companion_pin(
         uv,
@@ -1382,7 +1379,7 @@ fn install_vllm_rocm10_discover_collecting(
         build,
         vllm_resolution.as_deref(),
         "amd-aiter",
-        DiscoverVersion::Series(build.amd_aiter_version_prefix),
+        VersionPin::Series(build.amd_aiter_version_prefix),
     )?;
     notes.extend(flash_attn_note);
     notes.extend(amd_aiter_note);
@@ -2173,7 +2170,7 @@ esac
             build,
             Some(resolution),
             "amd-aiter",
-            DiscoverVersion::Series(build.amd_aiter_version_prefix),
+            VersionPin::Series(build.amd_aiter_version_prefix),
         )?;
         assert_eq!(
             amd_aiter,
@@ -2207,7 +2204,7 @@ esac
             build,
             Some("Resolved 232 packages\n + flash-attn==9.9.9\n"),
             "flash-attn",
-            DiscoverVersion::Series(build.flash_attn_version_prefix),
+            VersionPin::Series(build.flash_attn_version_prefix),
         )?;
         assert_eq!(flash_attn, "flash-attn==2.8.3");
         // The fallback is not silent: the resolved build and the index's answer
@@ -2226,7 +2223,7 @@ esac
             build,
             Some("Resolved 3 packages\n + vllm==0.29.1\n"),
             "amd-aiter",
-            DiscoverVersion::Series(build.amd_aiter_version_prefix),
+            VersionPin::Series(build.amd_aiter_version_prefix),
         )?;
         assert_eq!(amd_aiter, "amd-aiter==0.1.24.post1");
         assert_eq!(note, None, "nothing was resolved, so nothing was dropped");
@@ -2239,7 +2236,7 @@ esac
             build,
             None,
             "amd-aiter",
-            DiscoverVersion::Series(build.amd_aiter_version_prefix),
+            VersionPin::Series(build.amd_aiter_version_prefix),
         )?;
         assert_eq!(amd_aiter, "amd-aiter==0.1.24.post1");
         assert_eq!(note, None, "the probe failure is reported by the caller");
@@ -2729,7 +2726,7 @@ fi
             build,
             Some(resolution),
             "amd-aiter",
-            DiscoverVersion::Series(build.amd_aiter_version_prefix),
+            VersionPin::Series(build.amd_aiter_version_prefix),
         )?;
         assert_eq!(pin, "amd-aiter==0.1.22.post2.dev0+gb4d9154d1.d20261002");
         assert_eq!(note, None, "a retry that succeeds needs no note");
@@ -3242,9 +3239,13 @@ echo " + vllm==0.32.1.dev1+g25f4ec829.d2026120${n}x.rocm103" >&2"#,
     #[test]
     fn installed_torch_stack_pins_treats_an_exact_pin_as_that_release() {
         let ten_two = vllm_rocm_discover_build("10.2.0").expect("10.2 row");
-        let exact = |release: &'static str| VllmRocmDiscoverBuild {
-            torchaudio_version: DiscoverVersion::Exact(release),
-            ..*ten_two
+        let pins = ten_two.torch_pins().expect("10.2 pins");
+        let exact = |release: &'static str| {
+            rocm_core::torch_stack::TorchStackPins {
+                torchaudio: VersionPin::Exact(release),
+                ..*pins
+            }
+            .packages()
         };
         let freeze = |torchaudio: &str| {
             format!(
@@ -3252,17 +3253,17 @@ echo " + vllm==0.32.1.dev1+g25f4ec829.d2026120${n}x.rocm103" >&2"#,
                  torchaudio=={torchaudio}+rocm10.2.0a20261022\n"
             )
         };
-        let accepted = installed_torch_stack_pins(&freeze("2.11.0.2"), &exact("2.11.0.2"))
+        let accepted = check_installed_stack(&freeze("2.11.0.2"), ten_two, exact("2.11.0.2"))
             .expect("the exact release with its local version");
         assert_eq!(accepted[2], "torchaudio==2.11.0.2+rocm10.2.0a20261022");
         for installed in ["2.11.0.2.9", "2.11.0.3", "2.11.1"] {
             assert!(
-                installed_torch_stack_pins(&freeze(installed), &exact("2.11.0.2")).is_err(),
+                check_installed_stack(&freeze(installed), ten_two, exact("2.11.0.2")).is_err(),
                 "{installed} is not the release 2.11.0.2"
             );
         }
         // A shorter pin does not accept the longer rebuild it is a prefix of.
-        assert!(installed_torch_stack_pins(&freeze("2.11.0.2"), &exact("2.11.0")).is_err());
+        assert!(check_installed_stack(&freeze("2.11.0.2"), ten_two, exact("2.11.0")).is_err());
     }
     /// Pins `install_vllm_rocm10_discover`'s own call sequencing, not just its
     /// arg-builder helpers in isolation: the remaining-deps install must use
