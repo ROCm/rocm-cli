@@ -103,3 +103,26 @@ A reinstall also behaves as follows:
 - **Failure after the new code is in place.** If the install fails at that point
   (in the GPU check, say), the error names that command too, and what was
   replaced or set aside.
+
+## Uninstalling the ROCm runtime that holds ComfyUI
+
+ComfyUI is installed into the folder of the ROCm runtime it was installed with.
+`rocm runtimes uninstall` therefore removes the ComfyUI code and everything in
+its `source/` folder, including the kept folders listed above (your models,
+workflows, outputs, uploads, custom nodes and datasets), along with the runtime.
+This holds for a runtime ROCm CLI installed itself; the folder of an external or
+imported runtime is never removed, and neither is the ComfyUI in it.
+
+- **Named in the plan.** The plan the uninstall prints before it asks for
+  confirmation names the ComfyUI folder and which of your folders in it would be
+  removed, and the result says they were. `--dry-run` shows the same plan.
+- **Refused while running.** The uninstall, a dry run included, is refused while
+  the ComfyUI that `rocm comfyui start` launched is running or still starting
+  from that runtime; stop it with `rocm comfyui stop` first. It is checked again
+  right before the folder is removed. `rocm storage remove-old-installs` leaves such a runtime in
+  place and says why.
+- **Records.** Once the folder is gone, ROCm CLI removes its records of that
+  ComfyUI (the install record and the saved record of the ComfyUI it started),
+  so `rocm comfyui status` says nothing is installed. A record that cannot be
+  parsed is left in place and reported when the runtime held ComfyUI, and a
+  record that cannot be deleted is reported too.

@@ -813,6 +813,8 @@ pub(crate) struct PruneEntry {
     pub version: String,
     pub install_root: PathBuf,
     pub size_bytes: u64,
+    /// The ComfyUI inside the folder, which goes with it.
+    pub comfyui: Option<crate::comfyui::InstalledInside>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -882,11 +884,27 @@ pub(crate) fn build_prune_plan(
             }
         }
 
+        // A record that cannot be read leaves the ComfyUI unnamed here; the
+        // removal itself looks again and refuses what it cannot tell.
+        let comfyui = crate::comfyui::installed_inside(paths, manifest)
+            .ok()
+            .flatten();
+        if let Some(note) = comfyui
+            .as_ref()
+            .and_then(crate::comfyui::InstalledInside::running_note)
+        {
+            plan.skipped.push(format!(
+                "{runtime_key}: {note}; the install is left in place until then"
+            ));
+            continue;
+        }
+
         plan.remove.push(PruneEntry {
             runtime_key: manifest.runtime_key.clone(),
             version: manifest.version.clone(),
             size_bytes: measure_path(&manifest.install_root).bytes,
             install_root: manifest.install_root.clone(),
+            comfyui,
         });
     }
 
@@ -926,6 +944,11 @@ pub(crate) fn render_prune_plan(plan: &PrunePlan, keep: usize, dry_run: bool) ->
                 format_bytes(entry.size_bytes),
                 entry.install_root.display()
             );
+            if let Some(comfyui) = entry.comfyui.as_ref() {
+                for line in comfyui.plan_lines() {
+                    let _ = writeln!(output, "      comfyui: {line}");
+                }
+            }
         }
     }
     if !plan.skipped.is_empty() {
@@ -1192,6 +1215,9 @@ fn storage_at(
                         crate::runtimes_cmd::lemonade_record_report_line(&result.lemonade_record)
                     {
                         println!("  lemonade: {line}");
+                    }
+                    for line in result.comfyui.report_lines() {
+                        println!("  comfyui: {line}");
                     }
                 } else {
                     println!(
@@ -1793,6 +1819,82 @@ mod tests {
             "expected `{expected}` in {:?}",
             plan.skipped
         );
+        Ok(())
+    }
+
+    /// An old install that holds a ComfyUI is removed with it, user data
+    /// included, so the plan the user confirms names it, and once the folder is
+    /// gone no record of ComfyUI still points into it.
+    #[test]
+    fn prune_names_the_comfyui_inside_an_old_install_and_clears_its_records() -> Result<()> {
+        let (root, paths) = test_paths("prune-comfyui");
+        let old = install_fixture(&paths, manifest("old", "gfx110X-all", "7.10.0", 10), 2048)?;
+        install_fixture(&paths, manifest("newer", "gfx110X-all", "7.11.0", 20), 1024)?;
+        let source =
+            crate::comfyui::plant_for_test(&paths, &old, crate::comfyui::PlantedRun::Stopped)?;
+        let app = paths.data_dir.join("apps").join("comfyui");
+
+        let plan = build_prune_plan(&paths, &RocmCliConfig::default(), 1)?;
+        let rendered = render_prune_plan(&plan, 1, false);
+        assert!(
+            rendered.contains(&format!(
+                "      comfyui: its install at {} is inside this runtime folder and would be \
+                 removed with it\n",
+                source.display()
+            )),
+            "{rendered}"
+        );
+        assert!(rendered.contains("your ComfyUI data in "), "{rendered}");
+
+        storage_at(
+            &paths,
+            Some(StorageCommand::RemoveOldInstalls {
+                keep: 1,
+                dry_run: false,
+                yes: true,
+            }),
+            |_, _| Ok(()),
+        )?;
+
+        assert!(!old.install_root.exists());
+        assert!(!app.join("manifests").join("current.json").exists());
+        assert!(!app.join("state").join("running.json").exists());
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// A ComfyUI that runs from an old install keeps the install out of the
+    /// plan, with the command that stops it, instead of failing half way
+    /// through the removal.
+    #[test]
+    fn prune_leaves_an_old_install_while_its_comfyui_runs() -> Result<()> {
+        let (root, paths) = test_paths("prune-comfyui-running");
+        let old = install_fixture(&paths, manifest("old", "gfx110X-all", "7.10.0", 10), 2048)?;
+        install_fixture(&paths, manifest("newer", "gfx110X-all", "7.11.0", 20), 1024)?;
+        let source =
+            crate::comfyui::plant_for_test(&paths, &old, crate::comfyui::PlantedRun::Running)?;
+
+        let plan = build_prune_plan(&paths, &RocmCliConfig::default(), 1)?;
+
+        assert!(plan.remove.is_empty(), "{:?}", plan.remove);
+        let expected = format!("old: ComfyUI is running from {}", source.display());
+        assert!(
+            plan.skipped.iter().any(|line| line.starts_with(&expected)
+                && line.contains("Stop it with `rocm comfyui stop`")
+                && line.ends_with("the install is left in place until then")),
+            "{:?}",
+            plan.skipped
+        );
+        // The removal itself refuses too, should the ComfyUI start after the plan.
+        let error =
+            crate::runtimes_cmd::uninstall_runtime(&paths, &mut RocmCliConfig::default(), "old")
+                .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("`rocm comfyui stop`"),
+            "{error:#}"
+        );
+        assert!(old.install_root.is_dir());
+        let _ = std::fs::remove_dir_all(root);
         Ok(())
     }
 

@@ -604,3 +604,43 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
     And rocm-cli saved no record of a started ComfyUI and nothing answers on that port
     When the user runs the command the error named
     Then that command succeeds and says whether the AMD GPU is detected
+
+  # `rocm comfyui install` puts ComfyUI's code and the user's models,
+  # workflows and outputs inside the ROCm runtime's own folder, so removing the
+  # runtime removes them. The plan the confirmation is asked over names them,
+  # and once the folder is gone neither of the records rocm-cli keeps of
+  # ComfyUI (the install's and the run's, under the data folder) still points
+  # into it: `status` reads them and says nothing is installed. The unit tests
+  # in `runtime_uninstall.rs` and `storage.rs` pin the rest: a read-only
+  # runtime's ComfyUI and records are left alone, and a record that cannot be
+  # read or deleted is reported instead of called cleared.
+  @id:comfyui-runtime-uninstall-names-comfyui-and-clears-its-records
+  Scenario: comfyui-26 - Uninstalling the ROCm runtime that holds ComfyUI names it and the user's data and leaves no record of it
+    Given a ComfyUI install holding the user's models, workflows, images and custom nodes
+    And ComfyUI is installed into a ROCm runtime rocm-cli manages
+    And the ROCm runtime holding that ComfyUI was installed by rocm-cli
+    And rocm-cli's saved record is of a ComfyUI that has exited
+    When the user uninstalls the ROCm runtime holding ComfyUI
+    Then the uninstall plan named ComfyUI's code and the user's data as removed with the runtime
+    And the runtime folder is gone and the uninstall says ComfyUI went with it
+    And no record of ComfyUI points at the removed folder
+    And the uninstall says it removed the saved record of the ComfyUI that had exited
+
+  # A running ComfyUI keeps writing into the folder the uninstall deletes, so
+  # the uninstall is refused until it is stopped, as a reinstall is
+  # (comfyui-08). The refusal names `rocm comfyui stop`; the scenario runs
+  # exactly that and proves the same uninstall then goes through.
+  @id:comfyui-runtime-uninstall-refused-while-running @requires-os:linux
+  Scenario: comfyui-27 - Uninstalling the ROCm runtime waits until the ComfyUI running from it is stopped
+    Given a ComfyUI install holding the user's models, workflows, images and custom nodes
+    And ComfyUI is installed into a ROCm runtime rocm-cli manages
+    And the ROCm runtime holding that ComfyUI was installed by rocm-cli
+    And the ComfyUI that rocm-cli started is running from that install and answering on its port
+    When the user uninstalls the ROCm runtime holding ComfyUI
+    Then the uninstall is refused and names rocm comfyui stop
+    And the runtime, its ComfyUI and the user's files are untouched
+    When the user stops ComfyUI
+    And the user uninstalls the ROCm runtime holding ComfyUI
+    Then the uninstall plan named ComfyUI's code and the user's data as removed with the runtime
+    And the runtime folder is gone and the uninstall says ComfyUI went with it
+    And no record of ComfyUI points at the removed folder

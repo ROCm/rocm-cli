@@ -255,6 +255,9 @@ pub(crate) fn runtimes(command: Option<RuntimesCommand>) -> Result<()> {
             if let Some(line) = lemonade_record_report_line(&result.lemonade_record) {
                 report = report.detail("lemonade", line);
             }
+            for line in result.comfyui.report_lines() {
+                report = report.detail("comfyui", line);
+            }
             if result.default_runtime_cleared {
                 report = report
                     .detail("default_runtime", "cleared")

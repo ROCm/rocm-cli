@@ -288,6 +288,11 @@ undo more than one activation."
         yes: bool,
     },
     /// Remove a ROCm runtime from ROCm CLI.
+    ///
+    /// ComfyUI installs into the runtime's own folder, so removing a runtime
+    /// that holds one also removes ComfyUI and the models, workflows and
+    /// outputs in it. The plan names them first. A ComfyUI running from the
+    /// runtime stops the uninstall until `rocm comfyui stop` has stopped it.
     #[command(alias = "remove")]
     Uninstall {
         /// Runtime key or friendly runtime selector.
