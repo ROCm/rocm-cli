@@ -9,7 +9,6 @@ use rocm_engine_protocol::{
     LaunchResponse, ResolveModelRequest, ResolveModelResponse, StopRequest, StopResponse,
 };
 use serde_json::json;
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
@@ -632,32 +631,22 @@ fn apply_therock_env_using(
     let Some(root) = runtime.sdk_root.as_ref() else {
         return Ok(());
     };
-    let bin = runtime.sdk_bin.as_ref();
     command
         .env("ROCM_SDK_ROOT", root)
         .env("ROCM_PATH", root)
         .env("ROCM_HOME", root)
         .env("HIP_PATH", root)
         .env("ROCM_CLI_THEROCK_RUNTIME_ID", &runtime.runtime_id);
-    if let Some(bin) = bin {
-        command.env("ROCM_CLI_THEROCK_SDK_BIN", bin).env(
-            "PATH",
-            prepend_path_entries(&runtime_bin_paths(runtime), std::env::var_os("PATH"))?,
-        );
-    } else if !runtime.sdk_bin_paths.is_empty() {
-        command.env(
-            "PATH",
-            prepend_path_entries(&runtime_bin_paths(runtime), std::env::var_os("PATH"))?,
-        );
+    if let Some(bin) = runtime.sdk_bin.as_ref() {
+        command.env("ROCM_CLI_THEROCK_SDK_BIN", bin);
     }
-    if !cfg!(windows) {
-        command.env(
-            "LD_LIBRARY_PATH",
-            prepend_path_entries(
-                &library_path_entries(runtime),
-                std::env::var_os("LD_LIBRARY_PATH"),
-            )?,
-        );
+    for (name, value) in rocm_core::runtime_search_path_vars(
+        &runtime_bin_paths(runtime),
+        &library_path_entries(runtime),
+        std::env::var_os("PATH"),
+        std::env::var_os("LD_LIBRARY_PATH"),
+    )? {
+        command.env(name, value);
     }
     Ok(())
 }
@@ -852,15 +841,13 @@ fn apply_vllm_rocm10_discover_env(
 ) -> Result<()> {
     let venv = vllm_venv_root(runtime)?;
     let site_packages = venv_site_packages_dir(&venv)?;
+    let amd_smi = site_packages
+        .join("_rocm_sdk_core")
+        .join("share")
+        .join("amd_smi");
     command.env(
         "PYTHONPATH",
-        prepend_path_entries(
-            &[site_packages
-                .join("_rocm_sdk_core")
-                .join("share")
-                .join("amd_smi")],
-            std::env::var_os("PYTHONPATH"),
-        )?,
+        rocm_core::prepend_runtime_path(&amd_smi, std::env::var_os("PYTHONPATH").as_deref())?,
     );
     command.env("FLASH_ATTENTION_TRITON_AMD_ENABLE", "TRUE");
     Ok(())
@@ -942,25 +929,6 @@ fn resolve_vllm_ready_timeout(override_value: Option<String>) -> Duration {
         .map_or(DEFAULT_VLLM_READY_TIMEOUT, Duration::from_secs)
 }
 
-pub(crate) fn prepend_path_entries(
-    entries: &[PathBuf],
-    current: Option<OsString>,
-) -> Result<OsString> {
-    let mut parts = Vec::new();
-    for entry in entries {
-        if !entry.as_os_str().is_empty() && !parts.iter().any(|part: &PathBuf| part == entry) {
-            parts.push(entry.clone());
-        }
-    }
-    if let Some(current) = current {
-        for entry in std::env::split_paths(&current) {
-            if !entry.as_os_str().is_empty() && !parts.iter().any(|part| part == &entry) {
-                parts.push(entry);
-            }
-        }
-    }
-    std::env::join_paths(parts).context("failed to compose runtime path")
-}
 /// Polls the vLLM endpoint until it reports the model is loaded, or times out.
 /// Uses a monotonic clock (`Instant`) so wall-clock adjustments cannot corrupt the
 /// timeout, and surfaces an early process exit immediately instead of waiting out
@@ -1399,9 +1367,9 @@ mod tests {
             .join("amd_smi");
         // The runtime's own value: its entry ahead of whatever PYTHONPATH this
         // process inherited.
-        let expected: Vec<PathBuf> = std::env::split_paths(&prepend_path_entries(
-            &[amd_smi],
-            std::env::var_os("PYTHONPATH"),
+        let expected: Vec<PathBuf> = std::env::split_paths(&rocm_core::prepend_runtime_path(
+            &amd_smi,
+            std::env::var_os("PYTHONPATH").as_deref(),
         )?)
         .collect();
         assert_eq!(
@@ -2033,6 +2001,8 @@ mod tests {
         let bin = env.join("bin");
         fs::create_dir_all(&bin)?;
         let sdk = env.join("sdk");
+        // A real SDK has its `lib`; the loader path leaves out a directory that is not there.
+        fs::create_dir_all(sdk.join("lib"))?;
         let compat_dir = env.join("rocm-cli-lib-compat");
         fs::create_dir_all(&compat_dir)?;
         let stale_shim = compat_dir.join("libnuma.so.1");
@@ -2177,6 +2147,44 @@ mod tests {
             "ensure_therock_compat_shims's answer must reach LD_LIBRARY_PATH: \
              {ld_library_path:?} should contain {compat_dir:?}"
         );
+        Ok(())
+    }
+    /// The runtime's folders reach the server through the platform's own
+    /// variables, as `rocm_core::runtime_search_path_vars` decides for every
+    /// engine (its tests pin the rule for each platform on any host): `bin` on
+    /// `PATH` everywhere, the libraries on `LD_LIBRARY_PATH` on Linux and on
+    /// `PATH` on Windows.
+    #[test]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn the_server_environment_puts_the_runtimes_folders_where_the_platform_looks() -> Result<()> {
+        let env = tempfile::tempdir()?;
+        let sdk = env.path().join("sdk");
+        let bin = sdk.join("bin");
+        let lib = sdk.join("lib");
+        fs::create_dir_all(&bin)?;
+        fs::create_dir_all(&lib)?;
+        let runtime = VllmRuntime {
+            sdk_root: Some(sdk),
+            sdk_bin: Some(bin.clone()),
+            ..VllmRuntime::for_test()
+        };
+        let mut command = ProcessCommand::new("vllm");
+        apply_therock_env_read_only(&mut command, &runtime)?;
+        let entries = |name: &str| {
+            crate::endpoint_auth::env_of(&command, name)
+                .map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
+        };
+
+        let path = entries("PATH").expect("PATH is set");
+        assert_eq!(path.first(), Some(&bin), "{path:?}");
+        if cfg!(windows) {
+            assert!(path.contains(&lib), "{path:?} should hold {lib:?}");
+            assert_eq!(entries("LD_LIBRARY_PATH"), None);
+        } else {
+            assert!(!path.contains(&lib), "{path:?} should not hold {lib:?}");
+            let loader = entries("LD_LIBRARY_PATH").expect("LD_LIBRARY_PATH is set");
+            assert!(loader.contains(&lib), "{loader:?} should hold {lib:?}");
+        }
         Ok(())
     }
     #[test]

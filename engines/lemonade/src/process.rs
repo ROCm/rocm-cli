@@ -5,8 +5,7 @@
 use anyhow::{Context, Result, bail};
 use rocm_core::{
     AppPaths, ManagedRuntimeEnvironment, RocmCliConfig, active_managed_therock_environment,
-    format_http_base_url, http_get_text_with_auth, prepend_runtime_paths, runtime_is_linux,
-    runtime_is_windows,
+    format_http_base_url, http_get_text_with_auth, runtime_is_windows, runtime_search_path_vars,
 };
 use rocm_engine_protocol::EngineRecipeHint;
 use serde_json::Value;
@@ -674,19 +673,12 @@ pub(crate) fn lemonade_process_environment_vars(
     if let Some(runtime_dir) = child_runtime_dir_var(parent)? {
         vars.push(runtime_dir);
     }
-    let mut path_entries = env.path_entries.clone();
-    if runtime_is_windows() {
-        path_entries.extend(env.library_entries.iter().cloned());
-    }
-    if let Some(path) = prepend_runtime_paths(&path_entries, std::env::var_os("PATH"))? {
-        vars.push(("PATH", path));
-    }
-    if runtime_is_linux()
-        && let Some(ld_library_path) =
-            prepend_runtime_paths(&env.library_entries, std::env::var_os("LD_LIBRARY_PATH"))?
-    {
-        vars.push(("LD_LIBRARY_PATH", ld_library_path));
-    }
+    vars.extend(runtime_search_path_vars(
+        &env.path_entries,
+        &env.library_entries,
+        std::env::var_os("PATH"),
+        std::env::var_os("LD_LIBRARY_PATH"),
+    )?);
     if let Some(csv) = rocm_engine_protocol::gpu_indices_to_csv(&env.gpu_indices) {
         vars.push(("HIP_VISIBLE_DEVICES", OsString::from(csv)));
     }
