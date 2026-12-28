@@ -53,6 +53,11 @@ const INSTALL_FILE: &str = "engines/lemonade/src/install.rs";
 /// How long one archive download may take.
 const FETCH_TIMEOUT: Duration = Duration::from_mins(10);
 
+/// The most one archive download may transfer. The embeddable archives are tens
+/// of megabytes; the cap only keeps an asset that was replaced with something
+/// huge from filling the runner's disk.
+const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// How many releases one request reads; GitHub lists them newest published
 /// first and only this first page is read.
 const RELEASES_PER_PAGE: u32 = 100;
@@ -187,8 +192,14 @@ pub(crate) fn run(args: &Args) -> Result<()> {
     }
 }
 
+const fn download_request<'a>(url: &'a str, destination: &'a Path) -> DownloadRequest<'a> {
+    let mut request = DownloadRequest::new(url, destination, FETCH_TIMEOUT);
+    request.max_bytes = Some(MAX_ARCHIVE_BYTES);
+    request
+}
+
 fn download(url: &str, destination: &Path) -> Result<String> {
-    let outcome = download_file_streaming(&DownloadRequest::new(url, destination, FETCH_TIMEOUT))?;
+    let outcome = download_file_streaming(&download_request(url, destination))?;
     Ok(outcome.sha256)
 }
 
@@ -691,6 +702,14 @@ version = \"3.0.0\"
         ];
         let newest = newest_stable(&releases).expect("a stable release");
         assert_eq!(newest.version, v("2026.51.5"));
+    }
+
+    /// `rocm-core` refuses a transfer over `max_bytes` (its own tests cover
+    /// that); this pins that the archive downloads here set it.
+    #[test]
+    fn an_archive_download_is_capped() {
+        let request = download_request("https://example.invalid/a.tar.gz", Path::new("a.tar.gz"));
+        assert_eq!(request.max_bytes, Some(MAX_ARCHIVE_BYTES));
     }
 
     #[test]
