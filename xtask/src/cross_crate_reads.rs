@@ -72,9 +72,10 @@ use crate::affected::{self, Graph, Selection};
 ///   committed matrix to check that the hint still reads every `bug` row the
 ///   e2e crate's rows carry.
 pub(crate) const CROSS_CRATE_READS: &[(&str, &[&str])] = &[
-    // Also what selects xtask for `engines/lemonade/src/install.rs`, which its
-    // `bump_pins` tests read through a const path the drift guard cannot see:
-    // narrowing this row needs a row of its own for that file.
+    // Also what selects xtask for `engines/lemonade/src/install.rs`, which
+    // `the_rewrites_match_the_repository_files` (bump_pins.rs) reads through the
+    // `INSTALL_FILE` const, a path the drift guard cannot see; the test
+    // `the_lemonade_install_source_selects_xtask` holds it to this row.
     ("*.rs", &["xtask"]),
     ("README.md", &["rocm", "xtask"]),
     ("docs/", &["rocm", "xtask"]),
@@ -152,6 +153,16 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
+
+    /// `bump_pins` reads this file through a const, which the drift guard below
+    /// cannot see, so the row that covers it is held here instead.
+    #[test]
+    fn the_lemonade_install_source_selects_xtask() {
+        assert!(CROSS_CRATE_READS.iter().any(|(pattern, readers)| {
+            read_pattern_matches(pattern, "engines/lemonade/src/install.rs")
+                && readers.contains(&"xtask")
+        }));
+    }
 
     // ---- the widening rule ----
 
