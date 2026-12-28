@@ -458,6 +458,30 @@ mod tests {
         );
     }
 
+    /// A two-component stable version (`7.9`, no patch component) must still
+    /// be recognized as stable and offered on the Release channel, not
+    /// silently dropped by the stable-version filter.
+    #[test]
+    fn release_tarball_selection_accepts_two_component_stable_version() {
+        let platform = platform_tarball_token();
+        let files = vec![TarballIndexFile {
+            name: format!("therock-dist-{platform}-gfx120X-all-7.9.tar.gz"),
+            mtime: 1.0,
+        }];
+
+        assert_eq!(
+            select_tarball_candidate(
+                &files,
+                TheRockChannel::Release,
+                SourceLayout::Canonical,
+                "gfx120X-all",
+                None
+            )
+            .map(|(_, version)| version),
+            Some("7.9".to_owned())
+        );
+    }
+
     /// The next nightly catalog lists `-tests-` beside the real archive with a
     /// later mtime; its prerelease version must still select the real one.
     #[test]

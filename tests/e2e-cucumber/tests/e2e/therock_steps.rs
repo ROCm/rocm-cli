@@ -99,6 +99,16 @@ const NEXT_TORCHAUDIO_REBUILD_VERSION: &str = "2.9.1.2+rocm10.0.0";
 /// running this suite can install (another CPython and OS).
 const NEXT_TORCHAUDIO_FOREIGN_WHEEL_VERSION: &str = "2.9.1.3+rocm10.0.0";
 
+/// ROCm/rocm-cli#509: a stable release published with no patch component, the shape
+/// `is_stable_runtime_version` used to fail to parse and so dropped from the
+/// Release channel's candidate list entirely. Newer than `NEXT_ROCM_VERSION`,
+/// so a fix that still drops it leaves the older, fully-dotted build selected
+/// instead.
+const TWO_COMPONENT_NEXT_ROCM_VERSION: &str = "10.1";
+const TWO_COMPONENT_NEXT_TORCH_VERSION: &str = "2.13.0+rocm10.1";
+const TWO_COMPONENT_NEXT_TORCHVISION_VERSION: &str = "0.28.0+rocm10.1";
+const TWO_COMPONENT_NEXT_TORCHAUDIO_VERSION: &str = "2.13.1+rocm10.1";
+
 /// The tag every fixture wheel carries unless a scenario says otherwise.
 const ANY_WHEEL_TAG: &str = "py3-none-any";
 const FOREIGN_WHEEL_TAG: &str = "cp39-cp39-macosx_11_0_arm64";
@@ -507,6 +517,51 @@ async fn pip_index_fixture_with_newer_next_build(world: &mut E2eWorld) {
 #[given("a ROCm 10 pip index fixture where several torchaudio rebuilds share one ROCm label")]
 async fn pip_index_fixture_with_torchaudio_rebuilds_sharing_a_label(world: &mut E2eWorld) {
     serve_two_next_builds_with_torchaudio_rebuilds(world);
+}
+
+/// ROCm/rocm-cli#509: the newest build on this index is published with a
+/// two-component version (no patch component), beside an older, fully-dotted
+/// build that also carries a complete torch/torchvision/torchaudio stack. Both
+/// builds' stacks are complete so the regression this pins is specifically
+/// about the newest one being excluded from the Release candidate list, not
+/// about either build lacking a match.
+#[given("a ROCm 10 pip index fixture whose newest release is a two-component version")]
+async fn pip_index_fixture_with_two_component_newest_release(world: &mut E2eWorld) {
+    let served = root(world).join("therock-pip-fixtures").join("next");
+    write_fixture(&served.join("index.html"), &aggregate_root_html());
+    let rocm = [
+        (NEXT_ROCM_VERSION, ANY_WHEEL_TAG, Vec::new()),
+        (TWO_COMPONENT_NEXT_ROCM_VERSION, ANY_WHEEL_TAG, Vec::new()),
+    ];
+    let torch = [
+        (NEXT_TORCH_VERSION, ANY_WHEEL_TAG, Vec::new()),
+        (TWO_COMPONENT_NEXT_TORCH_VERSION, ANY_WHEEL_TAG, Vec::new()),
+    ];
+    let torchvision = [
+        (
+            NEXT_TORCHVISION_VERSION,
+            ANY_WHEEL_TAG,
+            vec![format!("torch=={NEXT_TORCH_VERSION}")],
+        ),
+        (
+            TWO_COMPONENT_NEXT_TORCHVISION_VERSION,
+            ANY_WHEEL_TAG,
+            vec![format!("torch=={TWO_COMPONENT_NEXT_TORCH_VERSION}")],
+        ),
+    ];
+    let torchaudio = [
+        (NEXT_TORCHAUDIO_VERSION, ANY_WHEEL_TAG, Vec::new()),
+        (
+            TWO_COMPONENT_NEXT_TORCHAUDIO_VERSION,
+            ANY_WHEEL_TAG,
+            Vec::new(),
+        ),
+    ];
+    write_wheel_index_builds(&served.join("rocm"), "rocm", &rocm);
+    write_wheel_index_builds(&served.join("torch"), "torch", &torch);
+    write_wheel_index_builds(&served.join("torchvision"), "torchvision", &torchvision);
+    write_wheel_index_builds(&served.join("torchaudio"), "torchaudio", &torchaudio);
+    serve_pip_fixtures(world);
 }
 
 /// The pinned build's only torchaudio is a wheel this host cannot install, so
@@ -2250,6 +2305,29 @@ async fn preview_resolves_next_pip_index(world: &mut E2eWorld) {
         world,
         &format!("latest_compatible_version: {NEXT_ROCM_VERSION}"),
         "resolved next version",
+    );
+}
+
+/// ROCm/rocm-cli#509's assertion: the two-component build must be the one selected,
+/// not the older, fully-dotted build beside it. A regression that still drops
+/// the two-component version from the Release candidate list falls back to
+/// `NEXT_ROCM_VERSION` here instead.
+#[then("the preview selects the two-component release as the newest ROCm version")]
+async fn preview_selects_two_component_release(world: &mut E2eWorld) {
+    assert_contains(
+        world,
+        &format!("selected_rocm_version: {TWO_COMPONENT_NEXT_ROCM_VERSION}"),
+        "selected ROCm version",
+    );
+    assert_contains(
+        world,
+        &format!("latest_compatible_version: {TWO_COMPONENT_NEXT_ROCM_VERSION}"),
+        "latest compatible version",
+    );
+    assert!(
+        !stdout(world).contains(&format!("selected_rocm_version: {NEXT_ROCM_VERSION}\n")),
+        "the preview fell back to the older, fully-dotted build instead of the two-component newest release:\n{}",
+        stdout(world)
     );
 }
 

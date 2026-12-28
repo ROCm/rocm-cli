@@ -1732,6 +1732,16 @@ mod tests {
     }
 
     #[test]
+    fn release_channel_accepts_two_component_stable_version() {
+        let versions = vec!["7.9".to_owned(), "7.8.0".to_owned()];
+        assert_eq!(
+            channel_rocm_candidates(&versions, TheRockChannel::Release),
+            vec!["7.8.0".to_owned(), "7.9".to_owned()],
+            "a two-component stable version must not be dropped from the release channel"
+        );
+    }
+
+    #[test]
     fn release_channel_rejects_prerelease_only_versions() {
         let versions = vec!["7.13.0a20260326".to_owned(), "7.14.0rc1".to_owned()];
         assert_eq!(

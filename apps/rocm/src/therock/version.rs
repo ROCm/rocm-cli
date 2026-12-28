@@ -380,7 +380,11 @@ pub(super) fn parse_host_version(value: &str) -> Option<VersionOrderKey> {
 }
 
 pub(super) fn is_stable_runtime_version(version: &str) -> bool {
-    parse_version(version).is_some_and(|parsed| parsed.stage == VersionStage::Stable)
+    // [`parse_version`] is too strict for this check: it requires exactly
+    // three release components, so a two-component stable version such as
+    // `7.9` fails to parse and is silently dropped from the Release channel.
+    // The lenient ordering parser already handles any release-segment length.
+    parse_version_for_ordering(version).is_some_and(|parsed| parsed.stage == VersionStage::Stable)
 }
 
 /// Whether `version` parses as a version at all, whatever its stage. Unlike
@@ -514,5 +518,17 @@ mod tests {
             None,
             "invalid calendar dates should not be displayed"
         );
+    }
+
+    #[test]
+    fn is_stable_runtime_version_accepts_two_component_versions() {
+        assert!(is_stable_runtime_version("7.9"));
+        assert!(is_stable_runtime_version("10.1"));
+    }
+
+    #[test]
+    fn is_stable_runtime_version_rejects_non_stable_and_unparseable() {
+        assert!(!is_stable_runtime_version("7.9rc1"));
+        assert!(!is_stable_runtime_version("not-a-version"));
     }
 }
