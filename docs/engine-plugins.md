@@ -6,13 +6,15 @@ SPDX-License-Identifier: MIT
 
 # Engine Plugins
 
-rocm-cli discovers serving engine adapters as executable files.
+The first-party engines (`lemonade`, `vllm`, `aim`) are compiled into `rocm` and
+run in process. Release bundles ship only `rocm` and `rocmd`; no
+`rocm-engine-<engine>` binary is packaged or installed today.
 
-Adapters are searched for in `<data_dir>/engines/plugins`, then
-`<data_dir>/engines`, then beside the `rocm` binary, under the name
-`rocm-engine-<engine>` (`.exe` on Windows). The first directory is the
-preferred location for external adapters. `rocm engines list` shows the exact
-directories for the current host. The directories are owned by
+The engine code still looks for an optional external adapter, an executable named
+`rocm-engine-<engine>` (`.exe` on Windows), in `<data_dir>/engines/plugins`, then
+`<data_dir>/engines`, and then beside the `rocm` binary. No `rocm` command
+installs one there, so this applies only to an adapter someone built and placed. `rocm engines
+list` shows the data-dir directories for the current host. They are owned by
 `engine_plugin_dirs` in [paths.rs](../crates/rocm-core/src/paths.rs), and the
 sibling lookup by [binary_paths.rs](../crates/rocm-core/src/binary_paths.rs).
 

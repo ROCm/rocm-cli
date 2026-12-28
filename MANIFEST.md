@@ -651,13 +651,18 @@ No pre-built binaries are bundled in this repository. All binaries are built
 from the workspace source. The user-facing binaries are:
 
 - `rocm` (`apps/rocm`) — the main CLI binary; user-facing commands for SDK
-  install, engine management, configuration, and the TUI dashboard
-- `rocmd` (`apps/rocmd`) — the engine daemon; spawned by `rocm` to host engine
-  processes and expose a local HTTP API
+  install, engine management, configuration, and the TUI dashboard. The three
+  first-party serving engines (`lemonade`, `vllm`, `aim`) are compiled into it
+  and run in process
+- `rocmd` (`apps/rocmd`) — the background daemon, started on demand by `rocm`:
+  it runs the enabled automation watchers, supervises and health-checks managed
+  model servers, and serves a local MCP server over stdio. It starts engines
+  through `rocm`, not through separate engine binaries
 
-In addition, each engine crate under `engines/` builds its own
-`rocm-engine-<name>` host binary (for example `rocm-engine-lemonade`,
-`rocm-engine-vllm`), spawned by `rocmd` to run a specific inference engine.
+The engine crates under `engines/` also build standalone `rocm-engine-<name>`
+binaries (for example `rocm-engine-lemonade`, `rocm-engine-vllm`). They are not
+part of a release bundle, which ships only `rocm` and `rocmd`, and `rocmd` does
+not spawn them.
 
 All binaries are compiled from the workspace source using the standard Cargo
 toolchain (see `rust-toolchain.toml` for the pinned toolchain version).
@@ -731,7 +736,7 @@ When `rocm engines install lemonade` is run, the CLI downloads a prebuilt
 Lemonade embeddable archive from the official Lemonade SDK GitHub releases at
 `https://github.com/lemonade-sdk/lemonade/releases/`. The archive is extracted
 to the rocm-cli managed data directory and is reused for subsequent
-`rocm engines start lemonade` invocations. This is a self-contained binary
+`rocm serve --engine lemonade` invocations. This is a self-contained binary
 distribution; no Python packages are installed for Lemonade by rocm-cli.
 On Linux/WSL and Windows, `rocm engines install lemonade` may also list
 `https://api.github.com/repos/lemonade-sdk/llama.cpp/releases` (the 30 newest

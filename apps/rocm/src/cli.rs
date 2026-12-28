@@ -913,7 +913,7 @@ rocm logs --search error timeout")]
     /// The daemon runs enabled automation watchers, and only while at least one
     /// is enabled (all are off by default). While running it:
     ///   - executes the enabled watchers (update checks, driver-plan checks,
-    ///     artifact prefetch) on a 5s tick in a sandboxed subprocess
+    ///     artifact prefetch) on a 5s tick, inside the daemon process (no sandbox)
     ///   - health-checks and auto-recovers managed local model servers
     ///     (Lemonade, vLLM) when the `server-recover` watcher is enabled
     ///   - records GPU metrics roughly every 60s when the `gpu-metrics` or

@@ -84,10 +84,9 @@ the update.
 
 Pending and recent automation review requests appear in `rocm automations` and
 the TUI `/automations` view using plain action text such as `Restart a model
-server`, `Prepare a model file`, or `Show a driver plan`. Pending requests show
-the exact `/automations approve <id>` and `/automations reject <id>` controls.
-Raw backend action and restricted-tool names are kept out of this overview so
-the user-facing history stays readable.
+server`, `Prepare a model file`, or `Show a driver plan`. Raw backend action and
+restricted-tool names are kept out of this overview so the user-facing history
+stays readable.
 
 In `propose` mode, while a restart request for a managed server is still
 awaiting review, `server-recover` does not queue another one for that server.
