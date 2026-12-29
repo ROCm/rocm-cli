@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Steps for `model_serving.feature`.
+//! Steps for serving a model and listing the served model, shared across features.
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};

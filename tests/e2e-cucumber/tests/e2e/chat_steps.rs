@@ -3,9 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Steps for the chat scenarios: the service listing and chat requests through the
-//! API and the `rocm chat` CLI. The "a model is being served" and "the served model
-//! is listed" steps that `bench.feature`, `model_serving.feature` and
-//! `networking.feature` share live in `serving_steps.rs`.
+//! API and the `rocm chat` CLI.
 
 use cucumber::{given, then, when};
 use e2e_cucumber::mock_server::{

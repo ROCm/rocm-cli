@@ -42,8 +42,7 @@ use serde::Deserialize;
 use std::fmt::Write as _;
 
 // `format_structured_tool_call` lives in `rocm_argv.rs` and stays reachable here
-// as `freeform_planner::format_structured_tool_call` (read by `freeform_execution.rs`
-// and `providers.rs`'s tests).
+// as `freeform_planner::format_structured_tool_call`.
 pub(crate) use crate::rocm_argv::format_structured_tool_call;
 use crate::serve_engine_select::recipe_leading_engine;
 use crate::shell_quote::has_terminal_control_character;
