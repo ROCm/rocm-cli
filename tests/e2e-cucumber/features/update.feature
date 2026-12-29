@@ -48,7 +48,7 @@ Feature: Update report
     When the user requests updating a specific runtime without --apply or --dry-run
     Then the CLI refuses because --apply or --dry-run is required with --runtime or --activate
 
-  # --dry-run and --json are mutually exclusive: --json emits a single line of
+  # --dry-run and --json are mutually exclusive: --json emits only
   # machine-readable JSON, and --dry-run would print human-readable preview text
   # on top of it, corrupting the JSON contract. Pins the clap conflict instead of
   # one flag silently winning.

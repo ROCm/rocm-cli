@@ -532,15 +532,14 @@ fn refresh_published_anthropic_endpoints(records: &mut [ManagedServiceRecord]) {
 /// a bespoke projection: `rocm remote` deserializes them back into the same type
 /// on the other side of its control channel, so any field this dropped would be
 /// a field the remote orchestration could never see.
-pub(crate) fn render_services_json(paths: &AppPaths, all: bool) -> Result<String> {
-    let records = load_managed_services(paths)?
+pub(crate) fn listed_services_for_json(
+    paths: &AppPaths,
+    all: bool,
+) -> Result<Vec<ManagedServiceRecord>> {
+    Ok(load_managed_services(paths)?
         .into_iter()
         .filter(|record| all || managed_service_is_live(record))
-        .collect::<Vec<_>>();
-    let mut output = serde_json::to_string_pretty(&records)
-        .context("failed to serialize the managed service records as JSON")?;
-    output.push('\n');
-    Ok(output)
+        .collect())
 }
 
 pub(crate) fn render_service_logs_text(paths: &AppPaths, service_id: &str) -> Result<String> {
@@ -1060,10 +1059,19 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::cli_report::write_json;
     use crate::providers;
     use crate::service_control::run_internal_sandbox_tool;
     use crate::test_support::TestRoot;
     use crate::tests::test_paths;
+
+    /// What `rocm services list --json` writes to stdout, through the printer
+    /// the command uses.
+    fn render_services_json(paths: &AppPaths, all: bool) -> Result<String> {
+        let mut output = Vec::new();
+        write_json(&mut output, &listed_services_for_json(paths, all)?)?;
+        Ok(String::from_utf8(output)?)
+    }
 
     /// The lines of [`read_log_tail`], for the tests that only look at those.
     fn read_tail_lines(path: &Path, limit: usize, label: &str) -> Result<Vec<String>> {

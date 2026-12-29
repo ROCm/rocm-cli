@@ -87,7 +87,8 @@ async fn reports_feed_status(world: &mut E2eWorld) {
     }
 }
 
-// Covers the JSON envelope shape only (single line, `runtimes: []`).
+// Covers the JSON document shape only (the whole of stdout is one document,
+// `runtimes: []`).
 // Suppressing wheel-resolution progress output ahead of the JSON contract is
 // a separate concern with no managed runtimes here to trigger it — that's
 // covered by `render_update_json_installs_the_suppression_guard_around_resolution`
@@ -96,16 +97,17 @@ async fn reports_feed_status(world: &mut E2eWorld) {
 #[then("the machine-readable check reports no runtimes to update")]
 async fn json_reports_empty_runtimes(world: &mut E2eWorld) {
     let out = ok_output(world);
-    let mut lines = out.lines();
-    let line = lines
-        .next()
-        .unwrap_or_else(|| panic!("expected a line of JSON on stdout, got empty output"));
+    // Parsing all of stdout as one document is what shows the JSON does not
+    // share stdout with other output.
+    // And the document is indented over several lines, as every other `--json`
+    // command prints it (`rocm update --json` printed one compact line before);
+    // the exact bytes are pinned in `apps/rocm/tests/json_output.rs`.
     assert!(
-        lines.next().is_none(),
-        "expected exactly one stdout line (JSON must not share stdout with other output), got:\n{out}"
+        out.starts_with("{\n  \"runtimes\"") && out.lines().count() > 1,
+        "expected indented JSON over several lines, got:\n{out}"
     );
-    let doc: serde_json::Value = serde_json::from_str(line)
-        .unwrap_or_else(|e| panic!("stdout line is not valid JSON: {e}\nline: {line}"));
+    let doc: serde_json::Value = serde_json::from_str(&out)
+        .unwrap_or_else(|e| panic!("stdout is not exactly one JSON document: {e}\nstdout: {out}"));
     let runtimes = doc
         .get("runtimes")
         .and_then(serde_json::Value::as_array)

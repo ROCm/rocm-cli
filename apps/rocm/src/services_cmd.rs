@@ -17,6 +17,7 @@ use std::io;
 
 use crate::ServicesCommand;
 use crate::cli_audit::record_cli_audit_event;
+use crate::cli_report::print_json;
 use crate::service_control::run_internal_sandbox_tool;
 use crate::service_hints::{
     self, sandbox_tool_arg_from_service_tool, service_action_command, service_action_past_tense,
@@ -27,9 +28,9 @@ use crate::service_records::{
     prune_managed_service_records, remove_managed_service_record_with, service_prune_min_age_hours,
 };
 use crate::services_text::{
-    read_managed_service_manifest, render_service_action_result,
-    render_service_action_result_with_helper_note, render_service_logs_text, render_services_json,
-    render_services_text, service_stop_unconfirmed, validate_service_id,
+    listed_services_for_json, read_managed_service_manifest, render_service_action_result,
+    render_service_action_result_with_helper_note, render_service_logs_text, render_services_text,
+    service_stop_unconfirmed, validate_service_id,
 };
 
 pub(crate) fn services(command: Option<ServicesCommand>) -> Result<()> {
@@ -40,7 +41,7 @@ pub(crate) fn services(command: Option<ServicesCommand>) -> Result<()> {
     }) {
         ServicesCommand::List { all, json } => {
             if json {
-                print!("{}", render_services_json(&paths, all)?);
+                print_json(&listed_services_for_json(&paths, all)?)?;
             } else {
                 print!("{}", render_services_text(&paths, all)?);
             }

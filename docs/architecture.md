@@ -107,7 +107,7 @@ Look here before hand-rolling output or UI, and read a component's source file f
 
 CLI, in `apps/rocm`:
 
-- [cli_report.rs](../apps/rocm/src/cli_report.rs): `ActionReport` for the completion report, `write_marked_row` for a listing with a marker column, and `JsonOrText` for a `--json` flag.
+- [cli_report.rs](../apps/rocm/src/cli_report.rs): `ActionReport` for the completion report, `write_marked_row` for a listing with a marker column, and `JsonOrText` (or `print_json` / `write_json`, where the text form is built apart from the JSON value) for a `--json` flag.
 - [cli_progress.rs](../apps/rocm/src/cli_progress.rs): `Spinner` and `AnimatedSpinner` for progress on a terminal.
 
 Dashboard, in `crates/rocm-dash-tui/src/`:

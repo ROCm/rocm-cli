@@ -248,8 +248,8 @@ pub(crate) fn render_update_report(paths: &AppPaths) -> Result<String> {
 }
 
 /// Structured counterpart to [`render_update_report`], for `rocm update --json`.
-/// Consumed by the dash TUI's background update-check job (parsed off a
-/// single compact JSON line captured from the job's stdout), so field names
+/// Consumed by the dash TUI's background update-check job (parsed off the
+/// JSON document captured from the job's stdout), so field names
 /// are a stable-ish contract — extend, don't rename, without checking callers.
 ///
 /// Three outcomes a consumer must handle: `runtimes: []` (nothing managed),
@@ -285,7 +285,7 @@ pub(crate) fn render_update_json(
     // Resolving a wheel-format manifest's latest version can fall through to
     // Python resolution/bootstrap, which otherwise prints progress lines (and
     // an installer's raw stdout) ahead of the JSON below, breaking the
-    // documented single-line contract on `UpdateJson`.
+    // documented contract on `UpdateJson` that stdout carries the JSON alone.
     let _quiet = SuppressProgressOutput::new();
     let manifests = load_runtime_manifests(paths)?;
     let mut runtimes = Vec::with_capacity(manifests.len());
