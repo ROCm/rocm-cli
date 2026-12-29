@@ -344,16 +344,18 @@ pub(crate) fn apply_runtime_uninstall(
         install_root_decision,
         lemonade_install_inside: _,
         holds_lemonade_tree,
-        comfyui_inside,
+        comfyui_inside: _,
     } = plan;
 
     let mut removed_install_root = None;
+    let mut comfyui_removed = None;
     if install_root_decision.should_remove() && manifest.install_root.exists() {
-        // The plan may be minutes old (the confirmation prompt): a ComfyUI
-        // started from the folder since then is checked for again.
-        if comfyui_inside.is_some()
-            && let Some(now) = comfyui::installed_inside(paths, &manifest)?
-        {
+        // The plan may be minutes old (the confirmation prompt) and may have
+        // found no ComfyUI: what the folder holds and runs now is looked at
+        // again, whatever the plan said, right before it is deleted. What
+        // is reported as removed is what this found.
+        comfyui_removed = comfyui::installed_inside(paths, &manifest)?;
+        if let Some(now) = comfyui_removed.as_ref() {
             now.refuse_while_running()?;
         }
         fs::remove_dir_all(&manifest.install_root).with_context(|| {
@@ -400,8 +402,8 @@ pub(crate) fn apply_runtime_uninstall(
         removed_install_root
             .as_deref()
             .map_or_else(comfyui::Removal::default, |removed| {
-                comfyui::forget_after_removal(paths, comfyui_inside.as_ref(), removed)
-                    .unless_unreadable_without_comfyui(comfyui_inside.is_some())
+                comfyui::forget_after_removal(paths, comfyui_removed.as_ref(), removed)
+                    .unless_unreadable_without_comfyui(comfyui_removed.is_some())
             });
 
     Ok(RuntimeUninstallResult {
@@ -623,6 +625,9 @@ mod tests {
         Ok(())
     }
 
+    /// `comfyui::source_swap::PRESERVED_SOURCE_ENTRIES` as the plan prints it,
+    /// kept as text so the tests assert the exact line; that list is the owner,
+    /// and a change to it fails the tests that use this.
     const COMFYUI_USER_DATA: &str =
         "models, user, output, input, custom_nodes, datasets, extra_model_paths.yaml";
 
@@ -818,6 +823,103 @@ mod tests {
         assert!(
             format!("{error:#}").contains("changed while waiting for confirmation"),
             "{error:#}"
+        );
+
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// A run record that cannot be parsed names no process, so whether a ComfyUI
+    /// runs from the folder is unknown, and the removal would delete its code and
+    /// the user's data under it. The uninstall refuses, as for a running
+    /// ComfyUI, and names the command that moves the record aside. A runtime
+    /// that holds no ComfyUI is not held up by it.
+    #[test]
+    fn runtime_uninstall_refuses_when_the_run_record_cannot_be_parsed() -> Result<()> {
+        let (root, paths) = test_paths("runtime-uninstall-comfyui-unknown-run");
+        let held = pip_runtime(&paths, "release-pip-gfx1151-7-14-1")?;
+        let bare = write_test_pip_runtime(
+            &paths,
+            "release-pip-gfx1151-7-13-0",
+            "therock-release:gfx1151",
+            "7.13.0",
+            10,
+        )?;
+        let source = comfyui::plant_for_test(&paths, &held, comfyui::PlantedRun::Running)?;
+        let (manifest_record, run_record) = comfyui_records(&paths);
+        fs::write(&run_record, b"{ not json at all")?;
+        let mut config = RocmCliConfig::default();
+
+        for error in [
+            plan_runtime_uninstall(&paths, &config, &held.runtime_key).unwrap_err(),
+            uninstall_runtime(&paths, &mut config, &held.runtime_key).unwrap_err(),
+        ] {
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("whether that ComfyUI is running is unknown")
+                    && message.contains("run `rocm comfyui stop`")
+                    && message.ends_with("then try again. Nothing was changed."),
+                "{message}"
+            );
+        }
+        assert!(held.install_root.is_dir());
+        assert!(source.join("models").join("mine.txt").is_file());
+        assert!(manifest_record.is_file() && run_record.is_file());
+
+        // A runtime without a ComfyUI is not held up by the record.
+        uninstall_runtime(&paths, &mut config, &bare.runtime_key)?;
+        assert!(!bare.install_root.exists());
+
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// The check runs again when the plan is applied, whatever the plan found: a
+    /// ComfyUI installed and started in the folder after a plan that saw none is
+    /// still refused, and one that is installed but not running is named in what
+    /// the removal reports.
+    #[test]
+    fn apply_checks_the_folder_again_when_the_plan_saw_no_comfyui() -> Result<()> {
+        let (root, paths) = test_paths("runtime-uninstall-comfyui-after-plan");
+        let held = pip_runtime(&paths, "release-pip-gfx1151-7-14-1")?;
+        let mut config = RocmCliConfig::default();
+
+        let plan = plan_runtime_uninstall(&paths, &config, &held.runtime_key)?;
+        assert!(plan.comfyui_inside.is_none());
+        let source = comfyui::plant_for_test(&paths, &held, comfyui::PlantedRun::Running)?;
+
+        let error = apply_runtime_uninstall(&paths, &mut config, plan).unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains(&format!("ComfyUI is running from {}", source.display())),
+            "{error:#}"
+        );
+        assert!(held.install_root.is_dir());
+        assert!(source.join("models").join("mine.txt").is_file());
+        assert!(runtime_manifest_path(&paths, &held.runtime_key).is_file());
+
+        // The ComfyUI has exited by the time an old plan is applied: the
+        // removal goes through and reports the ComfyUI it found.
+        let (manifest_record, run_record) = comfyui_records(&paths);
+        fs::remove_file(&run_record)?;
+        let plan = plan_runtime_uninstall(&paths, &config, &held.runtime_key)?;
+        assert!(plan.comfyui_inside.is_some());
+        let stale = RuntimeUninstallPlan {
+            comfyui_inside: None,
+            ..plan
+        };
+        let removed = apply_runtime_uninstall(&paths, &mut config, stale)?;
+
+        assert!(!held.install_root.exists());
+        assert!(!manifest_record.exists());
+        assert!(
+            removed
+                .comfyui
+                .report_lines()
+                .iter()
+                .any(|line| line.contains("was inside this runtime and was removed with it")),
+            "{:?}",
+            removed.comfyui.report_lines()
         );
 
         let _ = fs::remove_dir_all(root);

@@ -118,8 +118,11 @@ imported runtime is never removed, and neither is the ComfyUI in it.
   removed, and the result says they were. `--dry-run` shows the same plan.
 - **Refused while running.** The uninstall, a dry run included, is refused while
   the ComfyUI that `rocm comfyui start` launched is running or still starting
-  from that runtime; stop it with `rocm comfyui stop` first. It is checked again
-  right before the folder is removed. `rocm storage remove-old-installs` leaves such a runtime in
+  from that runtime; stop it with `rocm comfyui stop` first. It is refused the
+  same way when the saved record of the ComfyUI that was started cannot be
+  parsed, because whether it runs is then unknown; `rocm comfyui stop` moves that
+  record aside. This is checked again, whatever it found before, right before the
+  folder is removed. `rocm storage remove-old-installs` leaves such a runtime in
   place and says why.
 - **Records.** Once the folder is gone, ROCm CLI removes its records of that
   ComfyUI (the install record and the saved record of the ComfyUI it started),

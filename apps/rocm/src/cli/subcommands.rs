@@ -292,7 +292,8 @@ undo more than one activation."
     /// ComfyUI installs into the runtime's own folder, so removing a runtime
     /// that holds one also removes ComfyUI and the models, workflows and
     /// outputs in it. The plan names them first. A ComfyUI running from the
-    /// runtime stops the uninstall until `rocm comfyui stop` has stopped it.
+    /// runtime, or whose saved run record cannot be parsed, stops the uninstall
+    /// until `rocm comfyui stop` has dealt with it.
     #[command(alias = "remove")]
     Uninstall {
         /// Runtime key or friendly runtime selector.
@@ -349,6 +350,11 @@ pub(crate) enum StorageCommand {
         json: bool,
     },
     /// Remove older ROCm installs, keeping the most recent ones.
+    ///
+    /// A ComfyUI installed inside an old install is removed with it, along with
+    /// the models, workflows and outputs in it; the plan names it. An install
+    /// whose ComfyUI is running, or whose saved run record cannot be parsed, is
+    /// left in place until `rocm comfyui stop` has dealt with it.
     #[command(name = "remove-old-installs", alias = "remove-old-runtimes")]
     RemoveOldInstalls {
         /// How many recent installs to keep for each channel, format, GPU

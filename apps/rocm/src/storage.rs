@@ -884,11 +884,20 @@ pub(crate) fn build_prune_plan(
             }
         }
 
-        // A record that cannot be read leaves the ComfyUI unnamed here; the
-        // removal itself looks again and refuses what it cannot tell.
-        let comfyui = crate::comfyui::installed_inside(paths, manifest)
-            .ok()
-            .flatten();
+        // A run record that cannot be read leaves unknown whether the ComfyUI in
+        // the folder runs, and the removal refuses what it cannot tell, so the
+        // install is left out of the plan with the reason instead of failing
+        // the removal that follows the confirmation.
+        let comfyui = match crate::comfyui::installed_inside(paths, manifest) {
+            Ok(comfyui) => comfyui,
+            Err(error) => {
+                plan.skipped.push(format!(
+                    "{runtime_key}: cannot tell whether the ComfyUI in it is running ({error:#}), \
+                     so it is left in place"
+                ));
+                continue;
+            }
+        };
         if let Some(note) = comfyui
             .as_ref()
             .and_then(crate::comfyui::InstalledInside::running_note)
@@ -1892,6 +1901,54 @@ mod tests {
         assert!(
             format!("{error:#}").contains("`rocm comfyui stop`"),
             "{error:#}"
+        );
+        assert!(old.install_root.is_dir());
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// A run record that cannot be parsed, or read at all, leaves unknown
+    /// whether the ComfyUI in an old install runs, and removing the install
+    /// deletes its data, so the install is left out of the plan with the reason
+    /// rather than listed, and rather than failing the removal after the
+    /// confirmation.
+    #[test]
+    fn prune_leaves_an_old_install_whose_comfyui_run_record_cannot_be_told() -> Result<()> {
+        let (root, paths) = test_paths("prune-comfyui-unknown-run");
+        let old = install_fixture(&paths, manifest("old", "gfx110X-all", "7.10.0", 10), 2048)?;
+        install_fixture(&paths, manifest("newer", "gfx110X-all", "7.11.0", 20), 1024)?;
+        crate::comfyui::plant_for_test(&paths, &old, crate::comfyui::PlantedRun::Running)?;
+        let run_record = paths
+            .data_dir
+            .join("apps")
+            .join("comfyui")
+            .join("state")
+            .join("running.json");
+
+        // Cannot be parsed.
+        std::fs::write(&run_record, b"{ not json at all")?;
+        let plan = build_prune_plan(&paths, &RocmCliConfig::default(), 1)?;
+        assert!(plan.remove.is_empty(), "{:?}", plan.remove);
+        assert!(
+            plan.skipped.iter().any(|line| line.starts_with("old: ")
+                && line.contains("whether that ComfyUI is running is unknown")
+                && line.contains("run `rocm comfyui stop`")
+                && line.ends_with("the install is left in place until then")),
+            "{:?}",
+            plan.skipped
+        );
+
+        // Cannot be read: a folder where the file should be.
+        std::fs::remove_file(&run_record)?;
+        std::fs::create_dir(&run_record)?;
+        let plan = build_prune_plan(&paths, &RocmCliConfig::default(), 1)?;
+        assert!(plan.remove.is_empty(), "{:?}", plan.remove);
+        assert!(
+            plan.skipped.iter().any(|line| line.starts_with("old: ")
+                && line.contains("cannot tell whether the ComfyUI in it is running")
+                && line.ends_with("so it is left in place")),
+            "{:?}",
+            plan.skipped
         );
         assert!(old.install_root.is_dir());
         let _ = std::fs::remove_dir_all(root);

@@ -20,7 +20,7 @@ use super::process::{evaluate_running_state, running_advice};
 use super::source_swap::preserved_entries_present;
 use super::{
     ComfyUiManifest, ComfyUiRunState, ComfyUiState, SavedRunState, manifest_path, read_saved_state,
-    runtime_app_root, source_path_from_app_root, state_path,
+    runtime_app_root, source_path_from_app_root, state_path, unreadable_next_step,
 };
 use crate::therock;
 
@@ -34,6 +34,9 @@ pub(crate) struct InstalledInside {
     user_data: Vec<&'static str>,
     /// A ComfyUI rocm-cli started that still runs from this folder.
     running: Option<ComfyUiState>,
+    /// Why whether a ComfyUI runs from this folder is unknown: rocm-cli's record
+    /// of the one it started cannot be parsed, so no process can be ruled out.
+    run_unknown: Option<String>,
 }
 
 impl InstalledInside {
@@ -58,13 +61,15 @@ impl InstalledInside {
         lines
     }
 
-    /// What to do about the ComfyUI [`installed_inside`] found running, or `None`
-    /// when none runs: it keeps writing into the folder the removal deletes, and
-    /// its code goes with it.
+    /// What to do about the ComfyUI [`installed_inside`] found running, or about
+    /// not being able to tell whether one runs, or `None` when none does: a
+    /// running one keeps writing into the folder the removal deletes, and its
+    /// code goes with it.
     pub(crate) fn running_note(&self) -> Option<String> {
-        self.running
-            .as_ref()
-            .map(|state| running_advice(&state.source_path, state))
+        if let Some(state) = self.running.as_ref() {
+            return Some(running_advice(&state.source_path, state));
+        }
+        self.run_unknown.clone()
     }
 
     /// Refuses while [`Self::running_note`] has something to say.
@@ -80,12 +85,14 @@ impl InstalledInside {
 ///
 /// Found by what is on disk, not only by the install record: an install that
 /// stopped before it saved one still leaves a folder that the uninstall deletes.
-/// A record that cannot be parsed does not stop the lookup, and so does not stop
-/// the uninstall, which is how a broken ComfyUI gets cleaned up. A run record
-/// that cannot be read at all is an error, as it is for a reinstall
-/// (`running_from`), because whether ComfyUI runs is then unknown; it is one only
-/// for a runtime that holds a ComfyUI, so it does not block the removal of the
-/// others.
+/// An install record that cannot be parsed does not stop the lookup, and so does
+/// not stop the uninstall, which is how a broken ComfyUI gets cleaned up. The
+/// run record is different: whether ComfyUI runs is unknown while it cannot be
+/// read, and the removal deletes the user's data too, so a runtime that holds a
+/// ComfyUI is refused (`running_note`) over a run record that cannot be parsed,
+/// and the lookup is an error when it cannot be read at all. Neither blocks the
+/// removal of a runtime that holds none. `rocm comfyui stop` moves an
+/// unparseable run record aside, which is the way out.
 pub(crate) fn installed_inside(
     paths: &AppPaths,
     runtime: &therock::InstalledRuntimeManifest,
@@ -98,12 +105,21 @@ pub(crate) fn installed_inside(
         .filter(|source| points_inside(source, &runtime.install_root))
         .unwrap_or_else(|| source_path_from_app_root(&app_folder));
     let on_disk = app_folder.exists() || source_path.exists();
+    let mut run_unknown = None;
     let running = match read_saved_state(paths) {
         Ok(SavedRunState::Saved(state))
             if points_inside(&state.source_path, &runtime.install_root)
                 && evaluate_running_state(&state).state != ComfyUiRunState::Stopped =>
         {
             Some(state)
+        }
+        Ok(SavedRunState::Unreadable(unreadable)) if on_disk => {
+            run_unknown = Some(format!(
+                "{}; {}",
+                unreadable.note(),
+                unreadable_next_step(&unreadable.path, None)
+            ));
+            None
         }
         Ok(_) => None,
         Err(error) if on_disk => return Err(error),
@@ -117,6 +133,7 @@ pub(crate) fn installed_inside(
         source_path,
         user_data,
         running,
+        run_unknown,
     }))
 }
 

@@ -1715,10 +1715,11 @@ confirmation is declined. `--dry-run` prints the plan and
 exits without prompting or making changes.
 
 `rocm comfyui install` puts ComfyUI inside the runtime's own folder, so
-`runtimes uninstall` removes ComfyUI, and the models, workflows and outputs in
-it, along with the runtime. The plan names them before you confirm. A ComfyUI
-that is running from the runtime stops the uninstall until `rocm comfyui stop`
-has stopped it. For an external or imported runtime, whose folder is never
+`runtimes uninstall` removes ComfyUI, and your models, workflows, outputs,
+uploads, custom nodes and datasets in it, along with the runtime. The plan names
+them before you confirm. A ComfyUI that is running from the runtime, or whose
+saved run record cannot be parsed, stops the uninstall until `rocm comfyui stop`
+has dealt with it. For an external or imported runtime, whose folder is never
 removed, ComfyUI stays.
 
 `import` registers a runtime from a runtime manifest file, the JSON record
