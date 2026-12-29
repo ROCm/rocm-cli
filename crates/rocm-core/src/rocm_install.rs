@@ -5,7 +5,10 @@
 //! Unmanaged ("legacy") ROCm install discovery.
 //!
 //! `LegacyRocmSummary`, the `discover_rocm_installs*` resolver family, the
-//! Linux-siblings/Windows-children layout search, and version ranking.
+//! Linux-siblings/Windows-children layout search, and version ranking. It also
+//! holds the helpers that read a ROCm version string (`rocm_release_triple`,
+//! `rocm_series`, `rocm_sdk_series_matches`), which the managed-SDK and vLLM
+//! torch-stack code share with it.
 
 use crate::distro_sdk::{DistroSdk, detect_distro_sdk};
 use crate::runtime_is_windows;
@@ -340,12 +343,33 @@ pub fn rocm_release_triple(version: &str) -> Option<(u64, u64, u64)> {
     let mut parts = version.trim().split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
-    let patch: String = parts
-        .next()?
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    Some((major, minor, patch.parse().ok()?))
+    Some((major, minor, leading_number(parts.next()?)?))
+}
+
+/// The `(major, minor)` of a ROCm version string, ignoring patch and any
+/// dev/pre-release suffix.
+pub fn rocm_series(version: &str) -> Option<(u64, u64)> {
+    let mut parts = version.trim().split('.');
+    let major = parts.next()?.parse().ok()?;
+    Some((major, leading_number(parts.next()?)?))
+}
+
+/// The number a version component starts with, ignoring what follows it
+/// (`0a20260423` is `0`); `None` when it does not start with a digit.
+fn leading_number(component: &str) -> Option<u64> {
+    let digits: String = component.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// Whether `recorded` and `table_key` name the same ROCm `major.minor` line,
+/// ignoring patch and any dev/pre-release suffix.
+///
+/// The line, not the exact release, is what a per-line table row covers: AMD
+/// rotates the patch and the dev tag within a line, so a row keyed to an exact
+/// string would silently stop matching, while a major-only row would serve one
+/// line's wheels to another.
+pub fn rocm_sdk_series_matches(recorded: &str, table_key: &str) -> bool {
+    rocm_series(recorded).is_some_and(|version| Some(version) == rocm_series(table_key))
 }
 
 pub fn detect_legacy_rocm_summary() -> LegacyRocmSummary {
@@ -690,6 +714,24 @@ mod tests {
         assert_eq!(bare_version("6."), None);
         assert_eq!(bare_version(".4"), None);
         assert_eq!(bare_version(""), None);
+    }
+
+    /// The line is `major.minor` whatever follows: a patch, or a dev or
+    /// pre-release suffix on either number, never separates two spellings of it.
+    #[test]
+    fn the_series_is_the_major_minor_line_and_ignores_the_rest() {
+        assert_eq!(rocm_series("10.1.0"), Some((10, 1)));
+        assert_eq!(rocm_series("10.1.0a20260928"), Some((10, 1)));
+        assert_eq!(rocm_series("10.1"), Some((10, 1)));
+        assert_eq!(rocm_series("10.2a20261022"), Some((10, 2)));
+        assert_eq!(rocm_series(" 7.2.3\n"), Some((7, 2)));
+        assert_eq!(rocm_series("10"), None);
+        assert_eq!(rocm_series("rocm"), None);
+        assert!(rocm_sdk_series_matches("10.1.0a20260822", "10.1.0"));
+        assert!(rocm_sdk_series_matches("10.1.7", "10.1.0"));
+        assert!(!rocm_sdk_series_matches("10.2.0", "10.1.0"));
+        assert!(!rocm_sdk_series_matches("11.1.0", "10.1.0"));
+        assert!(!rocm_sdk_series_matches("garbage", "garbage"));
     }
 
     #[test]

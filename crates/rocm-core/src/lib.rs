@@ -85,6 +85,7 @@ pub mod service_record;
 mod sigpipe;
 pub mod step_progress;
 pub mod terminal;
+pub mod torch_stack;
 pub mod user_path;
 
 #[cfg(any(test, feature = "test-support"))]

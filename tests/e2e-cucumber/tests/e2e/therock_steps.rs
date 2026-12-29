@@ -75,15 +75,15 @@ const NEWER_NEXT_TORCH_VERSION: &str = "2.13.0+rocm10.1.0";
 const NEWER_NEXT_TORCHVISION_VERSION: &str = "0.28.0+rocm10.1.0";
 /// Published for `NEWER_NEXT_ROCM_VERSION` after `NEWER_NEXT_TORCH_VERSION`, with
 /// no torchvision built for it. Left to `uv`, the SDK takes this one and the
-/// pair cannot register `torchvision::nms`; the vLLM discover row's series
-/// (torch 2.13, torchvision 0.28) is what keeps it off.
+/// pair cannot register `torchvision::nms`; the series in `rocm-core`'s torch
+/// stack table (torch 2.13, torchvision 0.28) is what keeps it off.
 const NEWER_NEXT_UNPAIRED_TORCH_VERSION: &str = "2.14.0+rocm10.1.0";
 /// The newer build's torchaudio, shaped like the live `whl-next` index's
 /// `+rocm10.1.0` builds: an original release (CPU-only on the live index), the
 /// hardware-verified rebuild, and a newer rebuild sharing the same label. The
-/// verified one is the release `rocm_engine_vllm::verified_torchaudio_release`
-/// records for ROCm 10.1 (the vLLM ROCm 10.x discover-build table's exact
-/// torchaudio pin); this fixture has to change with it.
+/// verified one is the release `rocm_core::torch_stack::verified_torchaudio_release`
+/// records for ROCm 10.1 (the torch stack table's exact torchaudio pin); this
+/// fixture has to change with it.
 const NEWER_NEXT_TORCHAUDIO_ORIGINAL_VERSION: &str = "2.11.0+rocm10.1.0";
 const NEWER_NEXT_TORCHAUDIO_VERIFIED_VERSION: &str = "2.11.0.2+rocm10.1.0";
 const NEWER_NEXT_TORCHAUDIO_NEWEST_VERSION: &str = "2.11.0.3+rocm10.1.0";

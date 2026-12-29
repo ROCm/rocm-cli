@@ -594,10 +594,10 @@ const fn therock_sdk_extras(include_devel: bool) -> &'static str {
 /// torch and torchvision carry no exact version on purpose: choosing those
 /// versions is what the resolve is for, and their published metadata depends on
 /// the exact `rocm` build, so the `rocm` pin carries them to the matching
-/// `+rocm<build>`. A line with a vLLM discover row additionally bounds both to
-/// that row's series (`torch==2.13.*`), the pairing the discover table records.
-/// Only a row whose own comments cite hardware evidence (10.1) carries that
-/// guarantee; the 10.0 row's pairing is unverified there.
+/// `+rocm<build>`. A line with a row in [`rocm_core::torch_stack::TORCH_STACK_TABLE`]
+/// additionally bounds both to that row's series (`torch==2.13.*`). Only a row
+/// whose own comments cite hardware evidence (10.1) carries that guarantee; the
+/// 10.0 row's pairing is unverified there.
 /// torchaudio's metadata names no `rocm` build, so left unversioned it resolves
 /// to the newest build on the index — which is a different ROCm build for every
 /// pin but the newest — and the caller pins it to `torchaudio_version`, already
@@ -618,10 +618,11 @@ pub(super) fn published_pip_requirements(
     // Left to `uv`, torch resolves to the newest build on the index while
     // torchvision's metadata names no exact torch, so the pair can be one whose
     // torchvision cannot load (`operator torchvision::nms does not exist`). The
-    // vLLM discover table already records which series pair for this line; pin
-    // to it so the SDK and the engine install settle on the same torch.
+    // torch stack table records which series pair for this line, and the vLLM
+    // engine reads the same table; pin to it so the SDK and the engine install
+    // settle on the same torch.
     let (torch_series, torchvision_series) =
-        match rocm_engine_vllm::verified_torch_stack_series(rocm_version) {
+        match rocm_core::torch_stack::verified_torch_stack_series(rocm_version) {
             Some((torch, torchvision)) => (format!("=={torch}.*"), format!("=={torchvision}.*")),
             None => (String::new(), String::new()),
         };
@@ -1012,7 +1013,7 @@ fn resolve_pip_runtime_from_index(
             let pin = torchaudio_pin(
                 &torchaudio_versions,
                 &rocm_version,
-                rocm_engine_vllm::verified_torchaudio_release(&rocm_version),
+                rocm_core::torch_stack::verified_torchaudio_release(&rocm_version),
                 index_url,
             )?;
             let requirements = published_pip_requirements(
@@ -1975,11 +1976,11 @@ mod tests {
     /// Regression: with torch unconstrained, `uv` took the newest torch on the
     /// index (2.14.0) next to torchvision 0.28.0, whose metadata accepts any
     /// torch. That pair cannot register `torchvision::nms`, so every vLLM serve
-    /// on the runtime failed at import. The vLLM discover table pairs torch 2.13
+    /// on the runtime failed at import. The torch stack table pairs torch 2.13
     /// with torchvision 0.28 for ROCm 10.1; the SDK has to ask for that pair, and
     /// a line with no row stays unconstrained.
     #[test]
-    fn version_resolution_pins_the_torch_pair_the_discover_table_verified() {
+    fn version_resolution_pins_the_torch_pair_the_torch_stack_table_records() {
         let rocm_10_1 =
             published_pip_requirements("10.1.0", "2.11.0.2+rocm10.1.0", "gfx942", false);
         assert_eq!(rocm_10_1[1], "torch[device-gfx942]==2.13.*");
@@ -1993,6 +1994,10 @@ mod tests {
             false,
         );
         assert_eq!(nightly[1], "torch[device-gfx942]==2.13.*");
+
+        let ten_zero = published_pip_requirements("10.0.0", "2.11.0+rocm10.0.0", "gfx942", false);
+        assert_eq!(ten_zero[1], "torch[device-gfx942]==2.12.*");
+        assert_eq!(ten_zero[2], "torchvision[device-gfx942]==0.27.*");
 
         let ten_two = published_pip_requirements("10.2.0", "2.11.0.3", "gfx942", false);
         assert_eq!(ten_two[1], "torch[device-gfx942]==2.14.*");

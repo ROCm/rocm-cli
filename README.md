@@ -1444,7 +1444,8 @@ ROCm build. It picks the build in this order:
 
 - When a torchaudio release has been verified on hardware for the requested
   ROCm line, it pins that build. This is the exact torchaudio the vLLM ROCm 10.x
-  install pins for that line, where it pins one instead of a series.
+  install pins for that line, where the line's pins record one instead of a
+  series.
 - Otherwise, or when that build isn't published for the requested ROCm version
   on this Python and platform, it pins the newest build published for that ROCm
   version.
