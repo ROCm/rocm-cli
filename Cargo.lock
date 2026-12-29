@@ -3799,7 +3799,6 @@ version = "0.1.0"
 dependencies = [
  "adlx",
  "bollard",
- "chrono",
  "csv",
  "reqwest",
  "rocm-core",
@@ -3834,8 +3833,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
- "clap",
- "color-eyre",
  "futures",
  "libc",
  "rocm-core",
@@ -3845,7 +3842,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "tokio-util",
  "tracing",
  "tracing-subscriber",
 ]
@@ -3857,7 +3853,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
- "clap",
  "color-eyre",
  "crossterm",
  "futures",
@@ -3875,7 +3870,6 @@ dependencies = [
  "shlex",
  "thiserror 2.0.21",
  "tokio",
- "tokio-util",
  "toml",
  "tracing",
  "tracing-subscriber",

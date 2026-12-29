@@ -9861,7 +9861,6 @@ The following component(s) are licensed under MIT License:
   - tracing-error 0.2.1 <https://github.com/tokio-rs/tracing>
   - tracing-futures 0.2.5 <https://github.com/tokio-rs/tracing>
   - tracing-log 0.2.0 <https://github.com/tokio-rs/tracing>
-  - tracing-serde 0.2.0 <https://github.com/tokio-rs/tracing>
   - tracing-subscriber 0.3.24 <https://github.com/tokio-rs/tracing>
   - tracing 0.1.45 <https://github.com/tokio-rs/tracing>
 
