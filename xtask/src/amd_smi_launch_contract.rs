@@ -149,6 +149,29 @@ mod tests {
     /// name.
     const PREFLIGHT: &str = "amd_smi_preflight_passes";
 
+    /// The collector's public detection entry points
+    /// (`detect_with_binary` and the test-only variant that skips the device
+    /// pre-flight), each of which hands [`PREFLIGHT`] to `detect_gated`.
+    const COLLECTOR_ENTRY_POINTS: usize = 2;
+
+    /// How many times `path` appears as a whole path in `text`'s production
+    /// code: comments are ignored, and so is everything from the first
+    /// `#[cfg(test)]` line on (the test module sits at the end of the file).
+    fn production_uses(text: &str, path: &str) -> usize {
+        text.lines()
+            .take_while(|line| line.trim() != "#[cfg(test)]")
+            .map(strip_comment)
+            .map(|code| {
+                code.match_indices(path)
+                    .filter(|(at, _)| {
+                        !code[at + path.len()..]
+                            .starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                    })
+                    .count()
+            })
+            .sum()
+    }
+
     /// This file, which the scan must skip.
     ///
     /// Not an exemption like [`ALLOWED_CALLERS`]: this file spawns nothing. Its
@@ -232,22 +255,21 @@ mod tests {
             "`{PREFLIGHT}` is no longer defined in crates/rocm-core/src/amd_smi.rs; update \
              ALLOWED_CALLERS and PREFLIGHT to the function that now states the rule"
         );
-        // Code only: the collector's docs quote the name, so a bare substring
-        // would stay green after the real use was removed. The use is a path
-        // handed on as a function (`spawn_blocking(rocm_core::..)`), not a
-        // call with `(`, so what follows the name must not extend it.
+        // Production code only: the collector's docs quote the name, and so
+        // does its own `#[cfg(test)]` module (which compares detection against
+        // the function), so a bare substring or a whole-file scan stays green
+        // after the real uses are removed. The use is a path handed on as a
+        // function (`spawn_blocking(rocm_core::..)`), not a call with `(`, so
+        // what follows the name must not extend it. The collector has two
+        // public detection entry points and each must pass it.
         let called = format!("rocm_core::{PREFLIGHT}");
         let collector = read("crates/rocm-dash-collectors/src/amd_smi.rs");
+        let uses = production_uses(&collector, &called);
         assert!(
-            collector.lines().any(|line| {
-                let code = strip_comment(line);
-                code.match_indices(&called).any(|(at, _)| {
-                    !code[at + called.len()..]
-                        .starts_with(|c: char| c.is_alphanumeric() || c == '_')
-                })
-            }),
-            "the dashboard collector no longer calls `{called}`, so its `amd-smi` launch is \
-             not behind the pre-flight"
+            uses >= COLLECTOR_ENTRY_POINTS,
+            "the dashboard collector uses `{called}` in {uses} place(s) outside comments and \
+             its test module, but its {COLLECTOR_ENTRY_POINTS} detection entry points must \
+             each pass it, or an `amd-smi` launch is not behind the pre-flight"
         );
         for (file, reason) in ALLOWED_CALLERS {
             if *file == "crates/rocm-core/src/amd_smi.rs" || *file == "apps/rocm/src/dash.rs" {
@@ -257,6 +279,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn production_uses_ignores_comments_and_the_test_module() {
+        let path = "rocm_core::amd_smi_preflight_passes";
+        let source = "\
+/// Docs quote `rocm_core::amd_smi_preflight_passes`.
+fn detect() { run(rocm_core::amd_smi_preflight_passes); } // rocm_core::amd_smi_preflight_passes
+fn other() { run(rocm_core::amd_smi_preflight_passes_extended); }
+#[cfg(test)]
+mod tests {
+    fn t() { spawn_blocking(rocm_core::amd_smi_preflight_passes); }
+}
+";
+        assert_eq!(production_uses(source, path), 1);
+        let stopped_using_it = source.replace(
+            "fn detect() { run(rocm_core::amd_smi_preflight_passes); }",
+            "",
+        );
+        assert_eq!(
+            production_uses(&stopped_using_it, path),
+            0,
+            "a reference left in the test module must not stand in for a production use"
+        );
     }
 
     #[test]

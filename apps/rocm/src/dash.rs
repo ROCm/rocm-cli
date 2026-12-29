@@ -1718,6 +1718,16 @@ mod tests {
     }
 
     #[test]
+    fn runner_options_takes_the_wsl_warning_verdict_from_rocm_core() {
+        let p = paths();
+        let opts = runner_options(&cfg(), &p, false);
+        assert_eq!(
+            opts.amd_smi_wsl_gpu_reachable,
+            rocm_core::wsl_gpu_reachable()
+        );
+    }
+
+    #[test]
     fn runner_options_derives_default_bench_csv_from_current_paths() {
         let p = paths();
         let opts = runner_options(&cfg(), &p, false);
