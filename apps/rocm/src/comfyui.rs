@@ -37,6 +37,8 @@ pub(crate) use runtime_removal::{
 };
 #[cfg(test)]
 pub(crate) use runtime_removal::{PlantedRun, plant_for_test};
+#[cfg(test)]
+pub(crate) use source_swap::PRESERVED_SOURCE_ENTRIES;
 
 const APP_ID: &str = "comfyui";
 const APP_NAME: &str = "ComfyUI";

@@ -19,8 +19,9 @@ use serde::de::DeserializeOwned;
 use super::process::{evaluate_running_state, running_advice};
 use super::source_swap::preserved_entries_present;
 use super::{
-    ComfyUiManifest, ComfyUiRunState, ComfyUiState, SavedRunState, manifest_path, read_saved_state,
-    runtime_app_root, source_path_from_app_root, state_path, unreadable_next_step,
+    ComfyUiManifest, ComfyUiRunState, ComfyUiState, DefaultAddressCheck, SavedRunState,
+    check_default_address, manifest_path, read_saved_state, runtime_app_root,
+    source_path_from_app_root, state_path, unreadable_next_step,
 };
 use crate::therock;
 
@@ -92,10 +93,22 @@ impl InstalledInside {
 /// ComfyUI is refused (`running_note`) over a run record that cannot be parsed,
 /// and the lookup is an error when it cannot be read at all. Neither blocks the
 /// removal of a runtime that holds none. `rocm comfyui stop` moves an
-/// unparseable run record aside, which is the way out.
+/// unparseable run record aside, which is the way out, unless something answers
+/// on ComfyUI's default address: then `stop` keeps the record, so the refusal
+/// says to stop what answers there first, as `status` and `stop` do.
 pub(crate) fn installed_inside(
     paths: &AppPaths,
     runtime: &therock::InstalledRuntimeManifest,
+) -> Result<Option<InstalledInside>> {
+    installed_inside_with(paths, runtime, check_default_address)
+}
+
+/// [`installed_inside`] with the check of the default address given, which is
+/// only made when the run record cannot be parsed.
+fn installed_inside_with(
+    paths: &AppPaths,
+    runtime: &therock::InstalledRuntimeManifest,
+    check_default_address: impl FnOnce() -> DefaultAddressCheck,
 ) -> Result<Option<InstalledInside>> {
     let app_folder = runtime_app_root(runtime);
     let source_path = read_record::<ComfyUiManifest>(&manifest_path(paths))
@@ -114,10 +127,11 @@ pub(crate) fn installed_inside(
             Some(state)
         }
         Ok(SavedRunState::Unreadable(unreadable)) if on_disk => {
+            let answering = check_default_address().answering_url();
             run_unknown = Some(format!(
                 "{}; {}",
                 unreadable.note(),
-                unreadable_next_step(&unreadable.path, None)
+                unreadable_next_step(&unreadable.path, answering.as_deref())
             ));
             None
         }
@@ -388,6 +402,58 @@ pub(crate) fn plant_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the refusal over a run record that cannot be parsed advises depends
+    /// on what answers on ComfyUI's default address, as `status` and `stop` do:
+    /// `stop` moves the record aside only when nothing answers, and otherwise
+    /// refuses, so the advice must not send the user there first.
+    #[test]
+    fn the_refusal_over_an_unparseable_run_record_follows_what_answers_on_the_default_address()
+    -> Result<()> {
+        let root = crate::test_support::TestRoot::new("rocm-cli-comfyui-removal-unknown-run");
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        let runtime = crate::test_support::write_test_pip_runtime(
+            &paths,
+            "release-pip-gfx1151-7-14-1",
+            "therock-release:gfx1151",
+            "7.14.1",
+            20,
+        )?;
+        plant_for_test(&paths, &runtime, PlantedRun::None)?;
+        let record = state_path(&paths);
+        fs::create_dir_all(record.parent().expect("the record has a folder"))?;
+        fs::write(&record, b"{ not json at all")?;
+        let note_for = |answers: bool| -> Result<String> {
+            let found = installed_inside_with(&paths, &runtime, || DefaultAddressCheck {
+                url: "http://127.0.0.1:8188".to_owned(),
+                answers,
+            })?
+            .expect("the runtime holds a ComfyUI");
+            Ok(found.running_note().expect("the run record is unknown"))
+        };
+
+        let nothing_answers = note_for(false)?;
+        assert!(
+            nothing_answers
+                .contains("run `rocm comfyui stop`, which moves the unreadable record aside")
+                && !nothing_answers.contains("stop what answers"),
+            "{nothing_answers}"
+        );
+
+        let something_answers = note_for(true)?;
+        assert!(
+            something_answers.contains(
+                "stop what answers at http://127.0.0.1:8188 yourself, then run `rocm comfyui stop` again"
+            ) && something_answers.contains(&format!("move {} aside yourself", record.display()))
+                && !something_answers.contains("which moves the unreadable record aside"),
+            "{something_answers}"
+        );
+        Ok(())
+    }
 
     /// A record that could not be deleted is not reported as cleared: the line
     /// names the file to delete, because the folder it points into is gone.

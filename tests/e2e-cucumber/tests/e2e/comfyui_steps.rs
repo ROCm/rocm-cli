@@ -2244,6 +2244,45 @@ async fn uninstall_refused_while_comfyui_runs(world: &mut E2eWorld) {
     );
 }
 
+/// The refusal over a run record that cannot be parsed: it names the record,
+/// says whether ComfyUI runs is unknown, ends with `next_step`, as `status` and
+/// `stop` word it for what answers on the default address, and says nothing was
+/// changed.
+fn assert_uninstall_refused_over_unreadable_record(world: &E2eWorld, next_step: &str) {
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    assert_ne!(
+        world.cli_rc,
+        Some(0),
+        "expected the uninstall to be refused\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(&unreadable_state_note_prefix(world))
+            && stderr.contains("so whether that ComfyUI is running is unknown; ")
+            && stderr.contains(&format!(
+                "; {next_step}, then try again. Nothing was changed."
+            )),
+        "the refusal must name the unreadable record and end with `{next_step}`, got:\n{stderr}"
+    );
+}
+
+#[then(
+    "the uninstall is refused because it cannot tell whether ComfyUI runs, and says to stop what answers there first"
+)]
+async fn uninstall_refused_over_unreadable_record_while_something_answers(world: &mut E2eWorld) {
+    let next_step = what_answers_next_step(world);
+    assert_uninstall_refused_over_unreadable_record(world, &next_step);
+}
+
+#[then(
+    "the uninstall is refused because it cannot tell whether ComfyUI runs, and names rocm comfyui stop"
+)]
+async fn uninstall_refused_over_unreadable_record_while_nothing_answers(world: &mut E2eWorld) {
+    assert_uninstall_refused_over_unreadable_record(
+        world,
+        "run `rocm comfyui stop`, which moves the unreadable record aside and stops no process",
+    );
+}
+
 #[then("the runtime, its ComfyUI and the user's files are untouched")]
 async fn runtime_and_comfyui_untouched(world: &mut E2eWorld) {
     assert!(

@@ -121,7 +121,9 @@ imported runtime is never removed, and neither is the ComfyUI in it.
   from that runtime; stop it with `rocm comfyui stop` first. It is refused the
   same way when the saved record of the ComfyUI that was started cannot be
   parsed, because whether it runs is then unknown; `rocm comfyui stop` moves that
-  record aside. This is checked again, whatever it found before, right before the
+  record aside, unless something answers on ComfyUI's default address, where it
+  keeps the record, and the refusal then says to stop what answers there first.
+  This is checked again, whatever it found before, right before the
   folder is removed. `rocm storage remove-old-installs` leaves such a runtime in
   place and says why.
 - **Records.** Once the folder is gone, ROCm CLI removes its records of that

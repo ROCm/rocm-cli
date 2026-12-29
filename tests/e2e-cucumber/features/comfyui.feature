@@ -644,3 +644,35 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
     Then the uninstall plan named ComfyUI's code and the user's data as removed with the runtime
     And the runtime folder is gone and the uninstall says ComfyUI went with it
     And no record of ComfyUI points at the removed folder
+
+  # With rocm-cli's record of the ComfyUI it started cut short, it cannot tell
+  # whether one runs from the runtime, and the uninstall would delete the
+  # user's data under it, so it is refused as for a running one (comfyui-27).
+  # What the refusal advises follows what `stop` will do (comfyui-20 and
+  # comfyui-21): with something answering on ComfyUI's default address `stop`
+  # keeps the record, so the refusal says to stop what answers there first;
+  # otherwise `stop` sets the record aside, and then the same uninstall goes
+  # through. The check made again right before the folder is deleted guards a
+  # window with no pause in it (the prompt's own window is covered by the plan
+  # being derived again after the answer), so a scenario cannot hold it open;
+  # `apply_checks_the_folder_again_when_the_plan_saw_no_comfyui` in
+  # `runtime_uninstall.rs` plans first and plants the ComfyUI afterwards.
+  @id:comfyui-runtime-uninstall-refused-over-unreadable-run-record
+  Scenario: comfyui-28 - Uninstalling the ROCm runtime waits while rocm-cli cannot tell whether the ComfyUI it started is running
+    Given a ComfyUI install holding the user's models, workflows, images and custom nodes
+    And ComfyUI is installed into a ROCm runtime rocm-cli manages
+    And the ROCm runtime holding that ComfyUI was installed by rocm-cli
+    And rocm-cli's saved record of the ComfyUI it started cannot be parsed
+    And something answers on ComfyUI's default address
+    When the user uninstalls the ROCm runtime holding ComfyUI
+    Then the uninstall is refused because it cannot tell whether ComfyUI runs, and says to stop what answers there first
+    And the runtime, its ComfyUI and the user's files are untouched
+    Given what answered on ComfyUI's default address has stopped
+    When the user uninstalls the ROCm runtime holding ComfyUI
+    Then the uninstall is refused because it cannot tell whether ComfyUI runs, and names rocm comfyui stop
+    When the user stops ComfyUI while its record cannot be parsed
+    Then stop says it stopped nothing and set the unreadable record aside
+    When the user uninstalls the ROCm runtime holding ComfyUI
+    Then the uninstall plan named ComfyUI's code and the user's data as removed with the runtime
+    And the runtime folder is gone and the uninstall says ComfyUI went with it
+    And no record of ComfyUI points at the removed folder

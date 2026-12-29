@@ -2497,6 +2497,18 @@ Expected result:
   and `rocm comfyui install --runtime-id <key>`; once the cause is fixed, that
   command finishes the install and `rocm comfyui status` shows
   `installed: yes`.
+- With ComfyUI installed into a runtime ROCm CLI installed itself,
+  `rocm runtimes uninstall <runtime-key> --dry-run` names ComfyUI's folder and
+  your data in it as removed with the runtime. After `rocm comfyui start` it is
+  refused, and so is the dry run, naming `rocm comfyui stop`; once ComfyUI is
+  stopped the uninstall goes ahead, and `rocm comfyui status` then says nothing
+  is installed.
+- With the one-character `running.json` from above in place, the same uninstall
+  is refused because whether ComfyUI runs is unknown, and names
+  `rocm comfyui stop`; with something listening on `http://127.0.0.1:8188` it
+  says to stop what answers there first instead.
+  `rocm storage remove-old-installs` leaves such a runtime out of its plan and
+  says why. A runtime that holds no ComfyUI is removed either way.
 
 Interrupting the code swap itself is hard to time by hand; the unit test
 `interrupted_swap_converges_when_run_again` stops it at every step instead.

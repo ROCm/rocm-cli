@@ -625,11 +625,11 @@ mod tests {
         Ok(())
     }
 
-    /// `comfyui::source_swap::PRESERVED_SOURCE_ENTRIES` as the plan prints it,
-    /// kept as text so the tests assert the exact line; that list is the owner,
-    /// and a change to it fails the tests that use this.
-    const COMFYUI_USER_DATA: &str =
-        "models, user, output, input, custom_nodes, datasets, extra_model_paths.yaml";
+    /// The user data the plan and the report list, as they print it: the list
+    /// of entries a ComfyUI reinstall keeps, read from its owner.
+    fn comfyui_user_data() -> String {
+        comfyui::PRESERVED_SOURCE_ENTRIES.join(", ")
+    }
 
     /// The two records rocm-cli keeps of ComfyUI, outside any runtime: the
     /// install's and the run's.
@@ -655,6 +655,7 @@ mod tests {
         let held = pip_runtime(&paths, "release-pip-gfx1151-7-14-1")?;
         let source = comfyui::plant_for_test(&paths, &held, comfyui::PlantedRun::Stopped)?;
         let (manifest_record, run_record) = comfyui_records(&paths);
+        let user_data = comfyui_user_data();
         let mut config = RocmCliConfig::default();
         assert!(manifest_record.is_file() && run_record.is_file());
 
@@ -669,7 +670,7 @@ mod tests {
         );
         assert!(
             rendered.contains(&format!(
-                "your ComfyUI data in {} ({COMFYUI_USER_DATA}) would be removed with it",
+                "your ComfyUI data in {} ({user_data}) would be removed with it",
                 source.display()
             )),
             "{rendered}"
@@ -689,7 +690,7 @@ mod tests {
                 source.display()
             ),
             format!(
-                "your ComfyUI data in {} ({COMFYUI_USER_DATA}) was removed with it",
+                "your ComfyUI data in {} ({user_data}) was removed with it",
                 source.display()
             ),
             "ComfyUI is no longer recorded as installed".to_owned(),
