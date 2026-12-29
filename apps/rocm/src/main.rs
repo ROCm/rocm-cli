@@ -911,6 +911,8 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Command::Logs {
             service,
             follow,
+            dash_stream,
+            dash_activity,
             search,
             query,
         }) => {
@@ -925,8 +927,15 @@ fn dispatch(cli: Cli) -> Result<()> {
                     "`rocm logs` accepts either --search <query> or a positional query, not both"
                 );
             }
-            if let Some(service_id) = service {
-                if follow {
+            if dash_activity {
+                println!(
+                    "{}",
+                    serde_json::to_string(&services_text::activity_snapshot(&paths))?
+                );
+            } else if let Some(service_id) = service {
+                if dash_stream {
+                    service_log_follow::follow_service_logs_for_dash(&paths, &service_id)?;
+                } else if follow {
                     follow_service_logs(&paths, &service_id)?;
                 } else {
                     print!("{}", render_service_logs_text(&paths, &service_id)?);

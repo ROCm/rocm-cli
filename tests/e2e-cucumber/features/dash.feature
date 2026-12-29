@@ -1238,28 +1238,8 @@ Feature: Interactive dashboard
     When the user quits the dashboard with Caps Lock on
     Then the dashboard exits successfully
 
-  # ROCMAI-1476: every operational dialog that streams a job — serve a model,
-  # install the SDK, update, examine, logs — renders through the one shared job
-  # console, and that console opened at the first line of output and stayed
-  # there. On a long install the newest line was permanently off screen and the
-  # dialog looked stalled while the work was still running.
-  #
-  # The Logs dialog is the route this is driven through because it is the only
-  # streaming console reachable on the no-GPU lane: `l` on Observe runs
-  # `rocm logs` against planted logs, with no engine and no network. Its output
-  # is tens of lines against a dozen rows of dialog, so where the view sits is
-  # plainly visible on screen.
-  #
-  # "The beginning of the output" is the file-locations block `rocm logs`
-  # always prints first; a dialog still showing it is a dialog that never
-  # moved. The remaining halves of the behaviour — the paused notice naming the
-  # key that resumes, and a finished job NOT claiming to be paused — need a job
-  # still running when a keystroke lands, which no no-GPU route provides (the
-  # dash-63 note describes the same gap for the same reason). Those two are
-  # pinned a level down by `ui/job_console.rs`'s
-  # `a_paused_console_says_so_and_names_the_key_that_resumes` and
-  # `a_finished_console_never_claims_to_be_paused`, which assert the rendered
-  # wording rather than a helper.
+  # ROCMAI-1476: Activity uses the shared console, so a bounded snapshot that
+  # overflows the terminal should open at its last line and still scroll back.
   @id:dash-dialog-follows-newest-output @requires-os:linux
   Scenario: dash-67 - A dialog streaming a job's output opens at the newest output, not the oldest
     Given recorded command logs with more output than a dialog window can show
@@ -1355,3 +1335,127 @@ Feature: Interactive dashboard
     And the footer says mouse capture is on
     When the user quits the dashboard
     Then the dashboard exits successfully
+
+  @id:dash-activity-snapshot @requires-os:linux
+  Scenario: dash-71 - Logs opens and searches recent activity and highlights the focused pane
+    Given recorded command logs with more output than a dialog window can show
+    And a running managed model is available locally
+    And the dashboard uses colored output
+    When the user opens the dashboard
+    And the user opens the Observe view
+    And the user opens the Logs tab with its number key
+    Then recent activity appears without opening a source
+    When the user searches recent activity for needle
+    Then only the matching activity line is displayed
+    When the user opens the activity log info
+    Then activity info shows the query, sample size, and locations
+    When the user closes the activity log info and presses Escape again
+    Then the unfiltered activity snapshot returns
+    When the user presses Escape again and moves down a source
+    Then the managed service is selected in Sources
+    When the user presses Down in Sources
+    Then the activity snapshot and its selected source are displayed
+    When the user presses Up in Sources
+    Then the managed service is selected in Sources
+
+  @id:dash-serving-live-logs @requires-os:linux
+  Scenario: dash-72 - Serving Logs follows the selected managed service
+    Given a running managed model is available locally
+    And the managed model has a saved log line
+    When the user opens the dashboard
+    And the user opens the Observe view
+    Then the managed model is displayed
+    When the user opens the Logs tab with its number key
+    Then the Logs tab shows its sources
+    When the user opens Logs from the Serving actions
+    And the user opens the selected service log
+    Then the saved service log line is displayed under a compact header
+    When the user opens the service log info
+    Then the service info shows its metadata and log locations
+    When the user closes the service log info
+    And the service writes another log line
+    Then the new service log line appears in the dashboard
+
+  @id:dash-logs-mouse-controls @requires-os:linux
+  Scenario: dash-73 - Logs opens sources and info and scrolls output with the mouse
+    Given recorded command logs with more output than a dialog window can show
+    And a running managed model is available locally
+    And the managed model has enough log lines to scroll
+    When the user opens the dashboard
+    And the user opens the Observe view
+    Then the managed model is displayed
+    When the user opens the Logs tab with its number key
+    Then the Logs tab shows its sources
+    When the user clicks "e2e-mock" in Logs
+    Then the saved service log line is displayed under a compact header
+    When the user scrolls up over "▸ e2e-mock" in Logs
+    Then the activity source is selected while the service output stays visible
+    When the user scrolls up over "▸ ROCm activity" in Logs
+    Then the managed service is selected in Sources
+    When the user scrolls down over "▸ e2e-mock" in Logs
+    Then the activity source is selected while the service output stays visible
+    When the user clicks "i open info" in Logs
+    Then the service info shows its metadata and log locations
+    When the user clicks "Esc close info" in Logs
+    Then the saved service log line is displayed under a compact header
+    When the user scrolls up over "Service booted" in Logs
+    Then the service log shows older lines and following is paused
+    When the user scrolls down over "(Paused)" in Logs
+    Then the saved service log line is displayed under a compact header
+    When the user clicks "ROCm activity" in Logs
+    Then the activity snapshot and its selected source are displayed
+
+  @id:dash-logs-copy-line @requires-os:linux
+  Scenario: dash-74 - Logs colors severity labels and copies the full selected line
+    Given a running managed model is available locally
+    And the managed model has log lines with severity and an off-screen suffix
+    And a CLI lifecycle warning has been saved
+    And the dashboard uses colored output
+    When the user opens the dashboard
+    And the user opens the Observe view
+    Then the managed model is displayed
+    When the user opens the Logs tab with its number key
+    Then the Logs tab shows its sources
+    And the lifecycle warning has a distinct level color in activity
+    When the user clicks "e2e-mock" in Logs
+    Then only the service severity labels are colored
+    When the user selects a log line with Up
+    Then the service log is paused with a copy hint
+    When the user presses Enter in the log output
+    Then the clipboard receives the full error line
+    When the user selects a log line with Up
+    And the user presses Enter in the log output
+    Then the clipboard receives the warning line
+    When the user selects a log line with Up
+    And the user presses Enter in the log output
+    Then the empty line leaves the clipboard unchanged
+    When the user presses End in the log output
+    Then the service log resumes following
+
+  @id:dash-service-log-search @requires-os:linux
+  Scenario: dash-75 - Service log search filters the live stream and copies a matching row
+    Given a running managed model is available locally
+    And the managed model has matching and nonmatching log lines
+    When the user opens the dashboard
+    And the user opens the Observe view
+    Then the managed model is displayed
+    When the user opens the Logs tab with its number key
+    Then the Logs tab shows its sources
+    When the user clicks "e2e-mock" in Logs
+    Then the service search fixture lines are visible
+    When the user searches service output for "alpha"
+    Then the live service log shows only matching lines
+    When the service writes a matching and a nonmatching log line
+    Then the live service search includes the new matching line
+    When the user selects a log line with Up
+    And the user selects a log line with Up
+    And the user presses Enter in the log output
+    Then the clipboard receives the earlier matching service line
+    When the user presses Escape
+    Then the service filter remains active after the selection clears
+    When the user presses Escape
+    Then clearing the service search restores all lines
+    When the user searches service output for "missing"
+    Then the service search has no matches and is still following
+    When the service writes a line containing the missing term
+    Then the service search shows the new matching line

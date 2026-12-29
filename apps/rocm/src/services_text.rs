@@ -31,6 +31,39 @@ use crate::service_hints::{self, service_action_past_tense};
 use crate::shell_quote::shell_quote;
 use crate::{SandboxToolArg, cli_lifecycle_log_path};
 
+pub(crate) fn activity_snapshot(
+    paths: &AppPaths,
+) -> rocm_dash_core::service_logs::ActivitySnapshot {
+    use rocm_dash_core::service_logs::{ActivityEntry, ActivitySnapshot, ActivitySource};
+
+    let (lifecycle, cli, tui) = activity_paths(paths);
+    ActivitySnapshot {
+        lifecycle_file: lifecycle.display().to_string(),
+        cli_directory: cli.display().to_string(),
+        tui_directory: tui.display().to_string(),
+        entries: collect_log_browser_entries(paths, format_activity_lifecycle_line)
+            .into_iter()
+            .map(|entry| ActivityEntry {
+                source: if entry.source.starts_with("screen/") {
+                    ActivitySource::Tui
+                } else {
+                    ActivitySource::Cli
+                },
+                text: entry.line,
+            })
+            .collect(),
+    }
+}
+
+fn activity_paths(paths: &AppPaths) -> (PathBuf, PathBuf, PathBuf) {
+    let logs = paths.data_dir.join("logs");
+    (
+        cli_lifecycle_log_path(paths),
+        logs.join("cli"),
+        logs.join("tui"),
+    )
+}
+
 pub(crate) fn render_logs_text(paths: &AppPaths) -> String {
     render_logs_browser_text(paths, None)
 }
@@ -56,9 +89,7 @@ fn render_logs_browser_page_text_with_options(
     show_file_locations: bool,
 ) -> String {
     let mut output = String::new();
-    let lifecycle_path = cli_lifecycle_log_path(paths);
-    let action_dir = paths.data_dir.join("logs").join("cli");
-    let screen_dir = paths.data_dir.join("logs").join("tui");
+    let (lifecycle_path, action_dir, screen_dir) = activity_paths(paths);
     let query = query.map(str::trim).filter(|value| !value.is_empty());
     let page_size = page_size.max(1);
     let _ = writeln!(output, "Logs");
@@ -131,7 +162,7 @@ fn render_logs_browser_page_text_with_options(
         }
     }
 
-    let entries = collect_log_browser_entries(paths);
+    let entries = collect_log_browser_entries(paths, format_cli_lifecycle_tail_line);
     let matching_entries = filter_log_browser_entries(&entries, query);
     let total_pages = logs_browser_total_pages(matching_entries.len(), page_size);
     let page = page.min(total_pages.saturating_sub(1));
@@ -186,8 +217,11 @@ struct LogBrowserEntry {
     line: String,
 }
 
-fn collect_log_browser_entries(paths: &AppPaths) -> Vec<LogBrowserEntry> {
-    let lifecycle_path = cli_lifecycle_log_path(paths);
+fn collect_log_browser_entries(
+    paths: &AppPaths,
+    format_lifecycle: fn(&str) -> String,
+) -> Vec<LogBrowserEntry> {
+    let (lifecycle_path, action_dir, screen_dir) = activity_paths(paths);
     let mut entries = Vec::new();
     let lifecycle = read_optional_log_tail(&lifecycle_path, 8, "CLI lifecycle log");
     if lifecycle.newest_line_exceeds_the_read_bound() {
@@ -200,11 +234,10 @@ fn collect_log_browser_entries(paths: &AppPaths) -> Vec<LogBrowserEntry> {
     for line in lifecycle.lines {
         entries.push(LogBrowserEntry {
             source: "lifecycle".to_owned(),
-            line: format_cli_lifecycle_tail_line(&line),
+            line: format_lifecycle(&line),
         });
     }
 
-    let action_dir = paths.data_dir.join("logs").join("cli");
     for path in list_log_files(&action_dir, 12) {
         let display = path
             .strip_prefix(&action_dir)
@@ -219,7 +252,6 @@ fn collect_log_browser_entries(paths: &AppPaths) -> Vec<LogBrowserEntry> {
         }
     }
 
-    let screen_dir = paths.data_dir.join("logs").join("tui");
     for path in list_log_files(&screen_dir, 12) {
         let display = path
             .strip_prefix(&screen_dir)
@@ -981,19 +1013,32 @@ fn read_optional_log_tail(path: &Path, limit: usize, label: &str) -> rocm_core::
 }
 
 fn format_cli_lifecycle_tail_line(line: &str) -> String {
-    let level = lifecycle_field(line, "level").unwrap_or("info");
+    let (level, (label, message)) = lifecycle_summary(line);
+    if let Some(level) = level.filter(|level| *level != "info") {
+        format!("{label} ({level}): {message}")
+    } else {
+        format!("{label}: {message}")
+    }
+}
+
+fn format_activity_lifecycle_line(line: &str) -> String {
+    let (level, (label, message)) = lifecycle_summary(line);
+    if let Some(level) = level {
+        format!("[{}] {label}: {message}", level.to_ascii_uppercase())
+    } else {
+        format!("{label}: {message}")
+    }
+}
+
+fn lifecycle_summary(line: &str) -> (Option<&str>, (String, &str)) {
+    let level = lifecycle_field(line, "level");
     let category = lifecycle_field(line, "category").unwrap_or("cli");
     let action = lifecycle_field(line, "action").unwrap_or("event");
     let message = line
         .split_once(" message=")
         .map_or(line, |(_, message)| message)
         .trim();
-    let label = lifecycle_event_label(category, action);
-    if level == "info" {
-        format!("{label}: {message}")
-    } else {
-        format!("{label} ({level}): {message}")
-    }
+    (level, (lifecycle_event_label(category, action), message))
 }
 
 fn lifecycle_event_label(category: &str, action: &str) -> String {

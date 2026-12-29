@@ -24,6 +24,9 @@ pub mod install_manager;
 mod instance_detail;
 pub mod job_console;
 pub mod launcher;
+mod log_activity;
+pub(crate) mod log_lines;
+pub(crate) mod log_search;
 pub mod logs_view;
 mod menu;
 pub mod modal;
@@ -91,23 +94,24 @@ pub fn draw(f: &mut Frame, state: &mut AppState) {
     // The right dock only hosts a scrollable LOGS stream on the operational tabs;
     // record its rect for wheel hit-testing (cleared otherwise).
     let mut dock_logs_rect: Option<Rect> = None;
-    let (panel_outer, chip_origin_x) = if dock::is_wide(area.width, area.height) {
-        if let Some((left, center_outer, right)) = wide_triptych(body) {
-            dock::gpu_wall(f, left, state, &theme);
-            dock::draw_right_dock(f, right, state, &theme);
-            if matches!(
-                state.active_tab,
-                ActiveTab::Observe | ActiveTab::Rocm | ActiveTab::Serving
-            ) {
-                dock_logs_rect = Some(right);
+    let (panel_outer, chip_origin_x) =
+        if state.active_tab != ActiveTab::Logs && dock::is_wide(area.width, area.height) {
+            if let Some((left, center_outer, right)) = wide_triptych(body) {
+                dock::gpu_wall(f, left, state, &theme);
+                dock::draw_right_dock(f, right, state, &theme);
+                if matches!(
+                    state.active_tab,
+                    ActiveTab::Observe | ActiveTab::Rocm | ActiveTab::Serving
+                ) {
+                    dock_logs_rect = Some(right);
+                }
+                (center_outer, center_outer.x + 2)
+            } else {
+                (body, body.x + 2)
             }
-            (center_outer, center_outer.x + 2)
         } else {
             (body, body.x + 2)
-        }
-    } else {
-        (body, body.x + 2)
-    };
+        };
     state.last_dock_area = dock_logs_rect;
     let center_inner = tabs::draw_tab_panel(f, panel_outer, &labels, active_idx, &theme);
 
@@ -127,6 +131,11 @@ pub fn draw(f: &mut Frame, state: &mut AppState) {
         ActiveTab::Serving => tabs::serving::draw(f, center_inner, state, &theme),
         ActiveTab::Observe => tabs::observe::draw(f, center_inner, state, &theme),
         ActiveTab::Chat => tabs::chat::draw(f, center_inner, state, &theme),
+        ActiveTab::Logs if !state.has_open_overlay() => {
+            state.ensure_logs_view();
+            draw_active_manager(f, center_inner, state, &theme);
+        }
+        ActiveTab::Logs => {}
     }
     let footer_chips = draw_footer(f, footer_area, state, &theme);
     state.last_footer_chips = footer_chips;
@@ -174,7 +183,9 @@ pub fn draw(f: &mut Frame, state: &mut AppState) {
         panel::grey_overlay(f);
     }
     let manager_rect = manager_rect(body);
-    draw_active_manager(f, manager_rect, state, &theme);
+    if state.has_open_overlay() {
+        draw_active_manager(f, manager_rect, state, &theme);
+    }
 
     // Approval modal (Phase 4): drawn LAST so it sits on top of every overlay
     // and owns the screen while a mutating-tool approval is pending. This is the
@@ -276,7 +287,7 @@ pub fn draw_focused(f: &mut Frame, state: &mut AppState) {
     }
 
     // One honest hint: focused overlays return to the launcher menu (not the
-    // dash tab shell — hence no "1–5" tab legend).
+    // dash tab shell — hence no "1–6" tab legend).
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
             "Esc  back to menu",
@@ -311,15 +322,21 @@ pub(crate) fn manager_rect(body: Rect) -> Rect {
 /// `rect` is the ROCm/Serving Details pane when inline, or a centered overlay
 /// rect when a manager was opened from a non-domain tab. No-op when none open.
 fn draw_active_manager(f: &mut Frame, rect: Rect, state: &mut AppState, theme: &Theme) {
-    if !state.has_open_overlay() {
-        return;
-    }
     // Opaque modal card: clear whatever is behind, then back the whole card with
     // the theme bg. Without the `Clear`, the box only recolors the cells it
     // covers and body glyphs bleed through the gaps; the bg fill also makes the
     // ring around the (slightly inset) job console solid rather than see-through.
     f.render_widget(Clear, rect);
     f.render_widget(Block::default().style(Style::default().bg(theme.bg)), rect);
+
+    let mut mouse = logs_view::LogsMouseLayout::default();
+    let rect = state
+        .logs_view
+        .as_ref()
+        .and_then(|logs| logs.sources.as_ref())
+        .map_or(rect, |sources| {
+            logs_view::draw_sources(f, rect, sources, &mut mouse, theme)
+        });
 
     // Console sub-view: whichever manager is streaming a job shows the shared
     // job console here, panned by the single `console_scroll`/`console_hscroll`
@@ -331,7 +348,11 @@ fn draw_active_manager(f: &mut Frame, rect: Rect, state: &mut AppState, theme: &
         // job is borrowed below, because this needs the state mutably.
         let run = state.jobs.job(&job_id).map_or(0, |j| j.run);
         state.sync_console_to_job(&job_id, run);
-        let exit = state.console_exit();
+        let exit = if state.active_tab == ActiveTab::Logs && !state.has_open_overlay() {
+            job_console::ConsoleExit::LogViewer
+        } else {
+            state.console_exit()
+        };
         let scroll = job_console::ConsoleScroll {
             vertical: state.console_scroll,
             horizontal: state.console_hscroll,
@@ -341,8 +362,69 @@ fn draw_active_manager(f: &mut Frame, rect: Rect, state: &mut AppState, theme: &
         // A job id with no job behind it falls out of this block to the owning
         // manager's own screen, as it did before the console learned to follow.
         if let Some(job) = state.jobs.job(&job_id) {
+            let service = state
+                .logs_view
+                .as_ref()
+                .and_then(|logs| logs.service.as_ref());
+            let activity = state
+                .logs_view
+                .as_ref()
+                .and_then(|logs| logs.activity.as_ref());
+            let selection = state
+                .logs_view
+                .as_ref()
+                .map_or_else(Default::default, |logs| logs.selection);
+            let (rect, exit, open_info) = if let Some(sources) = state
+                .logs_view
+                .as_ref()
+                .and_then(|logs| logs.sources.as_ref())
+            {
+                let (title, has_info, exit) = if let Some(viewer) = activity {
+                    (
+                        viewer.title(job.output.len(), theme),
+                        viewer.has_info(),
+                        job_console::ConsoleExit::ActivityViewer {
+                            clear_search: viewer.escape_clears_search(),
+                            selection,
+                        },
+                    )
+                } else if let Some(viewer) = service {
+                    (
+                        viewer.title(!job.is_terminal(), scroll.follow, theme),
+                        viewer.has_info(),
+                        job_console::ConsoleExit::ServiceLogViewer {
+                            selection,
+                            search: &viewer.search,
+                        },
+                    )
+                } else {
+                    (Line::from("Logs"), false, exit)
+                };
+                let (inner, open_info) =
+                    logs_view::draw_log_panel(f, rect, title, has_info, !sources.focused, theme);
+                let inner = if let Some(viewer) = service {
+                    viewer.search.draw(f, inner, theme)
+                } else {
+                    activity.map_or(inner, |viewer| viewer.draw_search(f, inner, theme))
+                };
+                (inner, exit, open_info)
+            } else {
+                (rect, exit, None)
+            };
             let frame =
                 job_console::draw_job_console(f, rect, job, scroll, tick_count, exit, theme);
+            mouse.open_info = open_info;
+            mouse.close_info = if let Some(viewer) = activity.filter(|viewer| viewer.info_open) {
+                Some(viewer.draw_info(f, job.output.len(), theme))
+            } else {
+                service
+                    .filter(|viewer| viewer.info_open)
+                    .map(|viewer| viewer.draw_info(f, theme))
+            };
+            if let Some(logs) = &mut state.logs_view {
+                logs.mouse = mouse;
+                logs.viewport_rows = frame.viewport_rows;
+            }
             // Store the frame's own measurement back: the key handlers clamp
             // against `console_max_scroll` and the follow state decides where the
             // next frame renders, and only the frame knew the body's real height.
@@ -378,7 +460,8 @@ fn draw_active_manager(f: &mut Frame, rect: Rect, state: &mut AppState, theme: &
         update_manager::draw_update_manager(f, rect, u, &state.jobs, theme);
     } else if let Some(im) = &state.install_manager {
         install_manager::draw_install_manager(f, rect, im, &state.jobs, theme);
-    } else if let Some(lv) = &state.logs_view {
+    } else if let Some(lv) = &mut state.logs_view {
+        lv.mouse = mouse;
         logs_view::draw_logs_view(f, rect, lv, &state.jobs, theme);
     } else if let Some(rm) = &state.runtime_manager {
         runtime_manager::draw_runtime_manager(f, rect, rm, &state.runtimes, &state.jobs, theme);
@@ -735,6 +818,37 @@ mod tests {
     }
 
     #[test]
+    fn logs_tab_uses_the_full_height_for_titled_panes() {
+        use rocm_dash_core::state::StateEvent;
+
+        let mut state = st();
+        state.enter_tab(ActiveTab::Logs);
+        let id = "logs".to_string();
+        state.jobs.apply(StateEvent::StartJob {
+            id: id.clone(),
+            cmd: "rocm".into(),
+            args: vec!["logs".into()],
+        });
+        state.logs_view.as_mut().unwrap().active_job = Some(id.clone());
+        state.jobs.apply(StateEvent::JobLine {
+            id,
+            line: "First log line".into(),
+        });
+
+        let theme = state.theme;
+        let state = std::cell::RefCell::new(state);
+        let frame = rows(100, 20, |f| {
+            draw_active_manager(f, f.area(), &mut state.borrow_mut(), &theme);
+        });
+        assert!(frame[0].starts_with("╭─╮Sources╭"));
+        assert!(frame[0].contains("╭─╮Logs╭"));
+        assert!(frame[2].contains(" status "));
+        assert!(frame[3].contains("First log line"));
+        assert!(frame[18].contains("Esc sources"));
+        assert!(frame[19].starts_with('╰') && frame[19].ends_with('╯'));
+    }
+
+    #[test]
     fn a_window_too_small_to_draw_the_console_leaves_the_stored_view_alone() {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
@@ -798,7 +912,7 @@ mod tests {
             .collect();
         assert!(out.contains("Examine"), "overlay content present: {out:?}");
         assert!(
-            !out.contains("1–5"),
+            !out.contains("1–6"),
             "no dash tab-shell hint in focused mode"
         );
         assert!(

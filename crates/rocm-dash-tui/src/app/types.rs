@@ -199,7 +199,7 @@ impl ConnState {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ActiveTab {
-    // 5-tab IA. Home is the default; ROCm and Serving are the two domain tabs
+    // Dashboard tabs. Home is the default; ROCm and Serving are the two domain tabs
     // (Actions list + inline Details); Observe folds the host/instance/bench
     // telemetry; Chat is the assistant. The former single Action tab is gone —
     // its guided verbs are split across ROCm + Serving.
@@ -209,6 +209,7 @@ pub enum ActiveTab {
     Serving,
     Observe,
     Chat,
+    Logs,
 }
 
 impl ActiveTab {
@@ -219,17 +220,19 @@ impl ActiveTab {
             Self::Rocm => Self::Serving,
             Self::Serving => Self::Observe,
             Self::Observe => Self::Chat,
-            Self::Chat => Self::Home,
+            Self::Chat => Self::Logs,
+            Self::Logs => Self::Home,
         }
     }
     #[must_use]
     pub const fn prev(self) -> Self {
         match self {
-            Self::Home => Self::Chat,
+            Self::Home => Self::Logs,
             Self::Rocm => Self::Home,
             Self::Serving => Self::Rocm,
             Self::Observe => Self::Serving,
             Self::Chat => Self::Observe,
+            Self::Logs => Self::Chat,
         }
     }
     pub const fn from_digit(d: char) -> Option<Self> {
@@ -239,6 +242,7 @@ impl ActiveTab {
             '3' => Some(Self::Serving),
             '4' => Some(Self::Observe),
             '5' => Some(Self::Chat),
+            '6' => Some(Self::Logs),
             _ => None,
         }
     }
@@ -718,6 +722,7 @@ pub const PALETTE_DESTS: &[(&str, ActiveTab)] = &[
     ("Serving", ActiveTab::Serving),
     ("Observe", ActiveTab::Observe),
     ("Chat", ActiveTab::Chat),
+    ("Logs", ActiveTab::Logs),
 ];
 
 /// Options panel tabs.
@@ -744,10 +749,10 @@ mod tests {
 
     #[test]
     fn from_digit_maps_five_to_chat() {
-        // 5-tab digit map; Chat is now '5', '6'/'0' are out of range.
+        // Keep Chat at 5 when adding Logs at 6.
         assert_eq!(ActiveTab::from_digit('1'), Some(ActiveTab::Home));
         assert_eq!(ActiveTab::from_digit('5'), Some(ActiveTab::Chat));
-        assert_eq!(ActiveTab::from_digit('6'), None);
+        assert_eq!(ActiveTab::from_digit('6'), Some(ActiveTab::Logs));
         assert_eq!(ActiveTab::from_digit('0'), None);
     }
 

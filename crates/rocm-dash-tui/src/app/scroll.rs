@@ -11,6 +11,8 @@
 //! reducer focused. Deliberately not named `scrollbar`: `app/scrollbar.rs` is
 //! the mouse hit-testing module, and `actions.rs` must never name that token.
 
+use crate::ui::log_lines::LogLineSelection;
+
 use super::{AppState, ScrollDrag, ScrollTarget, ScrollbarHandle};
 
 /// A scroll offset together with the largest offset it may take.
@@ -160,6 +162,11 @@ impl AppState {
             .map_or(0, |j| {
                 j.output
                     .iter()
+                    .filter(|line| {
+                        self.logs_view
+                            .as_ref()
+                            .is_none_or(|logs| logs.line_matches(line))
+                    })
                     .map(|l| l.chars().count())
                     .max()
                     .unwrap_or(0)
@@ -169,7 +176,14 @@ impl AppState {
         let mut h = ScrollState::capped_at(self.console_hscroll, max_h);
         v.scroll_by(dv);
         h.scroll_by(dh);
-        self.set_console_scroll(usize::from(v.pos));
+        if dv != 0
+            || self
+                .logs_view
+                .as_ref()
+                .is_none_or(|logs| logs.selection.index.is_none())
+        {
+            self.set_console_scroll(usize::from(v.pos));
+        }
         self.console_hscroll = h.pos;
     }
 
@@ -233,6 +247,9 @@ impl AppState {
     /// equality. Only it knows the laid-out height, which is the whole reason
     /// the measurement lives there.
     pub(super) fn set_console_scroll(&mut self, position: usize) {
+        if let Some(logs) = &mut self.logs_view {
+            logs.selection = LogLineSelection::default();
+        }
         self.console_scroll = u16::try_from(position)
             .unwrap_or(u16::MAX)
             .min(self.console_max_scroll);

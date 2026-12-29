@@ -21,6 +21,7 @@ pub mod observation;
 pub mod partition;
 pub mod persist;
 pub mod protocol;
+pub mod service_logs;
 pub mod state;
 pub mod traits;
 pub mod vram;

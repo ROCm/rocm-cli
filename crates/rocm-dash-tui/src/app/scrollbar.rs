@@ -59,6 +59,14 @@ fn scrollbar_hit(state: &AppState, col: u16, row: u16) -> Option<KeyAction> {
 }
 
 pub(crate) fn resolve_mouse(me: MouseEvent, state: &AppState) -> KeyAction {
+    if state
+        .logs_view
+        .as_ref()
+        .is_some_and(ui::logs_view::LogsViewState::info_open)
+        && !matches!(me.kind, MouseEventKind::Up(_))
+    {
+        return KeyAction::Nothing;
+    }
     // A held drag on a scrollbar keeps updating that offset until release, even
     // when the pointer slides off the narrow track.
     if me.kind == MouseEventKind::Drag(MouseButton::Left) {
@@ -189,6 +197,18 @@ pub(crate) fn resolve_mouse(me: MouseEvent, state: &AppState) -> KeyAction {
     // there is nothing to fall through to.
     if state.blocks_body_absolutely() {
         return KeyAction::Nothing;
+    }
+    if state.active_tab == ActiveTab::Logs
+        && let Some(logs) = &state.logs_view
+    {
+        return if state.modal == Modal::None
+            && state.has_active_console()
+            && logs.mouse.output.contains((me.column, me.row).into())
+        {
+            KeyAction::ScrollConsole(dv * 3, dh * 6)
+        } else {
+            KeyAction::Nothing
+        };
     }
     // An open manager owns the body. When it is showing its job console, the
     // wheel pans that log (bigger vertical step, wider horizontal step so long

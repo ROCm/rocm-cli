@@ -275,6 +275,67 @@ pub(crate) fn follow_service_logs(paths: &AppPaths, service_id: &str) -> Result<
     )
 }
 
+/// Stream structured metadata and log lines for the dashboard viewer.
+pub(crate) fn follow_service_logs_for_dash(paths: &AppPaths, service_id: &str) -> Result<()> {
+    use io::Write as _;
+    use rocm_dash_core::service_logs::{ServiceLogEvent, ServiceLogInfo};
+
+    let mut out = io::stdout().lock();
+    let mut write_event = |event: ServiceLogEvent| -> Result<()> {
+        serde_json::to_writer(&mut out, &event)?;
+        writeln!(out)?;
+        out.flush()?;
+        Ok(())
+    };
+    let mut record = load_managed_service(paths, service_id)?;
+    let mut cursor = FollowCursor::at_end(&record.log_path);
+    let send_info = |record: &ManagedServiceRecord,
+                     emit: &mut dyn FnMut(ServiceLogEvent) -> Result<()>| {
+        emit(ServiceLogEvent::Info(ServiceLogInfo {
+            service: record.service_id.clone(),
+            engine: record.engine.clone(),
+            status: record.status.clone(),
+            endpoint: record.endpoint_url.clone(),
+            details_file: record.manifest_path.display().to_string(),
+            log_file: record.log_path.display().to_string(),
+        }))
+    };
+    send_info(&record, &mut write_event)?;
+    if record.log_path.is_file() {
+        let recent = crate::services_text::read_log_tail(
+            &record.log_path,
+            rocm_engine_protocol::DEFAULT_LOG_TAIL_LINES,
+            "service log",
+        )?;
+        for line in recent.lines {
+            write_event(ServiceLogEvent::Line(line))?;
+        }
+    }
+    let mut since_check = Duration::ZERO;
+    while managed_service_is_live(&record) {
+        thread::sleep(LOG_FOLLOW_POLL);
+        for segment in cursor.poll() {
+            write_event(ServiceLogEvent::Line(segment.text))?;
+        }
+        since_check += LOG_FOLLOW_POLL;
+        if since_check >= LOG_FOLLOW_LIVENESS_EVERY {
+            since_check = Duration::ZERO;
+            let next = load_managed_service(paths, service_id)?;
+            if next.status != record.status {
+                send_info(&next, &mut write_event)?;
+            }
+            record = next;
+        }
+    }
+    for segment in cursor.poll().into_iter().chain(cursor.finish()) {
+        write_event(ServiceLogEvent::Line(segment.text))?;
+    }
+    if record.status == "failed" {
+        bail!("service {service_id} failed");
+    }
+    Ok(())
+}
+
 /// True once, the first time `status` reads `ready`.
 fn newly_ready(announced: &mut bool, status: &str) -> bool {
     let ready = status == "ready" && !*announced;

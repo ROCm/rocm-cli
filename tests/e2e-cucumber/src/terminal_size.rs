@@ -58,7 +58,7 @@ pub fn non_zero_dimensions(rows: u16, cols: u16) -> Result<(NonZeroU16, NonZeroU
 /// the cucumber binary, where plain `#[test]`s never run, so the ordering is
 /// covered here by `cargo test -p e2e-cucumber --lib`.
 pub fn resize_screen_then_pty(
-    parser: &Mutex<vt100::Parser>,
+    parser: &Mutex<vt100::Parser<impl vt100::Callbacks>>,
     rows: u16,
     cols: u16,
     resize_pty: impl FnOnce() -> Result<(), String>,

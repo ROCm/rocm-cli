@@ -21,7 +21,7 @@ impl AppState {
         self.examine_manager = None;
         self.update_manager = None;
         self.install_manager = None;
-        self.logs_view = None;
+        self.close_logs_view();
         self.runtime_manager = None;
         self.onboarding = None;
         self.automations_manager = None;
@@ -43,6 +43,12 @@ impl AppState {
         // change without the overlay closing.
         self.console_job = None;
         self.reset_console_view();
+    }
+
+    pub(super) fn close_logs_view(&mut self) {
+        if let Some(mut logs) = self.logs_view.take() {
+            logs.release_viewer(&mut self.jobs);
+        }
     }
 
     /// The job id of the manager that is currently showing its console (if any).
@@ -136,7 +142,7 @@ impl AppState {
     /// modal instead of leaving (`ui::serve_wizard::on_key`). The terminality
     /// test is `console_esc_closes`, the same predicate that branch uses, so a
     /// hint can't claim a confirmation the key handler would not raise.
-    pub(crate) fn console_exit(&self) -> ConsoleExit {
+    pub(crate) fn console_exit(&self) -> ConsoleExit<'static> {
         let serve_job = self
             .serve_wizard
             .as_ref()
@@ -168,7 +174,7 @@ impl AppState {
             || self.examine_manager.is_some()
             || self.update_manager.is_some()
             || self.install_manager.is_some()
-            || self.logs_view.is_some()
+            || (self.logs_view.is_some() && !matches!(self.active_tab, ActiveTab::Logs))
             || self.runtime_manager.is_some()
             || self.onboarding.is_some()
             || self.automations_manager.is_some()
@@ -721,10 +727,7 @@ mod tests {
         } = ExamineManagerState::default();
         assert!(approval.is_none() && active_job.is_none());
 
-        let LogsViewState {
-            query: _,
-            active_job,
-        } = LogsViewState::default();
+        let LogsViewState { active_job, .. } = LogsViewState::default();
         assert!(active_job.is_none());
     }
 

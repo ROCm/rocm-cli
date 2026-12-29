@@ -25,24 +25,19 @@ use ratatui::style::{Modifier, Style};
 use crate::app::ActiveTab;
 use crate::ui::theme::Theme;
 
-pub const TAB_LABELS: [(ActiveTab, &str, char); 5] = [
+pub const TAB_LABELS: [(ActiveTab, &str, char); 6] = [
     (ActiveTab::Home, "Home", '1'),
     (ActiveTab::Rocm, "ROCm", '2'),
     (ActiveTab::Serving, "Serving", '3'),
     (ActiveTab::Observe, "Observe", '4'),
     (ActiveTab::Chat, "Chat", '5'),
+    (ActiveTab::Logs, "Logs", '6'),
 ];
 
-/// The five tab labels in display order (for the outlined panel renderer).
+/// Tab labels in display order for the outlined panel renderer.
 #[must_use]
-pub const fn tab_labels() -> [&'static str; 5] {
-    [
-        TAB_LABELS[0].1,
-        TAB_LABELS[1].1,
-        TAB_LABELS[2].1,
-        TAB_LABELS[3].1,
-        TAB_LABELS[4].1,
-    ]
+pub fn tab_labels() -> [&'static str; TAB_LABELS.len()] {
+    TAB_LABELS.map(|(_, label, _)| label)
 }
 
 /// Index of `tab` within [`TAB_LABELS`] (the active-folder index).
@@ -85,20 +80,13 @@ fn outlined_chip_spans(origin_x: u16, labels: &[&str]) -> Vec<(u16, u16)> {
 /// The first folder's left border is at `bar_x`. Mirrors [`draw_tab_panel`]'s
 /// outlined-folder geometry exactly (via [`outlined_chip_spans`]) so a click
 /// resolves to the tab drawn at that column.
-pub fn compute_chip_layout(bar_x: u16) -> [TabChip; 5] {
-    let labels = [
-        TAB_LABELS[0].1,
-        TAB_LABELS[1].1,
-        TAB_LABELS[2].1,
-        TAB_LABELS[3].1,
-        TAB_LABELS[4].1,
-    ];
-    let spans = outlined_chip_spans(bar_x, &labels);
+pub fn compute_chip_layout(bar_x: u16) -> [TabChip; TAB_LABELS.len()] {
+    let spans = outlined_chip_spans(bar_x, &tab_labels());
     let mut out = [TabChip {
         tab: ActiveTab::Home,
         x_start: 0,
         x_end: 0,
-    }; 5];
+    }; TAB_LABELS.len()];
     for (i, (start, end)) in spans.iter().enumerate() {
         out[i] = TabChip {
             tab: TAB_LABELS[i].0,
@@ -228,7 +216,7 @@ mod tests {
     #[test]
     fn chip_layout_matches_draw_widths() {
         // Outlined folders: chip width = label.chars()+4 content + 2 borders,
-        // 1-col gap between. Home(4)/ROCm(4)/Serving(7)/Observe(7)/Chat(4).
+        // 1-col gap between.
         let chips = compute_chip_layout(0);
         // " ● Home " (8) inside a box (10) → 0..10
         assert_eq!(chips[0].x_start, 0);
@@ -250,14 +238,16 @@ mod tests {
         assert_eq!(chips[4].x_start, 50);
         assert_eq!(chips[4].x_end, 60);
         assert_eq!(chips[4].tab, ActiveTab::Chat);
+        assert_eq!(chips[5].x_start, 61);
+        assert_eq!(chips[5].x_end, 71);
+        assert_eq!(chips[5].tab, ActiveTab::Logs);
     }
 
     #[test]
     fn chip_layout_honors_bar_x_offset() {
         let chips = compute_chip_layout(100);
         assert_eq!(chips[0].x_start, 100);
-        // Full panel (Home start → Chat end) spans 60 columns.
-        assert_eq!(chips[4].x_end - chips[0].x_start, 60);
+        assert_eq!(chips.last().unwrap().x_end - chips[0].x_start, 71);
     }
 
     #[test]

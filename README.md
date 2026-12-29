@@ -583,8 +583,7 @@ SIGTERM. If the dashboard's own supervision of its telemetry daemon crashes,
 that is reported even when another dashboard's daemon is serving, when you
 quit the dashboard; on Ctrl-C or a signal it is only written to the log
 files under the data directory's `logs` folder, as it happens. The
-dashboard presents five tabs (switch with `Tab`/`Shift+Tab` or number keys
-`1`–`5`):
+dashboard lets you switch tabs with `Tab`/`Shift+Tab` or the number shown on each tab.
 
 | Tab | What it shows |
 |---|---|
@@ -593,6 +592,10 @@ dashboard presents five tabs (switch with `Tab`/`Shift+Tab` or number keys
 | **Serving** | Start, inspect, and manage model servers |
 | **Observe** | Live GPU utilization, instances, and benchmark telemetry |
 | **Chat** | Assistant chat backed by a local server or configured provider |
+| **Logs** | Search recent ROCm activity or follow output from a managed service |
+
+Open **Logs** directly or choose **Logs** in **Serving**. Use the left and right
+arrow keys to move between sources and output.
 
 Live mode works on Windows too, showing GPU/CPU/memory and the managed servers
 `rocm services list` reports. Per-server throughput and Docker-discovered
