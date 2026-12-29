@@ -988,7 +988,13 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
                     // owner-only key file by service id, so the smoke test authenticates
                     // against a protected public endpoint without threading the secret
                     // through here.
-                    serve_summary::run_smoke_test(&paths, resolve.served_model_name()).into_parts()
+                    serve_summary::run_smoke_test(
+                        &paths,
+                        &report.service_id,
+                        &report.endpoint_url,
+                        resolve.served_model_name(),
+                    )
+                    .into_parts()
                 } else {
                     (serve_summary::SmokeMetrics::default(), None)
                 };

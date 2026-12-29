@@ -450,12 +450,18 @@ pub(crate) fn oom_memory_note(
 /// inside a 200 stream, is detected and is `Failed` with the server's message,
 /// even after content tokens arrived. Also `Measured`, and so not detected: a
 /// 200 answer with no `data:` line at all, and a close-delimited stream cut
-/// after a token (it has no framing to cut short). The request is routed by
-/// `api_model`, not to the service just launched: if that service fails the
-/// `/v1/models` probe (`LOCAL_SERVICE_READY_TIMEOUT` in providers.rs), an older
-/// ready service with the same model answers, and the summary reads `ready`
-/// with its metrics, a false pass on a dead launch.
-pub(crate) fn run_smoke_test(paths: &AppPaths, api_model: &str) -> SmokeOutcome {
+/// after a token (it has no framing to cut short). The request is routed to the
+/// service just launched by its own `service_id`/`endpoint_url`
+/// (`providers::provider_stream_chat_to_service_with_callback`), not by a fresh
+/// model-name lookup: an older ready service with the same model can no longer
+/// be found in its place, so a dead launch fails the smoke test rather than
+/// passing against a server it never started.
+pub(crate) fn run_smoke_test(
+    paths: &AppPaths,
+    service_id: &str,
+    endpoint_url: &str,
+    api_model: &str,
+) -> SmokeOutcome {
     let request = ChatRequest {
         model: Some(api_model.to_owned()),
         messages: vec![ChatMessage {
@@ -473,9 +479,10 @@ pub(crate) fn run_smoke_test(paths: &AppPaths, api_model: &str) -> SmokeOutcome 
     let mut last_token: Option<Instant> = None;
     let mut token_chunks: u64 = 0;
 
-    let result = providers::provider_stream_chat_with_callback(
+    let result = providers::provider_stream_chat_to_service_with_callback(
         paths,
-        "local",
+        service_id,
+        endpoint_url,
         &request,
         &mut |event: ProviderStreamEvent| {
             if !event.content.is_empty() {

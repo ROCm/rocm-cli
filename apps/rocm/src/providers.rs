@@ -5,9 +5,10 @@
 //! Chat model providers: the request and response types, the `ProviderAdapter`
 //! dispatch to `LocalProvider` and `RemoteProvider`, and the remote HTTP transport.
 //!
-//! Both chat entry points pass their error through `explain_chat_error`, which
-//! applies `rocm_dash_core::chat_error`'s plain-language rewrite of a
-//! context-overflow refusal.
+//! All three chat entry points — `provider_chat`, `provider_stream_chat_with_callback`
+//! and `provider_stream_chat_to_service_with_callback` — pass their error through
+//! `explain_chat_error`, which applies `rocm_dash_core::chat_error`'s
+//! plain-language rewrite of a context-overflow refusal.
 
 mod local_http;
 mod tool_schema;
@@ -229,6 +230,62 @@ pub(crate) fn provider_stream_chat_with_callback(
     )
 }
 
+/// Stream a chat request against one specific local service, identified by its
+/// own `service_id`/`endpoint_url`, instead of `provider_stream_chat_with_callback`'s
+/// `select_local_chat_service` re-lookup by model name.
+///
+/// `rocm serve`'s post-launch smoke test is the reason this exists: a
+/// model-name lookup can resolve to a different, older ready service than the
+/// one just launched (an engine's own model can stay listed as ready for a
+/// moment after that engine's process has died), which would smoke-test the
+/// wrong server and report a false pass on a dead launch. Calling the service
+/// the launch itself reported makes that impossible: there is no second
+/// candidate to fall back to, so a dead endpoint fails the request instead of
+/// silently finding a substitute.
+///
+/// Otherwise identical to `LocalProvider::stream_chat_with_callback`: same
+/// low-level transport (`stream_json_from_local_endpoint`), same endpoint-key
+/// lookup, same error rewrite and audit trail as the dispatcher above. `model`
+/// comes from `request.model` rather than a freshly looked-up
+/// `ManagedServiceRecord::served_model_name`, since the caller already knows
+/// which service it means and so already knows the name it serves.
+pub(crate) fn provider_stream_chat_to_service_with_callback(
+    paths: &AppPaths,
+    service_id: &str,
+    endpoint_url: &str,
+    request: &ChatRequest,
+    on_event: &mut dyn FnMut(ProviderStreamEvent) -> Result<()>,
+) -> Result<()> {
+    let model = request
+        .model
+        .as_deref()
+        .context("chat request requires a model to stream against a specific local service")?;
+    let body = openai_local_stream_chat_request_body(model, request);
+    let endpoint_api_key = crate::endpoint_keys::endpoint_api_key(paths, service_id);
+    // No `.context(...)` between the transport and `map_err(explain_chat_error)`
+    // below, for the same reason the dispatcher above avoids one: the rewrite
+    // reads only anyhow's outermost message, so a wrap here would disable it
+    // silently.
+    stream_json_from_local_endpoint(
+        endpoint_url,
+        "/v1/chat/completions",
+        &body,
+        endpoint_api_key.as_deref(),
+        LOCAL_PROVIDER_HTTP_TIMEOUT,
+        on_event,
+    )
+    .map_err(explain_chat_error)?;
+    append_provider_audit_event(
+        paths,
+        "local",
+        "stream_chat",
+        format!(
+            "provider stream chat completed model={model} messages={}",
+            request.messages.len()
+        ),
+    )
+}
+
 /// Rewrite a provider's context-overflow refusal into plain language, and
 /// leave every other error exactly as the transport reported it.
 ///
@@ -269,15 +326,16 @@ pub(crate) fn provider_stream_chat_with_callback(
 ///   --prompt` against `MockServer::start_refusing_as_context_overflow` and
 ///   asserts the plain-language sentence, so a `.context(...)` added there
 ///   turns it red. Verified by making that exact edit (ROCMAI-1407).
-/// - `provider_stream_chat_with_callback` is **not** guarded by any Gherkin
-///   scenario. Its only production caller is `rocm serve`'s post-launch smoke
-///   test in `serve_summary.rs`, and no e2e scenario drives that path to a
-///   context overflow. It is guarded by the unit test
+/// - `provider_stream_chat_with_callback` and
+///   `provider_stream_chat_to_service_with_callback` are **not** guarded by any
+///   Gherkin scenario. The latter's only production caller is `rocm serve`'s
+///   post-launch smoke test in `serve_summary.rs`, and no e2e scenario drives
+///   that path to a context overflow. Both are guarded by the unit test
 ///   `a_streamed_refusal_carries_the_engines_body_and_an_overflow_is_explained`
-///   below, which calls this function directly against a mocked overflow
-///   refusal and asserts the rewritten sentence via `error.to_string()`: a
-///   `.context(...)` wrap added at that call site would turn that test red,
-///   not reach CI silently.
+///   below, which calls `provider_stream_chat_with_callback` directly against a
+///   mocked overflow refusal and asserts the rewritten sentence via
+///   `error.to_string()`: a `.context(...)` wrap added at either call site
+///   would turn that test red, not reach CI silently.
 ///
 /// chat-24 is no help to either: it drives the dashboard, which reaches
 /// `context_overflow_message` through `chat_runtime.rs`'s own
@@ -2665,6 +2723,7 @@ pub(crate) mod tests {
     ) -> Result<(
         crate::test_support::TestRoot,
         AppPaths,
+        ManagedServiceRecord,
         thread::JoinHandle<Result<String>>,
     )> {
         ready_service_answering_chat_with(name, answer_then_die_on_a_chunk_boundary)
@@ -2689,13 +2748,17 @@ pub(crate) mod tests {
     }
 
     /// A ready local service whose engine answers the chat request with
-    /// `respond` (after answering any `/v1/models` listing itself).
+    /// `respond` (after answering any `/v1/models` listing itself). Returns the
+    /// written record alongside the paths and server thread so a caller can
+    /// smoke-test it by its own `service_id`/`endpoint_url` rather than a
+    /// fresh model-name lookup.
     fn ready_service_answering_chat_with(
         name: &str,
         mut respond: impl FnMut(&mut TcpStream) -> Result<()> + Send + 'static,
     ) -> Result<(
         crate::test_support::TestRoot,
         AppPaths,
+        ManagedServiceRecord,
         thread::JoinHandle<Result<String>>,
     )> {
         let (root, paths) = temp_app_paths(name);
@@ -2723,7 +2786,7 @@ pub(crate) mod tests {
         ready.status = "ready".to_owned();
         ready.inference_verified_at_unix_ms = Some(1);
         ready.write()?;
-        Ok((root, paths, server))
+        Ok((root, paths, ready, server))
     }
 
     /// How long a client may take to notice the closed connection. A spinning
@@ -2765,7 +2828,7 @@ pub(crate) mod tests {
 
     #[test]
     fn local_provider_stream_chat_fails_when_engine_dies_mid_chunked_stream() -> Result<()> {
-        let (root, paths, server) =
+        let (root, paths, _ready, server) =
             ready_service_that_dies_mid_chunked_stream("local-provider-chunked-truncated")?;
         let client_paths = paths.clone();
         let (sender, receiver) = mpsc::channel();
@@ -2828,8 +2891,12 @@ pub(crate) mod tests {
     // `serve_smoke_test_fails_and_summary_says_so_when_engine_dies_mid_chunked_stream`
     // also renders the summary from the outcome. What the smoke test detects
     // and what it does not is stated in the docs of `run_smoke_test` and
-    // `SmokeOutcome` in serve_summary.rs, including the false pass that routing
-    // by model name allows.
+    // `SmokeOutcome` in serve_summary.rs.
+    // `serve_smoke_test_fails_a_dead_launch_even_when_an_older_service_answers_the_same_model`
+    // below is the ROCMAI-2055 regression test: routing to the launched
+    // service's own `service_id`/`endpoint_url`, rather than a fresh model-name
+    // lookup, is what keeps an older ready service sharing that model from
+    // masking a dead launch as a pass.
 
     /// `rocm serve`'s post-launch smoke test is the CLI's streaming consumer. An
     /// engine that dies mid-answer must make the smoke test fail, and the
@@ -2891,16 +2958,128 @@ pub(crate) mod tests {
         name: &str,
         respond: impl FnMut(&mut TcpStream) -> Result<()> + Send + 'static,
     ) -> Result<crate::serve_summary::SmokeOutcome> {
-        let (root, paths, server) = ready_service_answering_chat_with(name, respond)?;
+        let (root, paths, ready, server) = ready_service_answering_chat_with(name, respond)?;
         let (sender, receiver) = mpsc::channel();
+        let service_id = ready.service_id.clone();
+        let endpoint_url = ready.endpoint_url;
         thread::spawn(move || {
-            let _ = sender.send(crate::serve_summary::run_smoke_test(&paths, "Qwen/Qwen3.5"));
+            let _ = sender.send(crate::serve_summary::run_smoke_test(
+                &paths,
+                &service_id,
+                &endpoint_url,
+                "Qwen/Qwen3.5",
+            ));
         });
         let (outcome, served) = client_then_server(&receiver, server);
         fs::remove_dir_all(root).ok();
         let smoke = outcome.map_err(|_| anyhow::anyhow!("the smoke test never returned"))?;
         served.transpose()?;
         Ok(smoke)
+    }
+
+    /// ROCMAI-2055 regression: the false pass this guards against needs two
+    /// services, both ready and both serving the same model — an older one
+    /// with a live engine behind it, and the service the launch just reported,
+    /// whose port nothing answers on (the engine died the moment after it
+    /// confirmed ready, before this smoke test ran). `run_smoke_test` is given
+    /// the *new* service's own `service_id`/`endpoint_url`, exactly as
+    /// `serve_cmd.rs` passes `report.service_id`/`report.endpoint_url`, and
+    /// must fail rather than quietly answer from the older service that
+    /// happens to share its model name.
+    ///
+    /// Before this fix, `run_smoke_test` took only a model name and resolved
+    /// the server to hit via `select_local_chat_service`'s scan of every
+    /// managed service (`ready_local_services`, which probes each and drops
+    /// any that does not answer). The dead new service fails that probe and is
+    /// dropped from the scan entirely, leaving the older live one as the only
+    /// remaining candidate with a matching model — so the old routing would
+    /// resolve to it and report `Measured`, a false pass on the dead launch.
+    /// Routing straight to the launched service's own endpoint, as the fixed
+    /// `run_smoke_test` does, never considers the older service at all: the
+    /// dead port refuses the connection and the outcome is `Failed`.
+    #[test]
+    fn serve_smoke_test_fails_a_dead_launch_even_when_an_older_service_answers_the_same_model()
+    -> Result<()> {
+        let (root, paths) =
+            temp_app_paths("serve-smoke-dead-launch-shadowed-by-older-ready-service");
+        paths.ensure()?;
+
+        // The older, still-live service: answers its own `/v1/models` listing
+        // and has already latched inference-verified, so `ready_local_services`
+        // counts it as `Serving` without needing a real completion from it.
+        let older_listener = TcpListener::bind("127.0.0.1:0")?;
+        let older_port = older_listener.local_addr()?.port();
+        let _older_server = spawn_local_provider_test_server(
+            older_listener,
+            "Qwen/Qwen3.5",
+            |stream, _request| {
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                )?;
+                write!(
+                    stream,
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"hi\"}}}}]}}\n\ndata: [DONE]\n\n"
+                )?;
+                stream.flush()?;
+                Ok(())
+            },
+        );
+        let mut older = ManagedServiceRecord::new(
+            &paths,
+            "svc-older",
+            "vllm",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            older_port,
+            "managed",
+            100,
+            None,
+            None,
+            None,
+        );
+        older.status = "ready".to_owned();
+        older.inference_verified_at_unix_ms = Some(1);
+        older.write()?;
+
+        // The just-launched service: a port nothing listens on (bound, then
+        // immediately dropped), so any connection to it is refused the way a
+        // died-right-after-ready engine's would be.
+        let dead_listener = TcpListener::bind("127.0.0.1:0")?;
+        let dead_port = dead_listener.local_addr()?.port();
+        drop(dead_listener);
+        let mut launched = ManagedServiceRecord::new(
+            &paths,
+            "svc-just-launched",
+            "vllm",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            dead_port,
+            "managed",
+            200,
+            None,
+            None,
+            None,
+        );
+        launched.status = "ready".to_owned();
+        launched.write()?;
+
+        let outcome = crate::serve_summary::run_smoke_test(
+            &paths,
+            &launched.service_id,
+            &launched.endpoint_url,
+            "Qwen/Qwen3.5",
+        );
+        fs::remove_dir_all(root).ok();
+
+        assert!(
+            matches!(outcome, crate::serve_summary::SmokeOutcome::Failed(_)),
+            "a dead just-launched service was smoke-tested as ready, via the \
+             older service sharing its model: {outcome:?}"
+        );
+        Ok(())
     }
 
     /// A chat request that completes without error is not a failed smoke test
