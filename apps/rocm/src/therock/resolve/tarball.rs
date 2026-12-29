@@ -482,6 +482,33 @@ mod tests {
         );
     }
 
+    /// The `Next`-layout path, where the two-component build actually ships
+    /// (`therock-dist-linux-gfx120X-all-7.9.tar.gz`): this filter stands
+    /// *after* the Release channel's stable check (see
+    /// `release_tarball_selection_accepts_two_component_stable_version`), so a
+    /// fix to one of the two gates without the other still drops this build
+    /// here even though it clears the first filter.
+    #[test]
+    fn next_release_tarball_selection_accepts_two_component_stable_version() {
+        let platform = platform_tarball_token();
+        let files = vec![TarballIndexFile {
+            name: format!("therock-dist-{platform}-gfx120X-all-7.9.tar.gz"),
+            mtime: 1.0,
+        }];
+
+        assert_eq!(
+            select_tarball_candidate(
+                &files,
+                TheRockChannel::Release,
+                SourceLayout::Next,
+                "gfx120X-all",
+                None
+            )
+            .map(|(_, version)| version),
+            Some("7.9".to_owned())
+        );
+    }
+
     /// The next nightly catalog lists `-tests-` beside the real archive with a
     /// later mtime; its prerelease version must still select the real one.
     #[test]

@@ -451,3 +451,16 @@ Feature: TheRock "next" ROCm 10 install layout
     Given a ROCm 10 pip index fixture whose newest release is a two-component version
     When the user previews a wheel SDK install for arch gfx1200 with no version pin
     Then the preview selects the two-component release as the newest ROCm version
+
+  # The tarball-format counterpart to therock-next-27, on the code path the
+  # ticket's own reproduction evidence named
+  # (`therock-dist-linux-gfx120X-all-7.9.tar.gz`):
+  # `select_tarball_candidate`'s `Next`-layout filter is a separate gate from
+  # the wheel resolver's stable-version check, so therock-next-27 alone does
+  # not cover it. Linux-only for the same reason as therock-next-04:
+  # `--format tarball` is rejected outright on Windows.
+  @id:therock-next-28-tarball-release-channel-accepts-two-component-version @requires-os:linux
+  Scenario: therock-next-28 - An unpinned release tarball install does not silently drop a two-component newest release
+    Given a ROCm 10 tarball fixture whose newest release is a two-component version
+    When the user previews a tarball SDK install for arch gfx1200 with no version pin
+    Then the preview selects the two-component release as the newest ROCm tarball artifact

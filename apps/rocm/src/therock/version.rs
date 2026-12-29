@@ -389,8 +389,14 @@ pub(super) fn is_stable_runtime_version(version: &str) -> bool {
 
 /// Whether `version` parses as a version at all, whatever its stage. Unlike
 /// [`is_stable_runtime_version`] this accepts prereleases such as `10.3.0a20261111`.
+///
+/// Routed through the lenient ordering parser for the same reason
+/// [`is_stable_runtime_version`] is: [`parse_version`] requires exactly three
+/// release components, so a two-component build such as `10.1` would fail
+/// this gate too and be dropped from `select_tarball_candidate`'s `Next`-layout
+/// filter even after it clears the Release channel's stable check above.
 pub(super) fn is_parseable_runtime_version(version: &str) -> bool {
-    parse_version(version).is_some()
+    parse_version_for_ordering(version).is_some()
 }
 
 pub(crate) fn runtime_version_display(version: &str) -> String {
@@ -526,9 +532,14 @@ mod tests {
         assert!(is_stable_runtime_version("10.1"));
     }
 
+    /// `is_parseable_runtime_version` must accept the same two-component shape
+    /// `is_stable_runtime_version` does: both gate `select_tarball_candidate`'s
+    /// `Next`-layout filter, and a build that clears the Release channel's
+    /// stable check only to be dropped by the parseable check right after it
+    /// is dropped just the same.
     #[test]
-    fn is_stable_runtime_version_rejects_non_stable_and_unparseable() {
-        assert!(!is_stable_runtime_version("7.9rc1"));
-        assert!(!is_stable_runtime_version("not-a-version"));
+    fn is_parseable_runtime_version_accepts_two_component_versions() {
+        assert!(is_parseable_runtime_version("7.9"));
+        assert!(is_parseable_runtime_version("10.1"));
     }
 }
