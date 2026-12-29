@@ -296,8 +296,10 @@ pub(crate) fn gfx_target_from_amd_pci_device_id(device_id: &str) -> Option<&'sta
         // (gfx1152).
         "150e" => Some("gfx1150"),
         "1114" => Some("gfx1152"),
-        // 1586 Strix Halo (Ryzen AI Max) ships a 890M-class RDNA3.5 iGPU that
-        // ROCm reports as gfx1151. As reported in ROCm/rocm-cli#449: on a
+        // 1586 Strix Halo (Ryzen AI Max) ships an RDNA3.5 iGPU that ROCm
+        // reports as gfx1151: a real `rocminfo` capture from such a host
+        // (`tests/fixtures/rocminfo_gfx1151_apu.txt`) names the GPU agent's
+        // `Chip ID` as `5510(0x1586)`. As reported in ROCm/rocm-cli#449: on a
         // host whose pci.ids predates this device, lspci has no name for it
         // either, so without this row the device was unidentifiable by id or
         // name.

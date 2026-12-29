@@ -2419,7 +2419,7 @@ async fn assert_no_amdgpu_fault_evidence(world: &mut E2eWorld) {
     }
 }
 
-/// The six AMD GPUs `examine-71` puts on the PCI bus, as `lspci -nn -D`
+/// The seven AMD GPUs `examine-71` puts on the PCI bus, as `lspci -nn -D`
 /// prints them: `(PCI address, gfx target, integrated, lspci line)`.
 ///
 /// Which door answers each row: the RX 7900 XTX its marketing name (its device
@@ -2429,11 +2429,13 @@ async fn assert_no_amdgpu_fault_evidence(world: &mut E2eWorld) {
 /// would also resolve); Krackan Point and Renoir their device
 /// ids (`1114`, `1636`), which the scan asks before the name, so their
 /// codenames are never consulted here; the Granite Ridge iGPU its device id
-/// (`13c0`) too, whatever its name; and Mendocino its codename alone, its
+/// (`13c0`) too, whatever its name; the Strix Halo iGPU its device id (`1586`)
+/// alone as well, planted bare like Raphael's since no current `pci.ids`
+/// names it either; and Mendocino its codename alone, its
 /// device id (`1506`) being in no table. So the RX 7900 XTX row fails alone if
-/// the name door regresses, the Raphael row if the device-id door does, and the
-/// Mendocino row if the codename rows do. The Renoir and Krackan Point codename
-/// rows are covered one level down, by
+/// the name door regresses, the Raphael or Strix Halo row if the device-id
+/// door does, and the Mendocino row if the codename rows do. The Renoir and
+/// Krackan Point codename rows are covered one level down, by
 /// `examine_names_a_gpu_by_its_codename_from_the_shared_table`.
 const PCI_BUS_GPUS: &[(&str, &str, bool, &str)] = &[
     (
@@ -2472,6 +2474,13 @@ const PCI_BUS_GPUS: &[(&str, &str, bool, &str)] = &[
          [AMD/ATI] Granite Ridge [Radeon Graphics] [1002:13c0] (rev c9)",
     ),
     (
+        "0000:17:00.0",
+        "gfx1151",
+        true,
+        "0000:17:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. \
+         [AMD/ATI] Device [1002:1586] (rev c1)",
+    ),
+    (
         "0000:05:00.0",
         "gfx1037",
         true,
@@ -2480,8 +2489,8 @@ const PCI_BUS_GPUS: &[(&str, &str, bool, &str)] = &[
     ),
 ];
 
-#[given("a machine whose PCI bus lists a Radeon RX 7900 XTX and five integrated AMD GPUs")]
-async fn machine_with_six_amd_gpus_on_the_bus(world: &mut E2eWorld) {
+#[given("a machine whose PCI bus lists a Radeon RX 7900 XTX and six integrated AMD GPUs")]
+async fn machine_with_seven_amd_gpus_on_the_bus(world: &mut E2eWorld) {
     plant_pci_bus(world, PCI_BUS_GPUS, &[]);
 }
 

@@ -1022,8 +1022,9 @@ fn apply_kernel_gpu_membership(e: &mut Examination, nodes: &[crate::KfdGpuNode])
         //   longer pairs a codename's `true` with an empty one), but the rule
         //   does not assume that, so a `true` reached any other way is kept.
         //   [`apu_verdict_from_target`] decides: an APU-family target
-        //   makes it `Some(true)` (a nameless Strix Halo "Device" row would
-        //   otherwise read as discrete), and any other keeps the scan's verdict.
+        //   makes it `Some(true)` (a Raven Ridge row, identified by neither
+        //   table, would otherwise read as discrete), and any other keeps the
+        //   scan's verdict.
         if !node.gfx_target.is_empty() && !gpu.gfx_target.eq_ignore_ascii_case(&node.gfx_target) {
             gpu.is_apu = if gpu.gfx_target.is_empty() {
                 apu_verdict_from_target(gpu.is_apu, &node.gfx_target)
@@ -1344,11 +1345,12 @@ mod tests {
                 // The same target in other case is the same target: kept as
                 // spelled, not replaced.
                 entry("AMD Navi 31", "GFX1100", false, "0000:68:00.0"),
-                // Filling an empty target with one in an APU family: the
-                // nameless Strix Halo row, whose scan verdict is the default
-                // `false`, becomes an APU.
+                // Filling an empty target with one in an APU family: a Raven
+                // Ridge row, identified by neither table and so left with no
+                // target and the scan's default `false`, becomes an APU.
                 entry(
-                    "Advanced Micro Devices, Inc. [AMD/ATI] Device",
+                    "Advanced Micro Devices, Inc. [AMD/ATI] Raven Ridge \
+                     [Radeon Vega Series / Radeon Vega Mobile Series]",
                     "",
                     false,
                     "0000:67:00.0",

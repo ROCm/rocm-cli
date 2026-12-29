@@ -1032,11 +1032,22 @@ fn folding_in_rocminfo_only_ever_adds_knowledge() {
         e
     };
 
+    // The premise the first bullet rests on: the PCI scan alone, before any
+    // agent runs, already resolves 1586 to gfx1151 and its APU family. Pinned
+    // here so the fold's "leaves a matched target unchanged" claim below is
+    // actually exercised against a row the scan resolved, not one the fold
+    // would have filled in regardless.
+    let halo_scanned = pci_scanned("Device", "1586", "0000:66:00.0");
+    assert_eq!(
+        halo_scanned.gfx_target, "gfx1151",
+        "the device-id table must resolve 1586 on its own, before any agent runs: {halo_scanned:?}"
+    );
+
     let halo = host("Device", "1586", "gfx1151");
     assert_eq!(halo.gpus[0].gfx_target, "gfx1151", "{:?}", halo.gpus);
     assert!(
         halo.has_apu && !halo.has_discrete_amd,
-        "a gfx1151 agent establishes the APU verdict the PCI scan could not: {:?}",
+        "a matching gfx1151 agent must leave the PCI scan's own APU verdict standing: {:?}",
         halo.gpus
     );
 
