@@ -2408,15 +2408,18 @@ instead of `ready`, and a note gives the reason and points at
 `rocm logs --service <id>`. ROCm CLI does not stop the server, and the command
 still exits 0.
 
-The smoke test is one small chat request. It fails on:
+The smoke test is one small chat request, sent to the service `rocm serve` just
+launched by that service's own id and endpoint rather than by a fresh lookup of
+every ready service serving the model name — so an older, already-ready service
+that happens to serve the same model can no longer be found in the dead
+launch's place and answer for it. It fails on:
 
-- a refused connection, a timeout, or an HTTP error status other than 200;
+- a refused connection, a timeout, or an HTTP error status other than 200, from
+  that same just-launched endpoint;
 - a streamed `data:` line that is not valid JSON, an error reported inside the
   response stream, or a response that ends before its declared length or
   chunked framing is complete; or
-- errors on ROCm CLI's own side (finding no ready local service to send the
-  request to, failing to read an entry in the services directory, or failing to
-  write its audit-log entry after the stream).
+- ROCm CLI's own side failing to write its audit-log entry after the stream.
 
 An answer with no text is not a failure, because a reasoning model can spend its
 small token budget before emitting any; the figures are then empty.
@@ -2424,9 +2427,7 @@ small token budget before emitting any; the figures are then empty.
 The smoke test cannot detect a 200 response that carries no stream data (an
 HTML page or plain JSON) or a stream with no length or chunked framing that the
 server closes partway through after any token, so the summary reads `ready` for
-those. Because the request is addressed by model name, if the new server is
-dead while an older ready server serves the same model name, that older server
-answers and the summary reads `ready` with its figures.
+those.
 
 A model that is still loading is not reported as a finished "not ready"
 summary. The wait fails, and `rocm serve` exits non-zero, when:

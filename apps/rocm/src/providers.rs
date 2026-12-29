@@ -334,12 +334,16 @@ pub(crate) fn provider_stream_chat_to_service_with_callback(
 ///   `provider_stream_chat_to_service_with_callback` are **not** guarded by any
 ///   Gherkin scenario. The latter's only production caller is `rocm serve`'s
 ///   post-launch smoke test in `serve_summary.rs`, and no e2e scenario drives
-///   that path to a context overflow. Both are guarded by the unit test
+///   that path to a context overflow. Each has its own unit test driving a
+///   mocked overflow refusal through its own call site and asserting the
+///   rewritten sentence, so a `.context(...)` wrap added at either turns its
+///   own test red, not reach CI silently:
 ///   `a_streamed_refusal_carries_the_engines_body_and_an_overflow_is_explained`
-///   below, which calls `provider_stream_chat_with_callback` directly against a
-///   mocked overflow refusal and asserts the rewritten sentence via
-///   `error.to_string()`: a `.context(...)` wrap added at either call site
-///   would turn that test red, not reach CI silently.
+///   below calls `provider_stream_chat_with_callback` directly, and
+///   `serve_smoke_test_explains_a_context_overflow_refusal_from_the_launched_service`
+///   drives `provider_stream_chat_to_service_with_callback`'s own call site
+///   through `run_smoke_test`, exactly as the smoke test reaches it in
+///   production.
 ///
 /// chat-24 is no help to either: it drives the dashboard, which reaches
 /// `context_overflow_message` through `chat_runtime.rs`'s own
@@ -3082,6 +3086,42 @@ pub(crate) mod tests {
             matches!(outcome, crate::serve_summary::SmokeOutcome::Failed(_)),
             "a dead just-launched service was smoke-tested as ready, via the \
              older service sharing its model: {outcome:?}"
+        );
+        Ok(())
+    }
+
+    /// Guards `provider_stream_chat_to_service_with_callback`'s own
+    /// `.context(...)`-free path to `explain_chat_error` (see the doc comment
+    /// above that function): routed through `run_smoke_test`, exactly as `rocm
+    /// serve`'s post-launch smoke test calls it, a context-overflow refusal
+    /// from the just-launched service must still come back as the
+    /// plain-language sentence rather than the raw status line, so the user
+    /// reads a `smoke test failed` note they can act on instead of an opaque
+    /// `400 Bad Request`.
+    #[test]
+    fn serve_smoke_test_explains_a_context_overflow_refusal_from_the_launched_service() -> Result<()>
+    {
+        let smoke = smoke_outcome_against(
+            "serve-smoke-context-overflow",
+            |stream: &mut TcpStream| {
+                write!(
+                    stream,
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    LOCAL_CONTEXT_OVERFLOW_BODY.len(),
+                    LOCAL_CONTEXT_OVERFLOW_BODY
+                )?;
+                Ok(())
+            },
+        )?;
+        let crate::serve_summary::SmokeOutcome::Failed(reason) = smoke else {
+            anyhow::bail!(
+                "a context-overflow refusal from the launched service was reported as measured"
+            );
+        };
+        assert!(
+            reason.starts_with("This request is larger than the model's context window"),
+            "the smoke test's own call site must still explain an overflow refusal, not report \
+             its status line: {reason}"
         );
         Ok(())
     }
