@@ -3241,7 +3241,7 @@ echo " + vllm==0.32.1.dev1+g25f4ec829.d2026120${n}x.rocm103" >&2"#,
         let ten_two = vllm_rocm_discover_build("10.2.0").expect("10.2 row");
         let pins = ten_two.torch_pins().expect("10.2 pins");
         let exact = |release: &'static str| {
-            rocm_core::torch_stack::TorchStackPins {
+            rocm_core::torch_stack::VerifiedTorchStack {
                 torchaudio: VersionPin::Exact(release),
                 ..*pins
             }

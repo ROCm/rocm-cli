@@ -319,8 +319,8 @@ Expected result:
   `libraries`, and `devel` only when `--devel` is passed), alongside pinned
   `torchaudio` from the TheRock index. For ROCm 10, the plan's
   `torchaudio_selection:` line says whether that torchaudio is the
-  hardware-verified build for the ROCm line (the vLLM ROCm 10.x row's exact
-  torchaudio pin, when that row has one) or the newest published one, which it
+  hardware-verified build for the ROCm line (the exact torchaudio pin in the
+  `rocm-core` torch stack table, when that line has one) or the newest published one, which it
   marks as not hardware-verified (a real install also logs that as a `Note:`).
   On a host with no detectable AMD GPU the preview prints its plan with
   `device_target: undetermined`, adds a `dry_run_refusal: a real install would

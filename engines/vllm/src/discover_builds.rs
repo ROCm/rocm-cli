@@ -4,7 +4,7 @@
 
 use anyhow::{Context, Result};
 use rocm_core::rocm_install::rocm_sdk_series_matches;
-use rocm_core::torch_stack::{self, TorchStackPins};
+use rocm_core::torch_stack::{self, VerifiedTorchStack};
 
 /// Where a [`VllmRocmDiscoverBuild`] row gets its torch, torchvision and
 /// torchaudio from.
@@ -52,7 +52,7 @@ impl VllmRocmDiscoverBuild {
     /// checks the SDK's installed trio against them.
     /// `every_discover_row_has_torch_pins_and_no_others_exist` holds that table to
     /// this one's lines, so the error is not reachable for a row of this table.
-    pub(crate) fn torch_pins(&self) -> Result<&'static TorchStackPins> {
+    pub(crate) fn torch_pins(&self) -> Result<&'static VerifiedTorchStack> {
         torch_stack::torch_stack_for(self.rocm_sdk_version).with_context(|| {
             format!(
                 "no torch stack is recorded for ROCm {}",

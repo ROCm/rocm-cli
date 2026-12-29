@@ -5,7 +5,10 @@
 //! Unmanaged ("legacy") ROCm install discovery.
 //!
 //! `LegacyRocmSummary`, the `discover_rocm_installs*` resolver family, the
-//! Linux-siblings/Windows-children layout search, and version ranking.
+//! Linux-siblings/Windows-children layout search, and version ranking. It also
+//! holds the helpers that read a ROCm version string (`rocm_release_triple`,
+//! `rocm_series`, `rocm_sdk_series_matches`), which the managed-SDK and vLLM
+//! torch-stack code share with it.
 
 use crate::distro_sdk::{DistroSdk, detect_distro_sdk};
 use crate::runtime_is_windows;
@@ -340,12 +343,7 @@ pub fn rocm_release_triple(version: &str) -> Option<(u64, u64, u64)> {
     let mut parts = version.trim().split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
-    let patch: String = parts
-        .next()?
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    Some((major, minor, patch.parse().ok()?))
+    Some((major, minor, leading_number(parts.next()?)?))
 }
 
 /// The `(major, minor)` of a ROCm version string, ignoring patch and any
@@ -353,12 +351,14 @@ pub fn rocm_release_triple(version: &str) -> Option<(u64, u64, u64)> {
 pub fn rocm_series(version: &str) -> Option<(u64, u64)> {
     let mut parts = version.trim().split('.');
     let major = parts.next()?.parse().ok()?;
-    let minor: String = parts
-        .next()?
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    Some((major, minor.parse().ok()?))
+    Some((major, leading_number(parts.next()?)?))
+}
+
+/// The number a version component starts with, ignoring what follows it
+/// (`0a20260423` is `0`); `None` when it does not start with a digit.
+fn leading_number(component: &str) -> Option<u64> {
+    let digits: String = component.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
 }
 
 /// Whether `recorded` and `table_key` name the same ROCm `major.minor` line,

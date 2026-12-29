@@ -38,7 +38,7 @@ impl VersionPin {
 
 /// The torch stack pinned for one ROCm `major.minor` line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TorchStackPins {
+pub struct VerifiedTorchStack {
     /// The ROCm line these pins are for, as `major.minor`. A recorded SDK version
     /// matches it by line, ignoring patch and any dev suffix
     /// ([`rocm_sdk_series_matches`]).
@@ -63,7 +63,7 @@ pub struct TorchStackPins {
     pub torchaudio: VersionPin,
 }
 
-impl TorchStackPins {
+impl VerifiedTorchStack {
     /// The torch, torchvision and torchaudio releases this line allows, in that
     /// order, each as the package name and its [`VersionPin`].
     pub const fn packages(&self) -> [(&'static str, VersionPin); 3] {
@@ -82,8 +82,8 @@ impl TorchStackPins {
 /// (`VLLM_ROCM_DISCOVER_BUILD_TABLE`, which keeps the vLLM-specific rest of each
 /// row): `every_discover_row_has_torch_pins_and_no_others_exist` in that crate's
 /// `discover_builds.rs` holds the two lists to the same lines.
-pub const TORCH_STACK_TABLE: &[TorchStackPins] = &[
-    TorchStackPins {
+pub const TORCH_STACK_TABLE: &[VerifiedTorchStack] = &[
+    VerifiedTorchStack {
         rocm_line: "10.0",
         torch_series: "2.12",
         torchvision_series: "0.27",
@@ -97,7 +97,7 @@ pub const TORCH_STACK_TABLE: &[TorchStackPins] = &[
         // the self-hosted lanes.
         torchaudio: VersionPin::Series("2.11"),
     },
-    TorchStackPins {
+    VerifiedTorchStack {
         rocm_line: "10.1",
         // 2.13, not 2.12: AMD's own `rocm/vllm:rocm10.1.0_..._vllm-0.29.0`
         // image (whose Dockerfile build args pin `TORCH_VERSION=2.13.0`,
@@ -119,7 +119,7 @@ pub const TORCH_STACK_TABLE: &[TorchStackPins] = &[
         // resolve the newest, `2.11.0.3`, so keep the known-good build exact.
         torchaudio: VersionPin::Exact("2.11.0.2"),
     },
-    TorchStackPins {
+    VerifiedTorchStack {
         rocm_line: "10.2",
         // 2.14 or newer, not 2.13: with `torch 2.13.0+rocm10.1.0`,
         // `import vllm._C` fails on the undefined symbol
@@ -137,7 +137,7 @@ pub const TORCH_STACK_TABLE: &[TorchStackPins] = &[
 /// the table has a row for it.
 ///
 /// `None` means no stack has been recorded for that line, not that none works.
-pub fn torch_stack_for(rocm_sdk_version: &str) -> Option<&'static TorchStackPins> {
+pub fn torch_stack_for(rocm_sdk_version: &str) -> Option<&'static VerifiedTorchStack> {
     TORCH_STACK_TABLE
         .iter()
         .find(|pins| rocm_sdk_series_matches(rocm_sdk_version, pins.rocm_line))

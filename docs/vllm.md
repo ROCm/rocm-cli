@@ -182,10 +182,12 @@ which has no row, so vLLM does not install on it. The staging host does publish
 10.3 vLLM builds (`.rocm103`), in the same `0.32` series as the 10.2 ones
 (`.rocm102`).
 
-One value flows the other way. A row's exact torchaudio pin, where it has one
-instead of a series, is also the hardware-verified build `rocm install sdk` pins
-for that ROCm line. The install reads it from this table instead of copying it,
-so set an exact torchaudio only for a build confirmed on hardware.
+The torch, torchvision and torchaudio pins of a line do not live in these rows.
+They are one table in `rocm-core` (`torch_stack`), keyed by the ROCm `major.minor`
+line, which this install and `rocm install sdk` both read, so the two cannot
+drift apart. An exact torchaudio pin in that table is the hardware-verified build
+`rocm install sdk` pins for the line, so set an exact torchaudio only for a build
+confirmed on hardware.
 
 Patch and any dev or pre-release suffix are still ignored within a row, because
 AMD rotates those constantly.
