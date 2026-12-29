@@ -1112,7 +1112,6 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
                 paths,
                 SandboxToolArg::StopServer,
                 Some(service_id.to_owned()),
-                true,
             )
         },
     )

@@ -1364,18 +1364,12 @@ pub(crate) mod tests {
         let expected = "No local server named `nope`. See `rocm services list --all`.";
         let errors = [
             render_service_logs_text(&paths, "nope").map(drop),
-            run_internal_sandbox_tool(
-                &paths,
-                SandboxToolArg::StopServer,
-                Some("nope".to_owned()),
-                true,
-            )
-            .map(drop),
+            run_internal_sandbox_tool(&paths, SandboxToolArg::StopServer, Some("nope".to_owned()))
+                .map(drop),
             run_internal_sandbox_tool(
                 &paths,
                 SandboxToolArg::RestartServer,
                 Some("nope".to_owned()),
-                true,
             )
             .map(drop),
         ];

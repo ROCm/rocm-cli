@@ -2786,6 +2786,38 @@ pub(crate) mod tests {
             .join("\n")
     }
 
+    /// Bare `rocm` returns early from `run()` before `dispatch()`, and its
+    /// interactive branch needs a terminal CI lacks, so the routing target is
+    /// read off the source: the launcher front door, not the dashboard or chat.
+    #[test]
+    fn bare_rocm_routes_to_the_launcher_front_door() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("main.rs");
+        let src = fs::read_to_string(path).expect("read apps/rocm/src/main.rs");
+        let body = strip_line_comments(&slice_braced_block(
+            &src,
+            "fn launch_default() -> Result<()> {",
+        ));
+        assert!(
+            body.contains("dash::run_launcher(false)"),
+            "bare `rocm` interactive branch must route to the launcher; body:\n{body}"
+        );
+    }
+
+    /// `status`, `bridge-snapshot` and `sandbox-run` were hidden `rocm`
+    /// commands nothing called; `rocmd` keeps `bridge-snapshot` and
+    /// `sandbox-run`. They are not `rocm` commands any more.
+    #[test]
+    fn retired_hidden_commands_are_not_rocm_commands() {
+        for retired in ["status", "bridge-snapshot", "sandbox-run"] {
+            assert!(
+                Cli::try_parse_from(["rocm", retired]).is_err(),
+                "`rocm {retired}` should be an unknown command"
+            );
+        }
+    }
+
     /// Native-Windows vLLM is refused for both serve and install, and each
     /// refusal names the way out for that action. Wording only: that the
     /// refusal fires before anything is launched or installed is proven by the
