@@ -318,15 +318,20 @@ pub fn prepend_runtime_paths(
 /// The `PATH` and `LD_LIBRARY_PATH` values that let a child process find a
 /// managed runtime's executables and libraries, as `(name, value)` pairs.
 ///
-/// Every engine that launches against a managed runtime builds its environment
-/// from this, so what each platform gets is decided here and nowhere else.
+/// Every engine that launches against a managed runtime (vLLM and Lemonade)
+/// builds its environment from this. ComfyUI's own copy of the rule
+/// (`apps/rocm/src/comfyui/runtime_env.rs`) has not moved here yet; it converges
+/// in the python-app step.
 ///
 /// `PATH` carries `path_entries` and, on Windows, `library_entries` after them:
 /// Windows resolves a DLL through `PATH`, and has no other search-path variable
 /// for it. `LD_LIBRARY_PATH` carries `library_entries` on Linux only. A value
 /// with no entry to put in it, and no `current_*` value to extend, is left out.
 /// `current_path` and `current_library_path` are the values the child would
-/// otherwise inherit, kept behind the runtime's entries.
+/// otherwise inherit, kept behind the runtime's entries. Every entry, the
+/// inherited ones included, is kept only if it exists and is not already in the
+/// value, so an inherited folder that is missing or repeated is dropped from
+/// the child's value.
 pub fn runtime_search_path_vars(
     path_entries: &[PathBuf],
     library_entries: &[PathBuf],
