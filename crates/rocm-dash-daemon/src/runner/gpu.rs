@@ -137,7 +137,7 @@ impl GpuStage {
         &mut self,
         tick_count: u64,
         sysinfo_refresh_ticks: u64,
-        gpu_reachable: bool,
+        wsl_gpu_reachable: bool,
         warnings: &mut Vec<String>,
     ) -> Vec<GpuMetrics> {
         // Power caps are static, so they refresh on the sysinfo cadence. Fetch
@@ -180,7 +180,7 @@ impl GpuStage {
             // reachable) the device pre-flight itself may have failed, or it
             // passed but the binary was missing/unresolvable/failed to run —
             // both causes are named since either is possible here.
-            warnings.push(if gpu_reachable {
+            warnings.push(if wsl_gpu_reachable {
                 "amd-smi is missing, unresolvable, or failed to run, even though a GPU was \
                  detected by other means (WSL ROCDXG bridge) - if it is installed, this GPU \
                  model may not be supported by the installed amd-smi/ROCm, or not supported on \

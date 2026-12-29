@@ -32,10 +32,12 @@
 //! [`crate::amd_smi_preflight_passes`]. It decides whether a real `amd-smi`
 //! process may start, so it requires `host_path("/dev/kfd")` *and* the real
 //! `/dev/kfd` to be readable. A simulated root can hide the GPU from it, but
-//! cannot start `amd-smi` on a machine without one. Every launch goes through
-//! it: `crate::amd_smi_json` (`serve`, `rocmd`) and the `rocm dash` collector in
-//! `rocm-dash-collectors`, which depends on this crate (EAI-8457) so as to call
-//! it rather than restate it.
+//! cannot start `amd-smi` on a machine without one. There are two launch
+//! routes and both run that one rule: the `rocm dash` collector in
+//! `rocm-dash-collectors` (which depends on this crate, EAI-8457, so as to call
+//! the function rather than restate it) calls it directly, and
+//! `crate::amd_smi_json` (`serve`, `rocmd`) runs the same `kfd_readable` check
+//! on the same device before it spawns.
 //!
 //! The WSL reachability verdict still substitutes for the whole device check,
 //! so the veto does not cover it.

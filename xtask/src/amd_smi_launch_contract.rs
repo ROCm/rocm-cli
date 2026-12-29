@@ -61,15 +61,15 @@ mod tests {
     const ALLOWED_CALLERS: &[(&str, &str)] = &[
         (
             "crates/rocm-core/src/amd_smi.rs",
-            "defines the resolver and the pre-flight `amd_smi_preflight_passes`, the one \
-             statement of the `/dev/kfd` rule, and calls the resolver from `amd_smi_json` — \
-             the synchronous launch path, which runs that pre-flight before it spawns",
+            "defines the resolver, the `/dev/kfd` rule (`kfd_readable`) and its public form \
+             `amd_smi_preflight_passes`, and calls the resolver from `amd_smi_json` — the \
+             synchronous launch path, which runs that rule before it spawns",
         ),
         (
             "apps/rocm/src/dash.rs",
             "resolves the path for the dashboard collector rather than launching anything \
              itself; `rocm-dash-collectors` calls `rocm_core::amd_smi_preflight_passes`, the \
-             same pre-flight `amd_smi_json` runs, before it spawns",
+             same rule `amd_smi_json` runs, before it spawns",
         ),
     ];
 
@@ -232,9 +232,20 @@ mod tests {
             "`{PREFLIGHT}` is no longer defined in crates/rocm-core/src/amd_smi.rs; update \
              ALLOWED_CALLERS and PREFLIGHT to the function that now states the rule"
         );
+        // Code only: the collector's docs quote the name, so a bare substring
+        // would stay green after the real use was removed. The use is a path
+        // handed on as a function (`spawn_blocking(rocm_core::..)`), not a
+        // call with `(`, so what follows the name must not extend it.
         let called = format!("rocm_core::{PREFLIGHT}");
+        let collector = read("crates/rocm-dash-collectors/src/amd_smi.rs");
         assert!(
-            read("crates/rocm-dash-collectors/src/amd_smi.rs").contains(&called),
+            collector.lines().any(|line| {
+                let code = strip_comment(line);
+                code.match_indices(&called).any(|(at, _)| {
+                    !code[at + called.len()..]
+                        .starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                })
+            }),
             "the dashboard collector no longer calls `{called}`, so its `amd-smi` launch is \
              not behind the pre-flight"
         );

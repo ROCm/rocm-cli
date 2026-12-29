@@ -9,9 +9,11 @@
 //! legacy locations, then to the bare `amd-smi` name for a `PATH` lookup.
 //!
 //! Launching goes through [`amd_smi_json`], which runs the `/dev/kfd` pre-flight
-//! first. [`amd_smi_preflight_passes`] is the one statement of that pre-flight;
-//! a launch site that cannot call [`amd_smi_json`] (the dashboard's async
-//! collector) calls it directly. The launch contract is checked by `xtask`'s
+//! first. The rule itself is written once, in `kfd_readable`.
+//! [`amd_smi_preflight_passes`] exposes it, against the same device, to a launch
+//! site that cannot call [`amd_smi_json`] (the dashboard's async collector);
+//! [`amd_smi_json`] runs `kfd_readable` itself, and a test pins that the two
+//! agree. The launch contract is checked by `xtask`'s
 //! `amd_smi_launch_contract.rs`.
 
 use std::ffi::{OsStr, OsString};
@@ -296,12 +298,12 @@ pub fn amd_smi_preflight_passes() -> bool {
 /// wave-through and the simulated-root routing can both be pinned from a test
 /// on an ordinary Linux host rather than only on WSL or under an E2E root.
 ///
-/// `wsl_gpu_reachable` may only ever be the WSL conjunction described on
+/// `wsl_reachable` may only ever be the WSL conjunction described on
 /// [`kfd_readable`]; it substitutes for the device open entirely, so widening it
 /// to any fail-open verdict would disable the gate on bare metal.
 #[cfg(target_os = "linux")]
-fn kfd_readable_with(wsl_gpu_reachable: bool, real_device: &Path, host_device: &Path) -> bool {
-    wsl_gpu_reachable
+fn kfd_readable_with(wsl_reachable: bool, real_device: &Path, host_device: &Path) -> bool {
+    wsl_reachable
         || (device_readable(real_device)
             && (host_device == real_device || device_readable(host_device)))
 }

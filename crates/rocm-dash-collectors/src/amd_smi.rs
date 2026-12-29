@@ -4,8 +4,9 @@
 
 //! amd-smi subprocess + JSON parse.
 //!
-//! Field paths and the GPU-device pre-flight are vendored from the TypeScript
-//! `AmdSmiProvider` in instinct-dash.
+//! Field paths are vendored from the TypeScript `AmdSmiProvider` in
+//! instinct-dash. The GPU-device pre-flight is not restated here: detection
+//! calls `rocm_core::amd_smi_preflight_passes`.
 
 use std::ffi::OsString;
 use std::io;
