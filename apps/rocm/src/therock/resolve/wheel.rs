@@ -53,7 +53,7 @@ use super::super::source::{
     gate_install_layout, resolve_source,
 };
 use super::super::version::{
-    ParsedVersion, compare_version_strings, is_stable_runtime_version, parse_version,
+    ParsedVersion, compare_version_strings, is_stable_runtime_version, parse_version, version_major,
 };
 use super::torchaudio::{TorchaudioPin, torchaudio_pin};
 use super::uv_access::{
@@ -1477,10 +1477,14 @@ fn highest_candidate_needs_next_python(
     if let Some(selector) = version_selector {
         candidates.retain(|version| selector.matches_version(version));
     }
+    // `version_major`, not `parse_version`'s strict three-component gate:
+    // `channel_rocm_candidates` already admits a two-component stable version
+    // such as `10.1` on the Release channel, so the newest candidate reaching
+    // here can be one and must not be read back out as unreadable.
     candidates
         .last()
-        .and_then(|version| parse_version(version))
-        .is_some_and(|parsed| parsed.major >= THEROCK_NEXT_MIN_MAJOR)
+        .and_then(|version| version_major(version))
+        .is_some_and(|major| major >= THEROCK_NEXT_MIN_MAJOR)
 }
 
 #[cfg(test)]
@@ -1780,6 +1784,16 @@ mod tests {
         assert!(!highest_candidate_needs_next_python(
             &["7.14.0".to_owned()],
             TheRockChannel::Nightly,
+            None,
+        ));
+
+        // A two-component stable candidate (`10.1`), which `channel_rocm_candidates`
+        // now admits on the Release channel, must be read the same way its
+        // fully-dotted spelling is: `parse_version`'s strict three-component
+        // gate used to read it as unreadable and report "no ROCm-10 Python needed".
+        assert!(highest_candidate_needs_next_python(
+            &["10.1".to_owned()],
+            TheRockChannel::Release,
             None,
         ));
     }

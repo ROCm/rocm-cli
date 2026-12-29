@@ -43,7 +43,7 @@ use super::resolve::{
     resolve_tarball_artifact_with_timeout, wheel_runtime_composition,
 };
 use super::source::{SourceLayout, THEROCK_NEXT_MIN_MAJOR, TheRockChannel};
-use super::version::{parse_version, runtime_version_display, version_relation};
+use super::version::{runtime_version_display, version_major, version_relation};
 use super::{runtime_key, wheel_runtime_key};
 use crate::runtime_registry::{
     InstalledRuntimeManifest, WheelRuntimeComposition, load_runtime_manifests,
@@ -501,8 +501,12 @@ fn manifest_wheel_family_override(manifest: &InstalledRuntimeManifest) -> String
 /// other half of the answer, so a ROCm 10+ runtime counts as `Next` whichever
 /// layout it was read from.
 fn python_layout_of(manifest: &InstalledRuntimeManifest, layout: SourceLayout) -> SourceLayout {
-    let rocm_10_or_newer = parse_version(&manifest.version)
-        .is_some_and(|parsed| parsed.major >= THEROCK_NEXT_MIN_MAJOR);
+    // `version_major`, not `parse_version`'s strict three-component gate: a
+    // recorded manifest version can be a two-component stable release
+    // (`10.1`), which that gate reads as unparseable and `rocm_10_or_newer`
+    // would then wrongly be `false`.
+    let rocm_10_or_newer =
+        version_major(&manifest.version).is_some_and(|major| major >= THEROCK_NEXT_MIN_MAJOR);
     if layout == SourceLayout::Next || rocm_10_or_newer {
         SourceLayout::Next
     } else {
@@ -954,6 +958,26 @@ mod tests {
         assert_eq!(
             requirement_for_recorded_tag(&manifest, layout, Some("cp312")).tag,
             "cp312"
+        );
+    }
+
+    /// Same as above, but the recorded version is a two-component stable
+    /// release (`10.1`): `parse_version`'s strict three-component gate used
+    /// to read it as unparseable, so `rocm_10_or_newer` came back `false` and
+    /// this runtime kept the ROCm 7 Python instead of the ROCm-10 one.
+    #[test]
+    fn unpinned_release_recorded_as_canonical_with_two_component_version_keeps_rocm_10_python() {
+        let mut manifest = test_runtime_manifest("runtime-key", "therock-release:gfx94X-dcgpu", 0);
+        manifest.version = "10.1".to_owned();
+        manifest.source_layout_generation = Some("multi-arch-v2".to_owned());
+        assert_eq!(
+            manifest_source_layout(&manifest).unwrap(),
+            SourceLayout::Canonical
+        );
+
+        assert_eq!(
+            recorded_python_version(&manifest),
+            Some(super::super::NEXT_MANAGED_PYTHON_VERSION)
         );
     }
 

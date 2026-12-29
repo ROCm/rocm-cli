@@ -13,7 +13,8 @@
 //! Depends on `version` for the pin grammar.
 
 use super::version::{
-    VersionStage, normalize_requested_build_date, parse_version, runtime_version_build_date,
+    is_parseable_runtime_version, is_stable_runtime_version, normalize_requested_build_date,
+    runtime_version_build_date, version_major,
 };
 use anyhow::{Result, bail};
 use clap::ValueEnum;
@@ -283,11 +284,18 @@ pub(super) fn layout_serving(
         (TheRockChannel::Nightly, RuntimeVersionSelector::BuildDate(date)) => by_build_date(date),
         (TheRockChannel::Release, RuntimeVersionSelector::BuildDate(_)) => SourceLayout::Canonical,
         (_, RuntimeVersionSelector::Version(version)) => {
-            let Some(parsed) = parse_version(version) else {
+            // Read through the lenient ordering parser, not `parse_version`'s
+            // strict three-component gate: a two-component stable pin such as
+            // `10.1` is a build this CLI must route, not a shape to treat as
+            // unreadable. The readability gate stays first, so a pin that
+            // reads as nothing at all (`main`) still stays canonical exactly
+            // as the doc comment above promises, rather than reaching
+            // `runtime_version_build_date` on text that names no version.
+            if !is_parseable_runtime_version(version) {
                 return SourceLayout::Canonical;
-            };
-            let stable_next =
-                parsed.stage == VersionStage::Stable && parsed.major >= THEROCK_NEXT_MIN_MAJOR;
+            }
+            let stable_next = is_stable_runtime_version(version)
+                && version_major(version).is_some_and(|major| major >= THEROCK_NEXT_MIN_MAJOR);
             match channel {
                 TheRockChannel::Release if stable_next => SourceLayout::Next,
                 TheRockChannel::Release => SourceLayout::Canonical,
@@ -318,12 +326,11 @@ pub(super) fn select_source_layout(
     }
     if let Some(RuntimeVersionSelector::Version(version)) = version_selector
         && matches!(channel, TheRockChannel::Nightly)
-        && let Some(parsed) = parse_version(version)
-        && parsed.stage == VersionStage::Stable
+        && is_stable_runtime_version(version)
+        && let Some(major) = version_major(version)
     {
         bail!(
-            "ROCm {} and newer stable releases are published only on the release channel; re-run `rocm install sdk --channel release --version {version}`",
-            parsed.major
+            "ROCm {major} and newer stable releases are published only on the release channel; re-run `rocm install sdk --channel release --version {version}`"
         );
     }
     if family_resolution.raw_arch.is_none() {
@@ -442,6 +449,12 @@ mod tests {
             (TheRockChannel::Release, Some(v("10.0.0")), Next),
             (TheRockChannel::Release, Some(v("7.14.1")), Canonical),
             (TheRockChannel::Release, Some(v("7.9.0")), Canonical),
+            // A two-component stable pin (`10.1`) is the same shape
+            // `parse_version`'s strict three-component gate used to drop
+            // silently to `Canonical`; it must route exactly like its
+            // fully-dotted spelling.
+            (TheRockChannel::Release, Some(v("10.1")), Next),
+            (TheRockChannel::Release, Some(v("7.9")), Canonical),
             // Nightly pins: the last canonical build and the first next build
             // are adjacent days, so either side of that boundary is a row.
             (
@@ -462,6 +475,7 @@ mod tests {
             // A stable ROCm 10+ version on the nightly channel names a
             // release; it reaches the next layout so the refusal can say so.
             (TheRockChannel::Nightly, Some(v("10.0.0")), Next),
+            (TheRockChannel::Nightly, Some(v("10.1")), Next),
             // A pin this CLI cannot read, or a build date on the release
             // channel (which has no dated builds), says nothing about where it
             // lives: it stays canonical and fails there as it always has.
@@ -614,6 +628,22 @@ mod tests {
     fn rocm_10_pin_on_nightly_refuses_instead_of_resolving() {
         let exact = family_for_test("gfx120X-all", Some("gfx1200"));
         let pin = RuntimeVersionSelector::version("10.0.0").unwrap();
+
+        let error = select_source_layout(TheRockChannel::Nightly, &exact, Some(&pin))
+            .expect_err("the next layout has no nightly stream")
+            .to_string();
+
+        assert!(error.contains("--channel release"), "{error}");
+    }
+
+    /// The same refusal must fire for a two-component stable pin (`10.1`):
+    /// `parse_version`'s strict three-component gate used to read it as
+    /// unreadable and let it through to the next layout's nightly resolution
+    /// instead of refusing it.
+    #[test]
+    fn two_component_rocm_10_pin_on_nightly_refuses_instead_of_resolving() {
+        let exact = family_for_test("gfx120X-all", Some("gfx1200"));
+        let pin = RuntimeVersionSelector::version("10.1").unwrap();
 
         let error = select_source_layout(TheRockChannel::Nightly, &exact, Some(&pin))
             .expect_err("the next layout has no nightly stream")

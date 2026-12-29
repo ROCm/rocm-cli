@@ -447,6 +447,31 @@ fn arm_pip_fixture_env(world: &mut E2eWorld) {
         .push(("ROCM_CLI_THEROCK_NEXT_PIP_BASE", next.into()));
 }
 
+/// Writes the four-package pip index (`rocm`/`torch`/`torchvision`/
+/// `torchaudio`) `served` publishes, from each package's already-built list of
+/// `(version, wheel_tag, requires)` rows, and starts serving it.
+///
+/// Shared by every fixture that serves the next layout's pip index: they
+/// build those rows differently — `serve_two_next_builds` ties each build's
+/// row to the others' with the live preview index's dependency contract,
+/// while a simpler fixture may just list versions — but write them out the
+/// same way, so only the row-building belongs to the caller.
+fn write_next_pip_index(
+    world: &mut E2eWorld,
+    rocm: &[(&str, &str, Vec<String>)],
+    torch: &[(&str, &str, Vec<String>)],
+    torchvision: &[(&str, &str, Vec<String>)],
+    torchaudio: &[(&str, &str, Vec<String>)],
+) {
+    let served = root(world).join("therock-pip-fixtures").join("next");
+    write_fixture(&served.join("index.html"), &aggregate_root_html());
+    write_wheel_index_builds(&served.join("rocm"), "rocm", rocm);
+    write_wheel_index_builds(&served.join("torch"), "torch", torch);
+    write_wheel_index_builds(&served.join("torchvision"), "torchvision", torchvision);
+    write_wheel_index_builds(&served.join("torchaudio"), "torchaudio", torchaudio);
+    serve_pip_fixtures(world);
+}
+
 /// Two ROCm 10 builds on one ROCm 10 index, with each package's dependency
 /// contract shaped like the live preview index's: torch requires its exact
 /// `rocm` build, so pinning `rocm` carries it. The older build's torchvision
@@ -456,8 +481,6 @@ fn arm_pip_fixture_env(world: &mut E2eWorld) {
 /// nothing in its metadata ties it to a build. `torchaudio` lists the
 /// torchaudio builds the index publishes, each with its wheel tag.
 fn serve_two_next_builds(world: &mut E2eWorld, torchaudio: &[(&str, &str)]) {
-    let served = root(world).join("therock-pip-fixtures").join("next");
-    write_fixture(&served.join("index.html"), &aggregate_root_html());
     let builds = [
         (
             NEXT_ROCM_VERSION,
@@ -495,11 +518,7 @@ fn serve_two_next_builds(world: &mut E2eWorld, torchaudio: &[(&str, &str)]) {
         .iter()
         .map(|(version, wheel_tag)| (*version, *wheel_tag, Vec::new()))
         .collect::<Vec<_>>();
-    write_wheel_index_builds(&served.join("rocm"), "rocm", &rocm);
-    write_wheel_index_builds(&served.join("torch"), "torch", &torch);
-    write_wheel_index_builds(&served.join("torchvision"), "torchvision", &torchvision);
-    write_wheel_index_builds(&served.join("torchaudio"), "torchaudio", &torchaudio);
-    serve_pip_fixtures(world);
+    write_next_pip_index(world, &rocm, &torch, &torchvision, &torchaudio);
 }
 
 /// The older build also carries a torchaudio rebuild, as the live index does,
@@ -537,8 +556,6 @@ async fn pip_index_fixture_with_torchaudio_rebuilds_sharing_a_label(world: &mut 
 /// about either build lacking a match.
 #[given("a ROCm 10 pip index fixture whose newest release is a two-component version")]
 async fn pip_index_fixture_with_two_component_newest_release(world: &mut E2eWorld) {
-    let served = root(world).join("therock-pip-fixtures").join("next");
-    write_fixture(&served.join("index.html"), &aggregate_root_html());
     let rocm = [
         (NEXT_ROCM_VERSION, ANY_WHEEL_TAG, Vec::new()),
         (TWO_COMPONENT_NEXT_ROCM_VERSION, ANY_WHEEL_TAG, Vec::new()),
@@ -567,11 +584,7 @@ async fn pip_index_fixture_with_two_component_newest_release(world: &mut E2eWorl
             Vec::new(),
         ),
     ];
-    write_wheel_index_builds(&served.join("rocm"), "rocm", &rocm);
-    write_wheel_index_builds(&served.join("torch"), "torch", &torch);
-    write_wheel_index_builds(&served.join("torchvision"), "torchvision", &torchvision);
-    write_wheel_index_builds(&served.join("torchaudio"), "torchaudio", &torchaudio);
-    serve_pip_fixtures(world);
+    write_next_pip_index(world, &rocm, &torch, &torchvision, &torchaudio);
 }
 
 /// The pinned build's only torchaudio is a wheel this host cannot install, so
