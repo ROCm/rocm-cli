@@ -441,10 +441,8 @@ pub(crate) fn oom_memory_note(
 /// whose stream is a chunked or `Content-Length` body cut short yields
 /// [`SmokeOutcome::Failed`] with the reason, rather than failing the launch. So
 /// does any other error from the provider call, including ones whose reason is
-/// rocm's own wording rather than the engine's: no ready service found when it
-/// re-lists `/v1/models` (`select_local_chat_service` in providers.rs), a
-/// services-directory entry that cannot be read, and the audit-log write after
-/// the stream. A
+/// rocm's own wording rather than the engine's: the audit-log write after the
+/// stream. A
 /// request that completes without a content token is `Measured` with empty
 /// metrics, not a failure. An error reported in-band, as a `data:` payload
 /// inside a 200 stream, is detected and is `Failed` with the server's message,

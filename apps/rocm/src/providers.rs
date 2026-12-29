@@ -248,7 +248,11 @@ pub(crate) fn provider_stream_chat_with_callback(
 /// lookup, same error rewrite and audit trail as the dispatcher above. `model`
 /// comes from `request.model` rather than a freshly looked-up
 /// `ManagedServiceRecord::served_model_name`, since the caller already knows
-/// which service it means and so already knows the name it serves.
+/// which service it means and so already knows the name it serves. That is a
+/// caller-trusted invariant rather than one this function checks: nothing
+/// here verifies that `request.model` actually names what `service_id`/
+/// `endpoint_url` serves, so a caller that passes a mismatched trio sends the
+/// wrong `model` field to the right endpoint without this function noticing.
 pub(crate) fn provider_stream_chat_to_service_with_callback(
     paths: &AppPaths,
     service_id: &str,
