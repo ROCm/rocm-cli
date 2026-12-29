@@ -75,7 +75,7 @@ pub(crate) fn examine(
     // GPU, WSL, degraded) is surfaced in the output and the `--json` `status`
     // field, and the command exits 0; a genuine inability to examine propagates
     // as an error via `?`. With `--check` a host that is not ready also exits
-    // with `NOT_READY_EXIT_CODE`, after the report has been printed.
+    // with `exit_code::NOT_READY`, after the report has been printed.
     let paths = AppPaths::discover()?;
     let config = RocmCliConfig::load(&paths).unwrap_or_default();
     if json {
@@ -141,7 +141,7 @@ pub(crate) fn examine(
     exit_unless_ready(check, &summary)
 }
 
-/// With `--check`, the error `main()` turns into [`rocm_core::NOT_READY_EXIT_CODE`]
+/// With `--check`, the error `main()` turns into [`rocm_core::exit_code::NOT_READY`]
 /// when the host is not ready. It is `Ok` otherwise, and always without `--check`.
 ///
 /// The error is a `FixExitCode`, which `exit_code_for` unwraps without printing
@@ -149,7 +149,7 @@ pub(crate) fn examine(
 /// second line would repeat it.
 fn exit_unless_ready(check: bool, summary: &ExamineSummary) -> Result<()> {
     if check && !summary.readiness().ready {
-        return Err(crate::FixExitCode(rocm_core::NOT_READY_EXIT_CODE).into());
+        return Err(crate::FixExitCode(rocm_core::exit_code::NOT_READY).into());
     }
     Ok(())
 }

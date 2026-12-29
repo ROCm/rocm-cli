@@ -200,6 +200,7 @@ use crate::update_cmd::update;
 
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, FromArgMatches, Parser};
+use rocm_core::exit_code::{self, process_status};
 use rocm_core::{AppPaths, EndpointReadiness, RocmCliConfig, interactive_terminal};
 use rocm_engine_protocol::DevicePolicy;
 use std::fs;
@@ -239,7 +240,8 @@ fn reset_sigpipe() {}
 /// ordinary return path (`rocm fix`'s codes, the declined status other
 /// commands end a "no" with, see [`declined`], and `rocm examine --check`'s
 /// not-ready code), instead of calling `std::process::exit` mid-stack
-/// and skipping the `_log_guard` destructor held in `run()`.
+/// and skipping the `_log_guard` destructor held in `run()`. The code is one of
+/// `rocm_core::exit_code`'s.
 ///
 /// `exit_code_for` recovers the code via `downcast_ref`, which searches the
 /// whole error chain — wrapping the `fix()` call with `.context(...)` is
@@ -264,7 +266,7 @@ impl std::error::Error for FixExitCode {}
 /// the same as an error would repeat it. Returned through `exit_code_for`, so
 /// it must stay in the error chain like any [`FixExitCode`].
 fn declined() -> anyhow::Error {
-    FixExitCode(rocm_core::confirm::DECLINED_EXIT_CODE).into()
+    FixExitCode(exit_code::DECLINED).into()
 }
 
 /// Marker error carrying a clap usage/parse error's exit code back through
@@ -311,19 +313,19 @@ fn exit_code_for(result: Result<()>) -> ExitCode {
 /// read what the user would see.
 fn exit_code_reporting_to(result: Result<()>, stderr: &mut dyn Write) -> ExitCode {
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => process_status(exit_code::OK),
         Err(e) => {
             if let Some(FixExitCode(code)) = e.downcast_ref::<FixExitCode>() {
-                ExitCode::from(*code as u8)
+                process_status(*code)
             } else if let Some(ClapExitCode(code)) = e.downcast_ref::<ClapExitCode>() {
-                ExitCode::from(*code as u8)
+                process_status(*code)
             } else {
                 // Match the standard `Result<(), E>` `Termination` behavior exactly:
                 // ignore a failed write here rather than `eprintln!`, which panics.
                 // A caller with a closed stderr pipe must still see exit code 1, not
                 // a panic that replaces it.
                 let _ = writeln!(stderr, "{}", render_error_for_terminal(&e));
-                ExitCode::FAILURE
+                process_status(exit_code::INTERNAL)
             }
         }
     }
@@ -1413,10 +1415,15 @@ pub(crate) mod tests {
             let err = super::cli_command()
                 .try_get_matches_from(argv)
                 .expect_err("a malformed command line must be a parse error");
+            assert_eq!(
+                err.exit_code(),
+                exit_code::USAGE,
+                "{argv:?}: the table's usage code is the one clap exits with"
+            );
             let rendered = err.render().to_string();
             assert!(
                 rendered.lines().any(|line| line.starts_with("error:"))
-                    && !rendered.contains(rocm_core::fix_exit::UNKNOWN_ID_PREFIX),
+                    && !rendered.contains(rocm_core::exit_code::UNKNOWN_ID_PREFIX),
                 "{argv:?}: the description promises `error:` and no unknown-id message:\n{rendered}"
             );
             let result: Result<()> = Err(super::clap_exit_code(err));
@@ -1492,7 +1499,7 @@ pub(crate) mod tests {
         let rendered = err.render().to_string();
         assert!(
             rendered.lines().any(|line| line.starts_with("error:"))
-                && !rendered.contains(rocm_core::fix_exit::UNKNOWN_ID_PREFIX),
+                && !rendered.contains(rocm_core::exit_code::UNKNOWN_ID_PREFIX),
             "`--device-index -1` must be refused as a usage error:\n{rendered}"
         );
         let result: Result<()> = Err(super::clap_exit_code(err));

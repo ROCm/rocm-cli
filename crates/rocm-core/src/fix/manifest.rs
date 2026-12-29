@@ -8,7 +8,8 @@
 //! never stored beside it.
 
 use super::catalog::RECIPES;
-use super::options::{FixClass, exit};
+use super::options::FixClass;
+use crate::exit_code as exit;
 use serde::{Deserialize, Serialize};
 
 /// The version of the agreement between this binary and the tools that read its
@@ -217,32 +218,33 @@ mod tests {
     }
 
     /// `MEANINGS` claims to list every code `rocm fix` returns. The runners
-    /// return the `exit::` constants (held by
+    /// return the `exit_code` constants (held by
     /// `fix_runners_return_named_exit_constants_not_integers`), so the set of
     /// constants is the set of codes, and this holds the table to it: a new
-    /// constant fails here until it is described and published.
+    /// constant fails here until it is described and published, or named in
+    /// `SHARES_A_PUBLISHED_VALUE` because it is another command's name for a
+    /// number this table already publishes.
     #[test]
     fn every_exit_constant_is_published_and_nothing_else_is() {
-        let file = syn::parse_file(include_str!("options.rs")).expect("options.rs parses");
-        let exit_mod = file
+        // `USAGE` (every command's parser refusal) and `NOT_READY` (`rocm
+        // examine --check`) have the values of `unknown_id` and
+        // `not_applicable`. Publishing them too would name one number twice.
+        const SHARES_A_PUBLISHED_VALUE: [&str; 2] = ["USAGE", "NOT_READY"];
+        let file = syn::parse_file(include_str!("../exit_code.rs")).expect("exit_code.rs parses");
+        let mut declared: Vec<(String, i32)> = file
             .items
             .iter()
-            .find_map(|item| match item {
-                syn::Item::Mod(m) if m.ident == "exit" => m.content.as_ref(),
-                _ => None,
-            })
-            .expect("options.rs has an inline `mod exit`");
-        let mut declared: Vec<(String, i32)> = exit_mod
-            .1
-            .iter()
             .filter_map(|item| match item {
-                syn::Item::Const(c) if matches!(&*c.ty, syn::Type::Path(p) if p.path.is_ident("i32")) => {
+                syn::Item::Const(c)
+                    if matches!(&*c.ty, syn::Type::Path(p) if p.path.is_ident("i32"))
+                        && !SHARES_A_PUBLISHED_VALUE.contains(&c.ident.to_string().as_str()) =>
+                {
                     let syn::Expr::Lit(syn::ExprLit {
                         lit: syn::Lit::Int(value),
                         ..
                     }) = &*c.expr
                     else {
-                        panic!("exit::{} is not an integer literal", c.ident);
+                        panic!("exit_code::{} is not an integer literal", c.ident);
                     };
                     Some((
                         c.ident.to_string(),
@@ -258,7 +260,7 @@ mod tests {
         let declared_codes: Vec<i32> = declared.iter().map(|(_, code)| *code).collect();
         assert_eq!(
             declared_codes, published,
-            "every exit:: constant must have exactly one MEANINGS entry, and no entry may \
+            "every exit_code constant must have exactly one MEANINGS entry, and no entry may \
              publish a code no constant names; constants: {declared:?}"
         );
         // Name by name too: the published name is the constant's, lower-cased,
@@ -271,7 +273,7 @@ mod tests {
             assert_eq!(
                 meaning.name,
                 constant.to_lowercase(),
-                "exit::{constant} is published under another name"
+                "exit_code::{constant} is published under another name"
             );
         }
     }

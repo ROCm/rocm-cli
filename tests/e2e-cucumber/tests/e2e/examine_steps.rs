@@ -6696,7 +6696,7 @@ async fn assert_framework_without_json_is_refused(world: &mut E2eWorld) {
     // refusal is told apart from a run that failed.
     assert_eq!(
         world.cli_rc,
-        Some(2),
+        Some(rocm_core::exit_code::USAGE),
         "naming a framework alone must be a usage error"
     );
     let stderr = world.cli_stderr.as_deref().unwrap_or_default();
@@ -6727,7 +6727,8 @@ async fn assert_framework_with_the_full_report_is_refused(world: &mut E2eWorld) 
     let (stdout, stderr, rc) =
         crate::run_rocm(world, &["examine", "--verbose", "--framework", "skip"]);
     assert_eq!(
-        rc, 2,
+        rc,
+        rocm_core::exit_code::USAGE,
         "a framework with the full report must be a usage error:\n{stdout}\n{stderr}"
     );
     assert!(
@@ -6757,8 +6758,8 @@ async fn script_checks_readiness_from_json(world: &mut E2eWorld) {
 async fn assert_check_reports_not_ready(world: &mut E2eWorld) {
     assert_eq!(
         world.cli_rc,
-        Some(3),
-        "`examine --check` did not report a machine that is not ready with exit code 3:\n{}\n{}",
+        Some(rocm_core::exit_code::NOT_READY),
+        "`examine --check` did not report a machine that is not ready with `exit_code::NOT_READY`:\n{}\n{}",
         world.cli_output.as_deref().unwrap_or_default(),
         world.cli_stderr.as_deref().unwrap_or_default()
     );

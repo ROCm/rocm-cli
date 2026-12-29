@@ -42,6 +42,7 @@ mod download;
 pub mod endpoint_key;
 mod endpoint_readiness;
 pub mod examine;
+pub mod exit_code;
 pub mod fake_executable;
 pub mod fix;
 mod gfx_target;
@@ -172,8 +173,8 @@ pub use examine::{
 pub use fix::{
     CATALOG_CONTRACT_VERSION, CatalogManifest, DRY_RUN_NOTICE, FixOptions, FixPreview,
     LLAMACPP_BACKEND_CRASH_FIX_ID, ManifestEntry, ManifestPlatform, NON_INTERACTIVE_REFUSAL,
-    apply as apply_fix, catalog_manifest, catalog_manifest_json, exit as fix_exit, fix_plan_text,
-    fix_preview_text, list_recipes as list_fix_recipes,
+    apply as apply_fix, catalog_manifest, catalog_manifest_json, fix_plan_text, fix_preview_text,
+    list_recipes as list_fix_recipes,
 };
 pub use gfx_target::{
     GpuSupportLevel, VULKAN_ONLY_SUPPORT_CLAIM, VULKAN_UNCONFIRMED_CLAIM,
@@ -187,15 +188,15 @@ pub use gfx_target::{
 pub use hardware_root::host_path;
 pub use host_gpu::ldconfig_cache;
 pub use host_gpu::{
-    DEVICE_VISIBILITY_VARIABLES, DriverSummary, ExamineSummary, HostGpuSummary,
-    NOT_READY_EXIT_CODE, Readiness, SetupStage, VulkanDevice, VulkanEvidence, VulkanStatus,
-    VulkanSupport, WSL_GPU_PLUMBING_MISSING, WSL_ROCDXG_MISSING, WSL_ROCDXG_READY,
-    WindowsGpuListing, WslHostDriverProbe, WslSummary, default_engine_for_host,
-    default_engine_for_platform, detect_gpu_driver_version, detect_host_gfx_target,
-    detect_host_gpu_diagnostics, detect_host_gpu_summary, detect_host_unified_memory_gib,
-    detect_system_ram_gib, detect_vulkan_support, gpu_visibility_mask_in_effect,
-    has_usable_amd_gpu, is_amdgpu_device, is_wsl_host, pinned_gpu_name,
-    preferred_serve_engine_for_host_gpu_summary, usable_amd_gpu_indices, windows_amd_gpu_listing,
+    DEVICE_VISIBILITY_VARIABLES, DriverSummary, ExamineSummary, HostGpuSummary, Readiness,
+    SetupStage, VulkanDevice, VulkanEvidence, VulkanStatus, VulkanSupport,
+    WSL_GPU_PLUMBING_MISSING, WSL_ROCDXG_MISSING, WSL_ROCDXG_READY, WindowsGpuListing,
+    WslHostDriverProbe, WslSummary, default_engine_for_host, default_engine_for_platform,
+    detect_gpu_driver_version, detect_host_gfx_target, detect_host_gpu_diagnostics,
+    detect_host_gpu_summary, detect_host_unified_memory_gib, detect_system_ram_gib,
+    detect_vulkan_support, gpu_visibility_mask_in_effect, has_usable_amd_gpu, is_amdgpu_device,
+    is_wsl_host, pinned_gpu_name, preferred_serve_engine_for_host_gpu_summary,
+    usable_amd_gpu_indices, windows_amd_gpu_listing,
 };
 #[cfg(any(target_os = "linux", test))]
 use host_gpu::{KfdGpuNode, kfd_gpu_nodes_in};

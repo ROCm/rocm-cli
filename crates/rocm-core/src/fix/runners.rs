@@ -16,12 +16,13 @@ use super::consent::{
     CheckIn, DRY_RUN_NOTICE, QUERY_TIMEOUT, RUN_TIMEOUT, Step, StepFailure, confirm, fail,
     read_failure, run_step,
 };
-use super::options::{FixOptions, exit};
+use super::options::FixOptions;
 use super::render_group::{
     DEVICE_STAT_FORMAT, PlanReader, getent_answered, getent_args, no_target_reason,
     parse_device_stat, parse_getent_group, render_group_targets, usermod_args,
 };
 use crate::command_capture::{CommandCapture, CommandOutcome};
+use crate::exit_code as exit;
 use crate::probe_exec::{run, which};
 use crate::quoting::ps_single_quote_escape;
 #[cfg(test)]
@@ -746,8 +747,8 @@ fn run_hip_visible_devices_linux(opts: &FixOptions) -> i32 {
 /// Taking the rc path and the consent decision as parameters keeps this —
 /// unlike the fix-6 PATH runner, which derives both itself — testable end to end
 /// against a temp file, with no `$HOME` mutation and no dependency on whether
-/// stdin happens to be a terminal. Exit codes are the `exit` constants in
-/// `options.rs`, published as the manifest's `exit_codes`: 0 applied/dry-run/
+/// stdin happens to be a terminal. Exit codes are the `exit_code` constants in
+/// `exit_code.rs`, published as the manifest's `exit_codes`: 0 applied/dry-run/
 /// already-set, 4 write failed, 5 declined.
 fn pin_device_in_rc_file(
     rc_file: &Path,
@@ -1122,7 +1123,7 @@ mod tests {
 
     // ── Consent and mutation contract ──────────────────────────────
     //
-    // The manifest's `exit_codes` (the `exit` constants in `options.rs`) names six
+    // The manifest's `exit_codes` (the constants in `exit_code.rs`) names six
     // codes, and `skills/rocm-doctor/SKILL.md` tells an agent to go through
     // `--dry-run`, the user's OK and `--yes` because the CLI refuses on a
     // non-interactive shell without `--yes` and confirms before mutating.

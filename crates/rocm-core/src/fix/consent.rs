@@ -8,8 +8,8 @@
 //! code returned as one value, so a timeout cannot be reported as an exit code, nor an
 //! unfinished change as "NOT changed".
 
-use super::options::exit;
 use crate::command_capture::{CommandCapture, CommandOutcome};
+use crate::exit_code as exit;
 use crate::{runtime_is_linux, runtime_is_windows};
 use std::io::{IsTerminal, Write};
 use std::process::Command;

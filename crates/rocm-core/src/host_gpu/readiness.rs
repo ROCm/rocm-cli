@@ -12,13 +12,6 @@ use super::ExamineSummary;
 use super::render::ManagedSdk;
 use crate::gfx_target::{GpuSupportLevel, gpu_support_level_for_examine};
 
-/// The exit code of `rocm examine --check` when the host is not ready.
-///
-/// Distinct from 1 (the examination could not run), 2 (a usage error) and the
-/// shared declined status in [`crate::confirm::DECLINED_EXIT_CODE`], so a script
-/// can tell "examined, and not ready" from "could not examine".
-pub const NOT_READY_EXIT_CODE: i32 = 3;
-
 /// How far a host is from running a model: the first thing that stands in the way,
 /// or that nothing does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
