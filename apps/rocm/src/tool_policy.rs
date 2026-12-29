@@ -2404,28 +2404,6 @@ mod tests {
     }
 
     #[test]
-    fn config_set_permissions_classifies_as_approval() {
-        // Permission escalation MUST route through approval — the classifier
-        // routes every real `config` subcommand to Approval. Verify both modes.
-        for mode in ["full_access", "ask"] {
-            let action = chat_rocm_command_action_from_args(vec![
-                "config".to_owned(),
-                "set-permissions".to_owned(),
-                mode.to_owned(),
-            ])
-            .expect("config set-permissions classifies");
-            match action {
-                ChatRocmCommandAction::Approval { command_title, .. } => {
-                    assert_eq!(command_title, "Config");
-                }
-                other @ ChatRocmCommandAction::ReadOnly(_) => {
-                    panic!("config set-permissions {mode} must need approval, got {other:?}")
-                }
-            }
-        }
-    }
-
-    #[test]
     fn watcher_validator_rejects_unknown_and_invalid_mode() {
         // Unknown watcher id → rejected.
         let unknown = providers::ChatToolCall {
@@ -2592,7 +2570,6 @@ mod tests {
         ("config set-default-runtime", Approval),
         ("config clear-default-runtime", Approval),
         ("config set-telemetry", Approval),
-        ("config set-permissions", Approval),
         ("config set-planner-provider", Approval),
         ("config clear-planner-provider", Approval),
         ("config enable-provider", Approval),

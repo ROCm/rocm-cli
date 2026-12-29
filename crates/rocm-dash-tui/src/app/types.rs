@@ -555,7 +555,7 @@ pub struct PlannedAction {
 
 /// A surfaced mutating-tool approval awaiting the operator's decision (Phase 4).
 /// Reusable for any [`crate::tool_exec::ApprovalIntent`] (the same modal serves
-/// later phases: update/uninstall, permissions, plan). The modal owns keyboard
+/// later phases: update/uninstall, plan). The modal owns keyboard
 /// focus while `Some`; on Approve the `(name, arguments)` are replayed through
 /// `execute_approved`; on Deny/Cancel nothing runs.
 #[derive(Debug, Clone)]

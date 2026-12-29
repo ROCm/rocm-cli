@@ -11,9 +11,7 @@
 //! help list. The root `Command` these verbs hang off is in [`super`].
 
 use super::SUPPORTED_ENGINES;
-use crate::cli_args::{
-    InstallFormat, PermissionsModeArg, Provider, TelemetryModeArg, WatcherModeArg,
-};
+use crate::cli_args::{InstallFormat, Provider, TelemetryModeArg, WatcherModeArg};
 use crate::service_records::DEFAULT_SERVICE_PRUNE_MIN_AGE_HOURS;
 use crate::therock::TheRockChannel;
 use crate::{comfyui, storage};
@@ -667,11 +665,6 @@ pub(crate) enum ConfigCommand {
     SetTelemetry {
         /// Telemetry mode.
         mode: TelemetryModeArg,
-    },
-    /// Choose the assistant permissions mode (ask vs full access).
-    SetPermissions {
-        /// Permissions mode.
-        mode: PermissionsModeArg,
     },
     /// Choose the provider used for ambiguous natural-language plans.
     SetPlannerProvider {

@@ -40,14 +40,6 @@ These guidelines are project constraints for user-facing ROCm CLI flows.
   directory (`config_path` in [paths.rs](../crates/rocm-core/src/paths.rs)).
 - Keep the persisted format readable and recoverable.
 
-## Permissions
-
-- Default mode asks before changing local state.
-- Full access mode is explicit opt-in, explained in plain English, and
-  resettable at any time with `/permissions`.
-- Full access skips rocm-cli confirmation prompts only. It does not bypass OS
-  elevation, driver requirements, missing GPU support, or no-fallback rules.
-
 ## Main TUI
 
 - The normal TUI should be useful after setup, not a setup command cheat sheet.

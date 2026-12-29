@@ -7,10 +7,7 @@
 //! types they stand for. A new value enum belongs here rather than growing `cli.rs`.
 
 use clap::ValueEnum;
-use rocm_core::{
-    PERMISSIONS_MODE_ASK, PERMISSIONS_MODE_FULL_ACCESS, TELEMETRY_MODE_LOCAL, TELEMETRY_MODE_OFF,
-    WatcherMode,
-};
+use rocm_core::{TELEMETRY_MODE_LOCAL, TELEMETRY_MODE_OFF, WatcherMode};
 
 /// Which framework `rocm examine` should probe.
 ///
@@ -171,21 +168,6 @@ impl TelemetryModeArg {
         match self {
             Self::Local => TELEMETRY_MODE_LOCAL,
             Self::Off => TELEMETRY_MODE_OFF,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
-pub(crate) enum PermissionsModeArg {
-    FullAccess,
-    Ask,
-}
-
-impl PermissionsModeArg {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::FullAccess => PERMISSIONS_MODE_FULL_ACCESS,
-            Self::Ask => PERMISSIONS_MODE_ASK,
         }
     }
 }

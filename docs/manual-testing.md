@@ -3345,7 +3345,7 @@ Expected result:
 ## 19. Settings Changed From Several Terminals At Once
 
 Commands that change settings take turns on `config.json`, so none of them
-undoes another's change. Scenario `config-12` checks this on the mock lane; this
+undoes another's change. Scenario `config-11` checks this on the mock lane; this
 is the same check by hand. It runs on a scratch config, data and cache folder,
 set only inside the loops, so your own settings and audit log are untouched and
 your shell is left as it was. The scratch folder is removed at the end.
@@ -3356,8 +3356,7 @@ In PowerShell:
 $scratch = Join-Path $env:TEMP "rocm-config-race"
 $jobs = @(
   @('set-default-engine', 'lemonade', 'aim', 'default_engine'),
-  @('set-telemetry', 'local', 'off', 'telemetry.mode'),
-  @('set-permissions', 'ask', 'full-access', 'permissions.mode')
+  @('set-telemetry', 'local', 'off', 'telemetry.mode')
 ) | ForEach-Object {
   Start-Job -ArgumentList $_, $scratch -ScriptBlock {
     param($w, $scratch)
@@ -3405,7 +3404,6 @@ writer() {  # setter, its two values, where the setting sits in config.json
 }
 writer set-default-engine lemonade aim .default_engine &
 writer set-telemetry local off .telemetry.mode &
-writer set-permissions ask full-access .permissions.mode &
 wait
 ls "$scratch/config"
 rm -rf "$scratch"

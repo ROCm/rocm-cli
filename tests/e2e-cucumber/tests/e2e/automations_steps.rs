@@ -260,9 +260,7 @@ async fn no_audit_warning(world: &mut E2eWorld) {
     );
 }
 
-#[then(
-    "the audit log keeps its earlier record, drops the torn line and records the permissions change"
-)]
+#[then("the audit log keeps its earlier record, drops the torn line and records the approval")]
 async fn audit_log_repaired_and_appended(world: &mut E2eWorld) {
     let path = world.app_paths().audit_events_path();
     let text = std::fs::read_to_string(&path)
@@ -277,7 +275,10 @@ async fn audit_log_repaired_and_appended(world: &mut E2eWorld) {
         seen,
         [
             ("clean", "append"),
-            ("permissions mode set to ask", "set_mode")
+            (
+                format!("proposal {NEW_PENDING_PROPOSAL} approved").as_str(),
+                "proposal_approved"
+            )
         ],
         "unexpected audit log:\n{text}"
     );
@@ -304,7 +305,7 @@ async fn audit_log_at_cap(world: &mut E2eWorld) {
         at_unix_ms: 1_700_000_000_000,
         source: "rocm".to_owned(),
         // `rocm automations` summarizes this category as "Install activity was
-        // recorded.", unlike the permissions change made afterwards.
+        // recorded.", unlike the approval made afterwards.
         category: "install".to_owned(),
         actor: "cli".to_owned(),
         level: "info".to_owned(),
@@ -425,6 +426,15 @@ async fn pending_before_review_history(world: &mut E2eWorld) {
     for proposal in &proposals {
         append_automation_proposal(&paths, proposal).expect("failed to seed a proposal");
     }
+}
+
+#[given("a pending proposal awaiting review")]
+async fn pending_proposal_awaiting_review(world: &mut E2eWorld) {
+    append_automation_proposal(
+        &world.app_paths(),
+        &e2e_proposal(NEW_PENDING_PROPOSAL, None),
+    )
+    .expect("failed to seed a proposal");
 }
 
 // ── When ───────────────────────────────────────────────────────────
@@ -761,7 +771,7 @@ async fn audit_log_rotated(world: &mut E2eWorld) {
     );
 }
 
-#[then("the permissions change starts a fresh audit log")]
+#[then("the approval starts a fresh audit log")]
 async fn fresh_audit_log(world: &mut E2eWorld) {
     let records = audit_records(&world.app_paths().audit_events_path());
     let actions: Vec<&str> = records
@@ -770,8 +780,8 @@ async fn fresh_audit_log(world: &mut E2eWorld) {
         .collect();
     assert_eq!(
         actions,
-        ["set_mode"],
-        "expected the live audit log to hold only the permissions change"
+        ["proposal_approved"],
+        "expected the live audit log to hold only the approval"
     );
 }
 
@@ -782,7 +792,7 @@ async fn recent_activity_spans_rotation(world: &mut E2eWorld) {
         panic!("expected a recent background activity section:\n{out}");
     };
     // Five most recent: four seeded records, which now live only in the
-    // rotated generation, then the permissions change.
+    // rotated generation, then the approval.
     assert_eq!(
         activity.matches("Install activity was recorded.").count(),
         4,
@@ -793,7 +803,7 @@ async fn recent_activity_spans_rotation(world: &mut E2eWorld) {
             .matches("Background activity was recorded.")
             .count(),
         1,
-        "expected the permissions change from the fresh log:\n{out}"
+        "expected the approval from the fresh log:\n{out}"
     );
 }
 

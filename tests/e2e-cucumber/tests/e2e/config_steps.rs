@@ -70,12 +70,6 @@ async fn set_telemetry_off(world: &mut E2eWorld) {
     record(world, stdout, stderr, rc);
 }
 
-#[when("the user selects a permissions mode")]
-async fn set_permissions(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["config", "set-permissions", "ask"]);
-    record(world, stdout, stderr, rc);
-}
-
 #[when("the user configures an engine without saying what to change")]
 async fn set_engine_no_target(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(world, &["config", "set-engine", "vllm"]);
@@ -159,11 +153,6 @@ async fn confirm_runtime_cleared(world: &mut E2eWorld) {
 async fn confirm_telemetry(world: &mut E2eWorld) {
     assert_ok_contains(world, "telemetry mode set to off");
     assert_output_contains(world, "policy:");
-}
-
-#[then("the CLI confirms the permissions mode")]
-async fn confirm_permissions(world: &mut E2eWorld) {
-    assert_ok_contains(world, "permissions mode set to ask");
 }
 
 #[then("the CLI refuses and explains a target is required")]
@@ -464,7 +453,7 @@ async fn settings_unchanged(world: &mut E2eWorld) {
     );
 }
 
-/// Where config-11 keeps the file its settings link points at: outside the
+/// Where config-10 keeps the file its settings link points at: outside the
 /// config directory, as a dotfiles checkout would be.
 fn linked_settings_target(world: &E2eWorld) -> std::path::PathBuf {
     sandbox(world).join("dotfiles").join("rocm-config.json")
@@ -647,7 +636,7 @@ async fn refuses_to_change_setting(world: &mut E2eWorld) {
 
 // ── Settings changed at the same time ─────────────────────────────
 
-/// One of `config-12`'s writers: the two `rocm` commands it alternates
+/// One of `config-11`'s writers: the two `rocm` commands it alternates
 /// between, each with what the settings file then records at `pointer`
 /// (`None`: nothing there).
 struct SettingsWriter {
@@ -660,7 +649,7 @@ struct SettingsWriter {
 /// settings: a setter, a `clear-*`, and `set-engine` with each of its flags.
 /// `enable-provider` is left out: it also reads the secret store, which this
 /// lane cannot rely on, and goes through the same locked update as the rest.
-const SETTINGS_WRITERS: [SettingsWriter; 7] = [
+const SETTINGS_WRITERS: [SettingsWriter; 6] = [
     SettingsWriter {
         name: "default engine",
         changes: [
@@ -679,17 +668,6 @@ const SETTINGS_WRITERS: [SettingsWriter; 7] = [
             (&["config", "set-telemetry", "off"], Some("off")),
         ],
         pointer: "/telemetry/mode",
-    },
-    SettingsWriter {
-        name: "permissions",
-        changes: [
-            (&["config", "set-permissions", "ask"], Some("ask")),
-            (
-                &["config", "set-permissions", "full-access"],
-                Some("full_access"),
-            ),
-        ],
-        pointer: "/permissions/mode",
     },
     SettingsWriter {
         name: "planner provider",
@@ -748,7 +726,7 @@ const SETTINGS_WRITERS: [SettingsWriter; 7] = [
 /// minute on a desktop.
 const SETTINGS_WRITER_ROUNDS: usize = 50;
 
-/// What `config-12`'s writers found.
+/// What `config-11`'s writers found.
 #[derive(Debug, Default)]
 pub struct ConcurrentSettingsFindings {
     /// Commands that exited non-zero, and settings-file reads that failed.
@@ -811,7 +789,7 @@ fn run_settings_writer(
     findings
 }
 
-#[when("seven commands change different settings over and over at the same time")]
+#[when("six commands change different settings over and over at the same time")]
 async fn change_settings_concurrently(world: &mut E2eWorld) {
     let env = world.isolate_env();
     let scenario = world.current_scenario.clone();

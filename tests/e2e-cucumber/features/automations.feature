@@ -97,9 +97,10 @@ Feature: Automation watchers
   @id:automations-audit-log-rotates-at-cap
   Scenario: automations-07 - A full audit log is set aside and its recent history stays visible
     Given an audit log that has reached its size cap
-    When the user selects a permissions mode
+    And a pending proposal awaiting review
+    When the user approves the newest pending proposal
     Then the full audit log is kept aside as its first rotated generation
-    And the permissions change starts a fresh audit log
+    And the approval starts a fresh audit log
     When the user lists automations
     Then the recent background activity still includes entries from before the rotation
 
@@ -127,7 +128,8 @@ Feature: Automation watchers
   @id:automations-rotation-chain-shifts-and-drops-oldest
   Scenario: automations-09 - A further rotation shifts the whole chain and drops the oldest generation
     Given an audit log already holding a full chain of four rotated generations
-    When the user selects a permissions mode
+    And a pending proposal awaiting review
+    When the user approves the newest pending proposal
     Then each rotated generation holds what the previous one held
     And the oldest previous generation is gone
 
@@ -139,7 +141,7 @@ Feature: Automation watchers
   # write the audit event on every command that records one, and the event was
   # lost. The repair now falls back to cutting the debris in place. A directory
   # that takes no new files is the same failure without filling a disk, so this
-  # drives it through `rocm config set-permissions`, a command the CLI audits.
+  # drives it through approving a proposal with `rocm mcp-call proposal_action`, a command the CLI audits.
   # The fault is a directory permission, which does not bind root (the
   # self-hosted WSL2 guest runs the suite as root), so `@requires-dir-permissions`
   # skips it there rather than let it pass without testing anything. The unit
@@ -148,11 +150,12 @@ Feature: Automation watchers
   @id:automations-torn-audit-tail-repaired-when-log-cannot-be-replaced @requires-os:linux @requires-dir-permissions
   Scenario: automations-10 - A command still records its audit event when the torn audit log cannot be replaced
     Given the audit event log ends in a torn, unterminated line
+    And a pending proposal awaiting review
     And the audit log's directory takes no new files
-    When the user selects a permissions mode
-    Then the CLI confirms the permissions mode
+    When the user approves the newest pending proposal
+    Then the CLI confirms the approval
     And the CLI prints no warning about the audit log
-    And the audit log keeps its earlier record, drops the torn line and records the permissions change
+    And the audit log keeps its earlier record, drops the torn line and records the approval
 
   # The background helper's lifecycle (ROCMAI-827). Enabling a watcher starts a
   # detached `rocm daemon`; it used to run forever after that, so a helper

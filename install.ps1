@@ -627,9 +627,6 @@ function Write-MinimalConfigIfMissing {
   "telemetry": {
     "mode": "local"
   },
-  "permissions": {
-    "mode": "ask"
-  },
   "setup": {
     "completed": false
   }

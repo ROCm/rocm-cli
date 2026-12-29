@@ -422,36 +422,6 @@ impl AppState {
                         .push(ChatTurn::error("usage: /edit <proposal-id>".to_string()));
                 }
             },
-            // --- Group E: permissions (read status; escalation is approval-gated) ---
-            "permissions" => {
-                // Bare `/permissions` (or `status`) shows the current mode
-                // (read-only via `config show`). `full-access`/`ask` change the
-                // mode — escalation MUST route through the approval modal.
-                let sub = rest.split_whitespace().nth(1).map(str::to_lowercase);
-                match sub.as_deref() {
-                    None | Some("status") => {
-                        self.slash_tool =
-                            Some(rocm_cmd_request(&["config", "show"], "permissions"));
-                    }
-                    Some("full-access" | "full_access") => {
-                        self.slash_tool = Some(rocm_cmd_request(
-                            &["config", "set-permissions", "full_access"],
-                            "permissions full-access",
-                        ));
-                    }
-                    Some("ask") => {
-                        self.slash_tool = Some(rocm_cmd_request(
-                            &["config", "set-permissions", "ask"],
-                            "permissions ask",
-                        ));
-                    }
-                    Some(other) => {
-                        self.chat.push(ChatTurn::error(format!(
-                            "unknown /permissions action `{other}` (try status, full-access, ask)"
-                        )));
-                    }
-                }
-            }
             // --- Group F: natural-language planner (Ask→Plan→Review→Run) ---
             // `/plan <request>` raises the `plan_request` edge; the event loop
             // calls the read-only `natural_language_plan` tool off-thread and
@@ -528,7 +498,7 @@ impl AppState {
             // `chat_endpoint_rebuild` edge exactly like the initial accept.
             "detect" => {
                 // Lowercase the sub-command to match the case-insensitive
-                // parsing of sibling commands (`/permissions`, `/provider`).
+                // parsing of sibling commands (`/provider`).
                 let sub = rest.split_whitespace().nth(1).map(str::to_lowercase);
                 match sub.as_deref() {
                     None => self.request_detect(),
@@ -687,7 +657,7 @@ mod tests {
         assert!(last.content.contains("unknown /detect action"));
     }
 
-    /// Sub-commands are case-insensitive, matching `/permissions` / `/provider`.
+    /// Sub-commands are case-insensitive, matching `/provider`.
     #[test]
     fn slash_detect_subcommand_is_case_insensitive() {
         let mut s = st();
@@ -1580,50 +1550,6 @@ mod tests {
         let last = s.chat.last().expect("edit pushes a note turn");
         assert_eq!(last.role, ChatRole::Agent);
         assert!(last.content.contains("/approve") && last.content.contains("/reject"));
-    }
-
-    #[test]
-    fn slash_permissions_bare_is_config_show() {
-        let mut s = st();
-        assert_eq!(
-            s.handle_slash_command("/permissions"),
-            SlashOutcome::Handled
-        );
-        let req = s.slash_tool.expect("permissions raises a request");
-        assert_eq!(req.name, "rocm_command");
-        assert_eq!(req.args, serde_json::json!({ "args": ["config", "show"] }));
-    }
-
-    #[test]
-    fn slash_permissions_full_access_is_mutating() {
-        // SAFETY: permission escalation must go through the approval modal — it is
-        // dispatched as an approval-classified rocm_command, never run inline.
-        let mut s = st();
-        assert_eq!(
-            s.handle_slash_command("/permissions full-access"),
-            SlashOutcome::Handled
-        );
-        let req = s.slash_tool.expect("full-access raises a request");
-        assert_eq!(req.name, "rocm_command");
-        assert_eq!(
-            req.args,
-            serde_json::json!({ "args": ["config", "set-permissions", "full_access"] })
-        );
-    }
-
-    #[test]
-    fn slash_permissions_ask_is_mutating() {
-        let mut s = st();
-        assert_eq!(
-            s.handle_slash_command("/permissions ask"),
-            SlashOutcome::Handled
-        );
-        let req = s.slash_tool.expect("ask raises a request");
-        assert_eq!(req.name, "rocm_command");
-        assert_eq!(
-            req.args,
-            serde_json::json!({ "args": ["config", "set-permissions", "ask"] })
-        );
     }
 
     #[test]

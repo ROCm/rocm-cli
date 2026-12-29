@@ -166,7 +166,7 @@ pub struct E2eWorld {
     /// read from its stderr by the step that checks the refusal, for the step
     /// that follows that advice after other commands have replaced `cli_stderr`.
     pub suggested_settings_rename: Option<(String, String)>,
-    /// What `config-12`'s concurrent settings writers found: one line per
+    /// What `config-11`'s concurrent settings writers found: one line per
     /// command that failed and per change a writer saw undone. Set by the When
     /// step that runs them, read by its Then steps.
     pub concurrent_settings_findings: Option<e2e::config_steps::ConcurrentSettingsFindings>,

@@ -1594,12 +1594,8 @@ pub(crate) mod tests {
 
     use super::*;
 
-    // From `cli_args`, its definition, rather than through `cli`'s re-export:
-    // the subcommand that names it now lives in `cli/subcommands.rs`, so `cli`
-    // itself no longer reaches the type.
-    use crate::cli_args::PermissionsModeArg;
     use clap::ValueEnum;
-    use rocm_core::{ManagedServiceRecord, PERMISSIONS_MODE_ASK, PERMISSIONS_MODE_FULL_ACCESS};
+    use rocm_core::ManagedServiceRecord;
 
     use crate::runtime_install_finalize::tests::finish_sdk_install_with;
     use crate::services_text::load_managed_service;
@@ -1994,30 +1990,6 @@ pub(crate) mod tests {
         // planner rather than exiting with clap's suggestion.
         assert!(command_invocation_error(&["is rocm installed?".to_owned()]).is_none());
         assert!(command_invocation_error(&["how do i setup comfyui".to_owned()]).is_none());
-    }
-
-    #[test]
-    fn config_set_permissions_sets_mode() {
-        // The SetPermissions handler logic: set permissions.mode, save, reload.
-        let (root, paths) = test_paths("config-permissions");
-        let mut config = RocmCliConfig::load(&paths).expect("load default config");
-        assert_eq!(config.permissions.mode_label(), PERMISSIONS_MODE_ASK);
-        // Mirror the SetPermissions handler mutation.
-        config.permissions.mode = PermissionsModeArg::FullAccess.as_str().to_owned();
-        config.save(&paths).expect("save config");
-        let reloaded = RocmCliConfig::load(&paths).expect("reload config");
-        assert_eq!(
-            reloaded.permissions.mode_label(),
-            PERMISSIONS_MODE_FULL_ACCESS
-        );
-        assert!(reloaded.permissions.full_access_enabled());
-        // And back to ask.
-        let mut config = reloaded;
-        config.permissions.mode = PermissionsModeArg::Ask.as_str().to_owned();
-        config.save(&paths).expect("save config");
-        let reloaded = RocmCliConfig::load(&paths).expect("reload config");
-        assert_eq!(reloaded.permissions.mode_label(), PERMISSIONS_MODE_ASK);
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
