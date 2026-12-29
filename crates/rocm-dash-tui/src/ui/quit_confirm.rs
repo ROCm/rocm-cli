@@ -7,7 +7,7 @@
 //! `app/quit_confirm.rs`.
 
 use crate::app::AppState;
-use crate::ui::{approval, exec, format};
+use crate::ui::{approval, format, service_hints};
 
 /// Build the quit-confirm prompt's request (title + body) once, so the
 /// dashboard's own render arm above and the pre-dashboard launcher's
@@ -169,12 +169,7 @@ pub(super) fn quit_confirm_body_with(
         ids.sort();
         for id in ids.iter().take(5) {
             body.push(format!("• {id} — stop it first:"));
-            // Quoted so the line is the argv it names even for an id that is
-            // not one inert word; an ordinary id is printed unchanged.
-            body.push(format!(
-                "  rocm services stop {} --yes",
-                exec::quote_display_arg(id)
-            ));
+            body.push(format!("  {}", service_hints::service_stop_hint(id)));
         }
         if let Some(line) = format::overflow_line(managed_ids.len(), 5) {
             body.push(line);
@@ -217,8 +212,8 @@ pub(super) fn quit_confirm_body_with(
                 // name's line, at least.
                 body.push(format!("• {} — stop it first:", i.model_name));
                 body.push(format!(
-                    "  rocm services stop {} --yes",
-                    exec::quote_display_arg(&i.container_id)
+                    "  {}",
+                    service_hints::service_stop_hint(&i.container_id)
                 ));
             } else {
                 body.push(format!("• {}", i.model_name));

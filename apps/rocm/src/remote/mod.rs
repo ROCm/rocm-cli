@@ -362,12 +362,13 @@ fn serve_with_transport_writing(
              this machine, with no session recorded beside it.\n\
              An earlier attempt got far enough to mint a key and not far enough to record \
              what it started, so a model may be running there untracked.\n\
-             Check the machine: ssh {} -- rocm services list\n\
+             Check the machine: ssh {} -- {}\n\
              Once you are sure nothing is using it, delete: {}\n\
              Or serve on another port with `--remote-port`.",
             request.target,
             request.remote_port,
             request.target,
+            crate::service_hints::remote_services_list_hint("rocm"),
             session::key_path(paths, &session_id).display()
         );
     }
@@ -471,8 +472,10 @@ fn serve_with_transport_writing(
             return Err(error.context(format!(
                 "lost contact with {} while starting the model, so it may or may not be \
                  running.\n\
-                 Check with: ssh {} -- {remote_cli} services list",
-                request.target, request.target
+                 Check with: ssh {} -- {}",
+                request.target,
+                request.target,
+                crate::service_hints::remote_services_list_hint(&remote_cli)
             )));
         }
     };
@@ -504,11 +507,12 @@ fn serve_with_transport_writing(
             // credential rather than implying it was all cleaned up.
             return Err(error.context(format!(
                 "a model may now be running on {} port {} with nothing tracking it.\n\
-                     Check with: ssh {} -- {remote_cli} services list\n\
+                     Check with: ssh {} -- {}\n\
                      Its API key was kept at {} - it is the only copy.",
                 request.target,
                 request.remote_port,
                 request.target,
+                crate::service_hints::remote_services_list_hint(&remote_cli),
                 session::key_path(paths, &session_id).display()
             )));
         }
@@ -663,8 +667,9 @@ fn describe_leftovers(error: anyhow::Error, target: &str, leftovers: &[String]) 
     }
     error.context(format!(
         "{target} was left with things this command could not undo:\n{}\n\
-         Check it with: ssh {target} -- rocm services list",
-        bullets(leftovers)
+         Check it with: ssh {target} -- {}",
+        bullets(leftovers),
+        crate::service_hints::remote_services_list_hint("rocm")
     ))
 }
 
@@ -1247,12 +1252,12 @@ fn stop_with_transport(
             bail!(
                 "the endpoint for {} was withdrawn, but its model could not be stopped: {why}\n\
                  The session is still listed so you can retry with `rocm remote stop {}`.\n\
-                 To check the machine: ssh {} -- {} services list\n\
+                 To check the machine: ssh {} -- {}\n\
                  To forget it locally anyway: rocm remote stop {} --force",
                 record.session_id,
                 record.session_id,
                 record.target,
-                record.remote_cli,
+                crate::service_hints::remote_services_list_hint(&record.remote_cli),
                 record.session_id
             );
         }
@@ -1340,8 +1345,9 @@ fn render_stopped(
             let _ = writeln!(
                 output,
                 "  model may still hold the GPU - check with:\n    \
-                 ssh {} -- {} services list",
-                record.target, record.remote_cli
+                 ssh {} -- {}",
+                record.target,
+                crate::service_hints::remote_services_list_hint(&record.remote_cli)
             );
         }
     }

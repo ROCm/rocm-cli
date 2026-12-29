@@ -23,6 +23,7 @@ use crate::managed_service_status::{
     container_stop_unresolved, load_managed_services, managed_service_is_live,
     recorded_pids_may_be_running, recorded_service_pids,
 };
+use crate::service_hints::{PruneHint, ServiceRef};
 use crate::services_text::{load_managed_service, validate_service_id};
 use crate::{cli_progress, cli_report, endpoint_keys, service_hints};
 
@@ -364,8 +365,8 @@ pub(crate) fn remove_managed_service_record_with(
     let _ = writeln!(output, "  log: {}", artifacts.log.display());
     let _ = writeln!(
         output,
-        "After this, `rocm services logs {}` and `{}` no longer work.",
-        crate::shell_quote::shell_quote(service_id),
+        "After this, `{}` and `{}` no longer work.",
+        service_hints::services_logs_hint(service_id),
         service_hints::service_action_hint("restart", service_id)
     );
     let _ = writeln!(output);
@@ -701,7 +702,8 @@ fn render_service_prune_plan(plan: &ServicePrunePlan, hours: u64, dry_run: bool)
         let _ = writeln!(output);
         let _ = writeln!(
             output,
-            "Their logs go with them, and `rocm services restart <service-id> --yes` stops working for them."
+            "Their logs go with them, and `{}` stops working for them.",
+            service_hints::service_action_hint("restart", ServiceRef::Placeholder)
         );
     }
     if !plan.orphans.is_empty() {
@@ -925,7 +927,9 @@ fn prune_managed_service_records_with(
 ) -> Result<ServicePruneOutcome> {
     if !dry_run && !yes {
         bail!(
-            "Removing local server records requires --yes.\n\nTry: rocm services prune --dry-run\nThen: rocm services prune --yes"
+            "Removing local server records requires --yes.\n\nTry: {}\nThen: {}",
+            service_hints::services_prune_hint(PruneHint::DryRun),
+            service_hints::services_prune_hint(PruneHint::Yes)
         );
     }
     // Held until this function returns, so no managed launch can be between its
@@ -976,8 +980,10 @@ fn prune_managed_service_records_with(
     if outcome.skipped_recent > 0 {
         let _ = writeln!(
             outcome.text,
-            "  Those are recent enough to still be worth reading: `rocm services logs <id>`.\n  \
-             Run `rocm services prune --any-age --yes` to remove them too."
+            "  Those are recent enough to still be worth reading: `{}`.\n  \
+             Run `{}` to remove them too.",
+            service_hints::services_logs_hint(ServiceRef::Placeholder),
+            service_hints::services_prune_hint(PruneHint::AnyAgeYes)
         );
     }
     if !outcome.failures.is_empty() {

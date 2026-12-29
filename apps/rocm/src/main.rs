@@ -2455,7 +2455,7 @@ pub(crate) mod tests {
         );
         assert!(
             error.contains("rocm services restart svc-a --yes")
-                || error.contains("rocm services restart <id> --yes"),
+                || error.contains("rocm services restart <service-id> --yes"),
             "the error must name the command that brings it back:\n{error}"
         );
     }

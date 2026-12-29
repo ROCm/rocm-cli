@@ -455,12 +455,24 @@ pub(super) fn check_17_torch_dlpack_cuda_variant(_e: &Examination, symptom: &str
             "rocm engines install vllm --reinstall".to_owned(),
         ],
         fix_id: "fix-17-torch-dlpack".to_owned(),
-        verify: "rocm serve <model> --engine vllm   # then `rocm services list --all` and `rocm services logs <service-id>` to confirm the import no longer aborts".to_owned(),
+        verify: concat!(
+            "rocm serve <model> --engine vllm   # then `",
+            crate::service_hints::services_list_all_text!(),
+            "` and `",
+            crate::service_hints::services_logs_placeholder_text!(),
+            "` to confirm the import no longer aborts"
+        )
+        .to_owned(),
         notes: vec![
             "Running vLLM on ROCm is not by itself a reason to apply this. The trigger is narrow: a ROCm build of torch in the 2.4-2.9 range (the versions torch-c-dlpack-ext ships prebuilts for), torch without a native __dlpack_c_exchange_api__, and torch-c-dlpack-ext present -- it arrives as a transitive dependency of tilelang, which vLLM pins.".to_owned(),
             "The usual way a runtime lands in that range is `rocm install sdk` being re-run after the engine was installed, which overwrites the engine's pinned torch. Reinstalling the engine puts the pin back.".to_owned(),
             "The defect is upstream and there is nothing to correct locally: torch-c-dlpack-ext picks its variant from torch.cuda.is_available(), which is True on ROCm because PyTorch reuses the torch.cuda namespace for HIP, and it ships no ROCm variant to pick. tvm_ffi imports it as optional but guards only ImportError/AttributeError, while ctypes.CDLL raises OSError -- so an explicitly optional import kills the process.".to_owned(),
-            "A service that failed at startup is hidden from a plain `rocm services list`; pass --all to recover its id.".to_owned(),
+            concat!(
+                "A service that failed at startup is hidden from a plain `",
+                crate::service_hints::services_list_text!(),
+                "`; pass --all to recover its id."
+            )
+            .to_owned(),
         ],
         ..Fix::default()
     };

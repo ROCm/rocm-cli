@@ -792,8 +792,9 @@ impl FileLock {
             None => bail!(
                 "timed out after {timeout:?} waiting for the lock at {path}; another \
                  `rocm serve` launch or `rocmd` recovery is mid-transaction. Retry in a \
-                 moment, and check `rocm services` for a stuck launch.",
-                path = path.display()
+                 moment, and check `{services}` for a stuck launch.",
+                path = path.display(),
+                services = crate::service_hints::services_overview_hint()
             ),
         }
     }

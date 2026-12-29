@@ -33,6 +33,7 @@ pub mod panel;
 mod quit_confirm;
 pub mod runtime_manager;
 pub mod serve_wizard;
+pub mod service_hints;
 pub mod services_manager;
 pub mod sparkline;
 pub mod spinner;

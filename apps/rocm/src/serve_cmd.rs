@@ -1024,11 +1024,11 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
                 },
             );
             if anthropic_endpoint.is_none() && !report.already_running && report.status == "ready" {
-                notes.push(
+                notes.push(format!(
                     "the Anthropic-compatible endpoint was not published yet; it appears as \
-                     `anthropic endpoint:` in `rocm services list` once the engine lists its model"
-                        .to_owned(),
-                );
+                     `anthropic endpoint:` in `{}` once the engine lists its model",
+                    crate::service_hints::services_list_hint()
+                ));
             }
             // A managed serve that failed on VRAM lands here not-ready with the OOM
             // traceback only in its own log. Read that log tail so the summary can

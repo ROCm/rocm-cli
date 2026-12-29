@@ -231,10 +231,7 @@ pub fn ensure_public_service_has_endpoint_key(
         // and leaves the record stopped with nothing pending
         // (`the_stop_a_refusal_names_is_harmless_on_a_service_that_has_already_stopped`,
         // scenario `service-stop-11`).
-        let stop = format!(
-            "rocm services stop {} --yes",
-            crate::posix_shell_quote(service_id)
-        );
+        let stop = crate::service_hints::service_stop_hint(service_id);
         anyhow::bail!(
             "{lead}, so {would_open} without authentication. {republished}The key is dropped \
              when a service stops and cannot be recovered. Launching it again while it is \

@@ -207,7 +207,7 @@ pub(crate) fn run_attached_service(
             println!("detached - server still running");
             println!("  service_id: {service_id}");
             println!("  endpoint: {endpoint}");
-            println!("  list: rocm services");
+            println!("  list: {}", service_hints::services_overview_hint());
             println!("{}", logs_row("logs", &service_id));
             println!("  stop: {}", service_hints::service_stop_hint(&service_id));
             Ok(())

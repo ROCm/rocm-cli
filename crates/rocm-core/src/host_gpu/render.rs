@@ -391,8 +391,9 @@ impl ExamineSummary {
                 Some(gfx) => format!(
                     "unknown - {gfx} is not in this build's \
                      catalog; serve with `rocm serve <model>`, then read the \
-                     `device:` row of `rocm services list` for the backend it \
-                     used"
+                     `device:` row of `{services_list}` for the backend it \
+                     used",
+                    services_list = crate::service_hints::services_list_hint()
                 ),
                 None => "unknown - no AMD GPU was detected; run \
                          `rocm diagnose` to find out why none is visible"

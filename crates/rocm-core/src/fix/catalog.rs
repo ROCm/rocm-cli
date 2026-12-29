@@ -774,12 +774,22 @@ pub(super) const RECIPES: &[FixRecipe] = &[
         needs_sudo: false,
         needs_reboot: false,
         needs_relogin: false,
-        verify: "rocm serve <model> --engine vllm   # then `rocm services list --all` and `rocm services logs <service-id>` to confirm the import no longer aborts",
+        verify: concat!(
+            "rocm serve <model> --engine vllm   # then `",
+            crate::service_hints::services_list_all_text!(),
+            "` and `",
+            crate::service_hints::services_logs_placeholder_text!(),
+            "` to confirm the import no longer aborts"
+        ),
         verify_linux: None,
         notes: &[
             "Running vLLM on ROCm is not by itself a reason to apply this. torch-c-dlpack-ext arrives as a transitive dependency of tilelang, which vLLM pins, and it only misbehaves on the torch versions it ships prebuilts for.",
             "The usual way a runtime lands in the failing range is `rocm install sdk` being re-run after the engine was installed, which overwrites the engine's pinned torch. Reinstalling the engine puts the pin back.",
-            "A service that failed at startup is hidden from a plain `rocm services list`; pass --all to recover its id.",
+            concat!(
+                "A service that failed at startup is hidden from a plain `",
+                crate::service_hints::services_list_text!(),
+                "`; pass --all to recover its id."
+            ),
         ],
         doc_url: None,
         // Matches `check_17_torch_dlpack_cuda_variant`'s `["linux", "wsl"]`
