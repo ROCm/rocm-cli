@@ -2166,3 +2166,22 @@ Feature: Diagnosing failures and listing fixes
     And the machine has a GPU the compatibility matrix lists
     When the user asks the CLI what that machine's report would carry in machine-readable form
     Then the report says a ROCm release is installed without naming it, rather than none
+
+  # `rocm diagnose --distro` inspects a WSL distribution from the Windows host by
+  # running one script inside it with `wsl.exe`, under one limit for the whole run.
+  # A `rocminfo` that never finished inside the distribution used to end as that
+  # limit: the command refused with "could not inspect" and every fact the script
+  # had read was lost. Now only the GPU listing is cut off and the diagnosis is made
+  # from the rest. The machine is a stand-in `wsl.exe` on the PATH that lists one
+  # distribution and runs the script it is given for real, against a planted
+  # distribution root whose release is Ubuntu 22.04, below the supported floor, a
+  # fact the script reads after the point where `rocminfo` hangs. It runs on Linux
+  # (a WSL guest included, whose own `wsl.exe` the planted one precedes); on Windows
+  # the real `wsl.exe` is the one found. The run lasts the script's own limit for
+  # `rocminfo`, about fifteen seconds, which cannot be shortened from outside.
+  @id:diagnose-distro-with-a-rocminfo-that-never-finishes-is-still-diagnosed @requires-os:linux
+  Scenario: diagnose-141 - A WSL distribution whose rocminfo never finishes is still diagnosed from the facts read beside it
+    Given a WSL distribution below the supported release whose rocminfo never finishes
+    When the user diagnoses that distribution in machine-readable form
+    Then the diagnosis completes and does not refuse the inspection
+    And the diagnosis reports the distribution's release as below the supported floor

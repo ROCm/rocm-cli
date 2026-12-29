@@ -7,7 +7,7 @@
 //! host.
 
 use super::{Examination, WSL_MIN_UBUNTU, WSL_PLATFORM_NOTE, WslFacts};
-use crate::command_capture::CommandCapture;
+use crate::command_capture::{CommandCapture, CommandOutcome};
 use crate::probe_exec::{MEDIUM, ended_phrase, run, run_utf16le, which};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -93,6 +93,24 @@ fn host_driver_fields(probe: crate::WslHostDriverProbe) -> (bool, Option<String>
 /// this crate — this is the one that runs inside the distro over `wsl.exe`
 /// rather than through [`crate::host_path`], so it needs its own copy of the
 /// fallback rather than sharing `hardware_root::read_os_release`.
+///
+/// `rocminfo` is the one command here that can hang, and a hang would end as the
+/// limit of the whole `wsl.exe -d` run ([`WSL_INSPECT_TIMEOUT`]), which discards
+/// every other line. Where the distribution has a `timeout` command it runs under
+/// 15 s of its own, well inside that run's limit with room for a distribution that
+/// starts slowly, and `rocmgfx` says whether it finished: `1` or `0` when it did,
+/// `timeout:<seconds>` when it did not, which [`examination_from_remote_answer`]
+/// reads as a run that ran out of time. The verdict is the line printed by a shell
+/// that `timeout` runs, around the `rocminfo | grep` pipeline inside it, and
+/// `timeout`'s own exit status is never read: `rocminfo`'s status does not reach
+/// `timeout` (the shell's status is that of the line it prints), so a verdict
+/// that is missing is the only sign of a run that did not finish. That shell's pipeline
+/// sends `grep`'s output to `/dev/null`, so when `timeout` signals only the shell
+/// and leaves a `rocminfo` and its `grep` running, neither holds the capture open
+/// and the wait ends with the shell. No verdict printed means `rocminfo` did not
+/// finish, or `timeout` could not run the shell. A distribution without a `timeout`
+/// command runs `rocminfo` with no limit, as the script always did; the rows of
+/// both are pinned in `remote_script_tests.rs`.
 const WSL_REMOTE_PROBE: &str = r#"
 echo "kernel=$(uname -r 2>/dev/null)"
 if [ -e /dev/dxg ]; then echo dxg=1; else echo dxg=0; fi
@@ -116,7 +134,14 @@ for ldc in ldconfig /sbin/ldconfig /usr/sbin/ldconfig; do
 done
 if command -v rocminfo >/dev/null 2>&1; then
   echo rocminfo=1
-  if rocminfo 2>/dev/null | grep -qi gfx; then echo rocmgfx=1; else echo rocmgfx=0; fi
+  if command -v timeout >/dev/null 2>&1; then
+    rocminfo_limit=15
+    rocmgfx=$(timeout "$rocminfo_limit" sh -c 'if rocminfo 2>/dev/null | grep -qi gfx >/dev/null; then echo 1; else echo 0; fi' 2>/dev/null)
+    case "$rocmgfx" in
+      0|1) echo "rocmgfx=$rocmgfx" ;;
+      *) echo "rocmgfx=timeout:$rocminfo_limit" ;;
+    esac
+  elif rocminfo 2>/dev/null | grep -qi gfx; then echo rocmgfx=1; else echo rocmgfx=0; fi
 else
   echo rocminfo=0
 fi
@@ -284,8 +309,9 @@ fn examination_from_remote_answer(
     if !capture.succeeded() {
         // A run that hit its limit does not say the distribution is stopped: it may
         // have started slowly, or a command in the script may not have finished
-        // (`WSL_REMOTE_PROBE` runs `rocminfo` with no limit of its own), so the
-        // refusal says only that the probe did not finish in time.
+        // (`WSL_REMOTE_PROBE` bounds `rocminfo` only where the distribution has a
+        // `timeout` command, and runs nothing else under a limit), so the refusal
+        // says only that the probe did not finish in time.
         return Err(if capture.outcome.ran_out_of_time() {
             format!(
                 "could not inspect '{selected}'; {}, so the probe inside the distribution did not finish",
@@ -357,9 +383,29 @@ fn examination_from_remote_answer(
         host_reachable,
         locally_probed: false,
     });
-    sync_shared_fields_from_wsl(&mut e);
+    // A `rocminfo` the script cut off is recorded as the host-side one is, after the
+    // shared fields are mirrored (see `sync_wsl_facts_and_record_sight`).
+    let sight = rocminfo
+        .then(|| remote_rocminfo_limit(&fields))
+        .flatten()
+        .map(|limit| RocminfoSight::ran_out_of_time(CommandOutcome::TimedOut, limit));
+    sync_wsl_facts_and_record_sight(&mut e, sight);
     e.status = "wsl".to_owned();
     Ok(e)
+}
+
+/// The limit a `rocminfo` run inside the distribution ran out of, from the
+/// `rocmgfx=timeout:<seconds>` line [`WSL_REMOTE_PROBE`] prints for one that did not
+/// finish. `None` for any other line, one that is not a whole number of seconds
+/// included: an answer this cannot read is left as the unanswered question it is,
+/// and is not given a limit it did not state.
+fn remote_rocminfo_limit(fields: &BTreeMap<String, String>) -> Option<Duration> {
+    let seconds = fields.get("rocmgfx")?.strip_prefix("timeout:")?;
+    // Digits only: `parse` would also accept a leading `+`.
+    if !seconds.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    seconds.parse().ok().map(Duration::from_secs)
 }
 
 /// Choose which WSL distribution to inspect, given the requested name (if
@@ -419,6 +465,20 @@ struct RocminfoSight {
 }
 
 impl RocminfoSight {
+    /// A run that ran out of its limit, worded for how it ended. Shared by the run
+    /// on this host and the one inside a distribution inspected over `wsl.exe`, so
+    /// the two cannot word the same hang differently.
+    fn ran_out_of_time(outcome: CommandOutcome, timeout: Duration) -> Self {
+        Self {
+            sees_gpu: None,
+            timed_out: Some(format!(
+                "{}; GPU visibility not determined",
+                ended_phrase("rocminfo", outcome, timeout)
+            )),
+            short_note: None,
+        }
+    }
+
     /// Record what the run could not say in the examination: the status and the
     /// failure of a run that was cut off, and the note of a short one. Called after
     /// [`sync_shared_fields_from_wsl`], whose status it overrides, by
@@ -444,14 +504,7 @@ fn probe_rocminfo_sight_with(program: &str, timeout: Duration) -> RocminfoSight 
 /// it an ending of its choosing.
 fn rocminfo_sight_from(capture: &CommandCapture, timeout: Duration) -> RocminfoSight {
     if capture.outcome.ran_out_of_time() {
-        return RocminfoSight {
-            sees_gpu: None,
-            timed_out: Some(format!(
-                "{}; GPU visibility not determined",
-                ended_phrase("rocminfo", capture.outcome, timeout)
-            )),
-            short_note: None,
-        };
+        return RocminfoSight::ran_out_of_time(capture.outcome, timeout);
     }
     if !capture.succeeded() {
         return RocminfoSight {
@@ -985,7 +1038,7 @@ mod fact_probe_outcome_tests {
         WriterLeftBehind,
     }
 
-    fn printf_of(bytes: &[u8]) -> String {
+    pub(super) fn printf_of(bytes: &[u8]) -> String {
         use std::fmt::Write as _;
         let escaped = bytes.iter().fold(String::new(), |mut out, b| {
             write!(out, "\\{b:03o}").expect("write to a String");
@@ -994,7 +1047,7 @@ mod fact_probe_outcome_tests {
         format!("printf '{escaped}'")
     }
 
-    fn utf16le(text: &str) -> Vec<u8> {
+    pub(super) fn utf16le(text: &str) -> Vec<u8> {
         text.encode_utf16().flat_map(u16::to_le_bytes).collect()
     }
 
@@ -1573,4 +1626,80 @@ mod wsl_exe_ending_tests {
         let wsl = result.expect("examination").wsl.expect("wsl facts");
         assert_eq!(wsl.rocm_sees_gpu, None, "no rocminfo asks no question");
     }
+
+    #[test]
+    fn a_rocminfo_the_script_cut_off_leaves_gpu_visibility_open_and_says_why() {
+        // The line `WSL_REMOTE_PROBE` prints for a `rocminfo` that ran out of its
+        // limit, beside the facts the rest of the script printed.
+        let answer = ANSWER.replace("rocmgfx=1", "rocmgfx=timeout:15");
+        let (result, _) = inspection(CommandOutcome::Exited(0), &answer, None);
+        let e = result.expect("examination");
+        let wsl = e.wsl.as_ref().expect("wsl facts");
+        assert!(wsl.rocminfo);
+        assert_eq!(
+            wsl.rocm_sees_gpu, None,
+            "a hang is not evidence that no GPU is there"
+        );
+        assert_eq!(e.rocminfo_status, "timed-out");
+        assert_eq!(
+            e.probe_failures,
+            ["rocminfo timed out after 15 s; GPU visibility not determined"]
+        );
+        // The same words the run on this host gives a `rocminfo` that hung.
+        let host_side = rocminfo_sight_from(
+            &scripted_capture(&["rocminfo"], CommandOutcome::TimedOut, "", "", None),
+            Duration::from_secs(15),
+        );
+        assert_eq!(
+            e.probe_failures.first().map(String::as_str),
+            host_side.timed_out.as_deref()
+        );
+        // And the facts beside it are kept.
+        assert_eq!(e.distro_id, "ubuntu");
+        assert_eq!(e.distro_version, "24.04");
+        assert!(wsl.dxg_device && wsl.librocdxg);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    #[test]
+    fn a_cut_off_line_that_cannot_be_read_is_an_unanswered_question_and_not_a_timeout() {
+        // No limit stated, so none is invented: the status stays `unknown` and
+        // there is no failure to quote.
+        for line in [
+            "rocmgfx=timeout",
+            "rocmgfx=timeout:",
+            "rocmgfx=timeout:soon",
+            "rocmgfx=timeout:-1",
+            "rocmgfx=timeout:+15",
+            "rocmgfx=maybe",
+        ] {
+            let answer = format!("rocminfo=1\n{line}\n");
+            let (result, _) = inspection(CommandOutcome::Exited(0), &answer, None);
+            let e = result.expect("examination");
+            assert_eq!(e.wsl.as_ref().expect("wsl facts").rocm_sees_gpu, None);
+            assert_eq!(e.rocminfo_status, "unknown", "{line}");
+            assert!(
+                e.probe_failures.is_empty(),
+                "{line}: {:?}",
+                e.probe_failures
+            );
+        }
+    }
+
+    #[test]
+    fn a_cut_off_line_without_a_rocminfo_to_cut_off_changes_nothing() {
+        let (result, _) = inspection(
+            CommandOutcome::Exited(0),
+            "rocminfo=0\nrocmgfx=timeout:15\n",
+            None,
+        );
+        let e = result.expect("examination");
+        assert_eq!(e.rocminfo_status, "missing");
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+    }
 }
+
+/// [`WSL_REMOTE_PROBE`] run for real against stand-in programs.
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod remote_script_tests;
