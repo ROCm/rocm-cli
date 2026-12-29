@@ -185,6 +185,27 @@ mod tests {
     }
 
     #[test]
+    fn raven_ridge_and_picasso_apus_have_no_vllm_preference() {
+        // gfx902 (Raven Ridge) and gfx909 (Picasso) are consumer APUs. Before
+        // ROCm/rocm-cli#519 they fell into `normalize_therock_family`'s loose `gfx90`
+        // catch-all and came back as the data-center family `gfx90X-dcgpu`,
+        // which this function's `ends_with("-dcgpu")` check then preferred
+        // vLLM for.
+        for gfx_target in ["gfx902", "gfx909"] {
+            let summary = HostGpuSummary {
+                name: None,
+                gfx_target: Some(gfx_target.to_owned()),
+                therock_family: None,
+            };
+            assert_eq!(
+                preferred_serve_engine_for_host_gpu_summary(&summary),
+                None,
+                "{gfx_target}"
+            );
+        }
+    }
+
+    #[test]
     fn preferred_serve_engine_uses_vllm_for_supported_therock_families() {
         assert_eq!(
             preferred_serve_engine_for_therock_family(Some("gfx90a")),

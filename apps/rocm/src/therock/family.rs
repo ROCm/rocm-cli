@@ -930,6 +930,31 @@ mod tests {
         }
     }
 
+    /// Asking for gfx902 (Raven Ridge) or gfx909 (Picasso) by name must fail
+    /// too, by the same construction as `gfx90c` above. ROCm/rocm-cli#519.
+    #[test]
+    fn requesting_raven_ridge_or_picasso_by_name_fails_instead_of_installing_another_family() {
+        for target in ["gfx902", "gfx909"] {
+            let (_root, paths) = test_paths(&format!("resolve-family-{target}-override"));
+            let error = resolve_family(&paths, Some(target))
+                .expect_err("--family must not resolve to any package family");
+            let message = error.to_string();
+            assert!(message.contains("no ROCm SDK build"), "{message}");
+            assert!(message.contains(&format!("`{target}`")), "{message}");
+            assert!(message.contains("--family"), "{message}");
+            assert!(
+                message.contains("no other family was substituted"),
+                "{message}"
+            );
+            for family in known_therock_families() {
+                assert!(
+                    !message.contains(family),
+                    "asking for {target} must not resolve or offer `{family}`: {message}"
+                );
+            }
+        }
+    }
+
     /// A valid `--family` must resolve even if `ROCM_CLI_THEROCK_FAMILY` is
     /// stale and happens to name gfx90c.
     ///

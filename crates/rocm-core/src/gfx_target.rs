@@ -27,27 +27,27 @@ pub fn extract_first_gfx_token(text: &str) -> Option<String> {
 /// purpose rather than because the target is unknown.
 ///
 /// Today that is gfx90c, the Vega iGPU in Renoir / Lucienne / Cezanne / Barcelo
-/// APUs. Callers use it to say "detected, but not supported by ROCm" instead of
-/// treating the GPU as undetected or suggesting a package family for it.
-///
-/// It is not every APU target without a build of its own. gfx902 and gfx909
-/// (Raven Ridge, Picasso) are APUs too, but `normalize_therock_family` still
-/// files them under the data-center `gfx90X-dcgpu` family through its `gfx90`
-/// catch-all, so this answers `false` for them. Whether that family can serve
-/// them is ROCm/rocm-cli#519.
+/// APUs, and gfx902 / gfx909, the Vega iGPUs in Raven Ridge / Picasso APUs
+/// (ROCm/rocm-cli#519). Callers use it to say "detected, but not supported by
+/// ROCm" instead of treating the GPU as undetected or suggesting a package
+/// family for it.
 ///
 /// The `normalize_therock_family` half of that sentence is a real conjunct, not
-/// a restatement: if the gfx90c arm there were ever removed and the target fell
-/// back into the loose `gfx90` catch-all, this would answer `false` and every
-/// caller would go back to the old data-center behaviour together. Naming the
-/// target on its own would instead leave the two halves free to disagree — the
-/// install path would keep refusing gfx90c through this predicate while
-/// `normalize_therock_family` quietly resolved `gfx90X-dcgpu` for it, and the
-/// refusal would be certifying a mapping that no longer existed. Tests that
-/// drive the refusal are only evidence about the mapping because of this.
+/// a restatement: were a future `gfx90` catch-all reintroduced below these
+/// targets' exclusion arms there and one of the arms dropped, the dropped
+/// target would resolve to the data-center `gfx90X-dcgpu` family again and this
+/// predicate — conjoined with that result rather than carrying its own copy of
+/// the three target names — would answer `false` right along with it. Naming
+/// the targets on their own would instead leave the two halves free to
+/// disagree — the install path would keep refusing the target through this
+/// predicate while `normalize_therock_family` quietly resolved
+/// `gfx90X-dcgpu` for it, and the refusal would be certifying a mapping that
+/// no longer existed. Tests that drive the refusal are only evidence about the
+/// mapping because of this.
 pub fn gfx_target_has_no_rocm_build(gfx: &str) -> bool {
-    extract_first_gfx_token(gfx).is_some_and(|target| target.starts_with("gfx90c"))
-        && normalize_therock_family(gfx).is_none()
+    extract_first_gfx_token(gfx).is_some_and(|target| {
+        target.starts_with("gfx90c") || target.starts_with("gfx902") || target.starts_with("gfx909")
+    }) && normalize_therock_family(gfx).is_none()
 }
 
 pub fn normalize_therock_family(value: &str) -> Option<String> {
@@ -63,6 +63,7 @@ pub fn normalize_therock_family(value: &str) -> Option<String> {
         "gfx110x-all" => Some("gfx110X-all".to_owned()),
         "gfx120x-all" => Some("gfx120X-all".to_owned()),
         "gfx90x-dgpu" => Some("gfx90X-dgpu".to_owned()),
+        "gfx90x-dcgpu" => Some("gfx90X-dcgpu".to_owned()),
         "gfx94x-dcgpu" => Some("gfx94X-dcgpu".to_owned()),
         "gfx950-dcgpu" => Some("gfx950-dcgpu".to_owned()),
         value if value.starts_with("gfx101") => Some("gfx101X-dgpu".to_owned()),
@@ -87,10 +88,15 @@ pub fn normalize_therock_family(value: &str) -> Option<String> {
             Some("gfx94X-dcgpu".to_owned())
         }
         // gfx90c is the Vega iGPU in Renoir / Lucienne / Cezanne / Barcelo
-        // APUs. TheRock publishes no build for it, so it must not fall into the
-        // data-center `gfx90X-dcgpu` catch-all below.
+        // APUs. TheRock publishes no build for it, so it must not resolve to
+        // the data-center `gfx90X-dcgpu` family.
         value if value.starts_with("gfx90c") => None,
-        value if value.starts_with("gfx90") => Some("gfx90X-dcgpu".to_owned()),
+        // gfx902 (Raven Ridge) and gfx909 (Picasso) are APUs too. TheRock
+        // publishes no build for them either, so -- like gfx90c above -- they
+        // must not resolve to the data-center `gfx90X-dcgpu` family. See
+        // ROCm/rocm-cli#519.
+        value if value.starts_with("gfx902") => None,
+        value if value.starts_with("gfx909") => None,
         _ => None,
     }
 }
@@ -1084,6 +1090,27 @@ mod tests {
         );
     }
 
+    /// gfx902 (Raven Ridge) and gfx909 (Picasso) have no TheRock build either.
+    /// They used to fall into the loose `gfx90` arm and come back as the
+    /// data-center family `gfx90X-dcgpu`, which `rocm install sdk` then offered
+    /// and `preferred_serve_engine_for_therock_family` then preferred vLLM for.
+    /// ROCm/rocm-cli#519.
+    #[test]
+    fn normalize_therock_family_has_no_family_for_raven_ridge_and_picasso() {
+        assert_eq!(normalize_therock_family("gfx902"), None);
+        assert_eq!(normalize_therock_family("GFX902"), None);
+        assert_eq!(normalize_therock_family("gfx909"), None);
+        assert_eq!(normalize_therock_family("GFX909"), None);
+        // A feature-suffixed spelling, as KFD / rocminfo can report it.
+        assert_eq!(normalize_therock_family("gfx902:xnack-"), None);
+        assert_eq!(normalize_therock_family("gfx909:xnack-"), None);
+        // The canonical data-center family label itself must still round-trip.
+        assert_eq!(
+            normalize_therock_family("gfx90X-dcgpu"),
+            Some("gfx90X-dcgpu".to_owned())
+        );
+    }
+
     /// The shared claim is user-visible text on both `rocm install sdk`
     /// refusals, so its wording is pinned here rather than only asserted as
     /// "whatever the constant says".
@@ -1187,6 +1214,23 @@ mod tests {
         assert!(!gfx_target_has_no_rocm_build(""));
     }
 
+    /// gfx902 (Raven Ridge) and gfx909 (Picasso) earn the same predicate as
+    /// gfx90c, by the same construction — see this test's own sibling above and
+    /// the mutant list above it, which applies identically here. ROCm/rocm-cli#519.
+    #[test]
+    fn gfx_target_has_no_rocm_build_also_names_raven_ridge_and_picasso() {
+        assert!(gfx_target_has_no_rocm_build("gfx902"));
+        assert!(gfx_target_has_no_rocm_build("GFX902"));
+        assert!(gfx_target_has_no_rocm_build("gfx902:xnack-"));
+        assert!(gfx_target_has_no_rocm_build("gfx909"));
+        assert!(gfx_target_has_no_rocm_build("GFX909"));
+        assert!(gfx_target_has_no_rocm_build("gfx909:xnack-"));
+        assert!(!gfx_target_has_no_rocm_build("gfx90a"));
+        assert!(!gfx_target_has_no_rocm_build("gfx906"));
+        assert!(!gfx_target_has_no_rocm_build("gfx1103"));
+        assert!(!gfx_target_has_no_rocm_build(""));
+    }
+
     /// The predicate must agree with `normalize_therock_family`, not merely
     /// happen to.
     ///
@@ -1213,6 +1257,10 @@ mod tests {
         for target in [
             "gfx90c",
             "gfx90c:xnack-",
+            "gfx902",
+            "gfx902:xnack-",
+            "gfx909",
+            "gfx909:xnack-",
             "gfx900",
             "gfx906",
             "gfx908",

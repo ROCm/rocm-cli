@@ -2123,6 +2123,37 @@ async fn assert_unsupported_family_refused(world: &mut E2eWorld) {
     );
 }
 
+/// Ask to install for gfx902 (Raven Ridge) by name, and keep stdout, stderr
+/// and the exit code. Mirrors `user_dry_runs_unsupported_family` (gfx90c)
+/// exactly, with gfx902 standing in for gfx909 too -- see runtime-51's
+/// comment in the feature file for why one target covers both.
+/// ROCm/rocm-cli#519.
+#[when("the user dry-runs an SDK install for the gfx902 Raven Ridge APU")]
+async fn user_dry_runs_unsupported_apu_family(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &["install", "sdk", "--family", "gfx902", "--dry-run"],
+    );
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the install is refused as having no ROCm build for the gfx902 APU")]
+async fn assert_unsupported_apu_family_refused(world: &mut E2eWorld) {
+    let rc = world.cli_rc.expect("no SDK install attempt was recorded");
+    let output = unsupported_family_attempt(world);
+    assert!(rc != 0, "the install should have failed:\n{output}");
+    assert!(
+        output.contains("no ROCm SDK build"),
+        "the refusal should say no ROCm SDK build exists:\n{output}"
+    );
+    assert!(
+        output.contains("gfx902"),
+        "the refusal should name the GPU target that was asked for:\n{output}"
+    );
+}
+
 /// The refusal must not name a package family.
 ///
 /// The weaker of the two halves, and worth keeping for the case the stronger
