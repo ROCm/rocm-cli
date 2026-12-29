@@ -2806,14 +2806,22 @@ pub(crate) mod tests {
     }
 
     /// `status`, `bridge-snapshot` and `sandbox-run` were hidden `rocm`
-    /// commands nothing called; `rocmd` keeps `bridge-snapshot` and
-    /// `sandbox-run`. They are not `rocm` commands any more.
+    /// commands nothing called; `rocmd` keeps `status`, `bridge-snapshot` and
+    /// `sandbox-run`. They are not `rocm` commands any more: clap does not
+    /// parse them and `run()` does not treat them as structured verbs, so they
+    /// are handled like any other word that is not a command. Whether that ends
+    /// in clap's "did you mean" error or the natural-language planner depends on
+    /// clap's near-miss suggestion, which this test does not pin.
     #[test]
     fn retired_hidden_commands_are_not_rocm_commands() {
         for retired in ["status", "bridge-snapshot", "sandbox-run"] {
             assert!(
                 Cli::try_parse_from(["rocm", retired]).is_err(),
-                "`rocm {retired}` should be an unknown command"
+                "`rocm {retired}` should not parse as a command"
+            );
+            assert!(
+                !is_structured_verb(retired),
+                "`rocm {retired}` should not be a structured verb"
             );
         }
     }

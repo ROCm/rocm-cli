@@ -72,7 +72,6 @@ pub(crate) fn sandbox_tool_arg_from_service_tool(tool: &str) -> Result<SandboxTo
     match tool {
         "stop_server" => Ok(SandboxToolArg::StopServer),
         "restart_server" => Ok(SandboxToolArg::RestartServer),
-        "list_servers" => Ok(SandboxToolArg::ListServers),
         other => bail!("unsupported service tool `{other}`"),
     }
 }

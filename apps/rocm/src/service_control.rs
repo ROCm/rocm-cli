@@ -51,16 +51,6 @@ pub(crate) fn run_internal_sandbox_tool(
     service_id: Option<String>,
 ) -> Result<serde_json::Value> {
     let output = match tool {
-        SandboxToolArg::ListServers => {
-            let services = load_managed_services(paths)?;
-            serde_json::json!({
-                "tool": tool.as_cli_value(),
-                "status": "listed",
-                "mutating": false,
-                "count": services.len(),
-                "services": services,
-            })
-        }
         SandboxToolArg::StopServer => {
             let service_id = service_id.context("stop_server requires --service-id")?;
             internal_stop_server_value(stop_internal_managed_service(paths, &service_id)?)

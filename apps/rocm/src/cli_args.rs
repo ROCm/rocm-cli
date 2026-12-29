@@ -148,10 +148,8 @@ impl DevicePolicyArg {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
-#[value(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SandboxToolArg {
-    ListServers,
     RestartServer,
     StopServer,
 }
@@ -159,7 +157,6 @@ pub(crate) enum SandboxToolArg {
 impl SandboxToolArg {
     pub(crate) const fn as_cli_value(self) -> &'static str {
         match self {
-            Self::ListServers => "list_servers",
             Self::RestartServer => "restart_server",
             Self::StopServer => "stop_server",
         }
