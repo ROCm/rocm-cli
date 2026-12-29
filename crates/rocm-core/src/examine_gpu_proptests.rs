@@ -1042,12 +1042,18 @@ fn folding_in_rocminfo_only_ever_adds_knowledge() {
         halo_scanned.gfx_target, "gfx1151",
         "the device-id table must resolve 1586 on its own, before any agent runs: {halo_scanned:?}"
     );
+    assert_eq!(
+        halo_scanned.is_apu,
+        Some(true),
+        "the scan derives the APU verdict together with the target it resolves: {halo_scanned:?}"
+    );
 
     let halo = host("Device", "1586", "gfx1151");
     assert_eq!(halo.gpus[0].gfx_target, "gfx1151", "{:?}", halo.gpus);
     assert!(
         halo.has_apu && !halo.has_discrete_amd,
-        "a matching gfx1151 agent must leave the PCI scan's own APU verdict standing: {:?}",
+        "a matching gfx1151 agent's own APU-family target reaches the same verdict the PCI \
+         scan already held: {:?}",
         halo.gpus
     );
 

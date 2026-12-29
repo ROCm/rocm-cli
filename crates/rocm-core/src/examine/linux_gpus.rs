@@ -1376,7 +1376,7 @@ mod tests {
                 node("0000:64:00.0", "gfx1152"),
                 node("0000:65:00.0", "gfx1103"),
                 node("0000:66:00.0", ""),
-                node("0000:67:00.0", "gfx1151"),
+                node("0000:67:00.0", "gfx902"),
                 node("0000:68:00.0", "gfx1100"),
                 node("0000:69:00.0", "gfx1170"),
                 node("0000:6b:00.0", "gfx1100"),
@@ -1398,7 +1398,7 @@ mod tests {
             "the verdict follows the target that replaced the guess"
         );
         assert_eq!(at("0000:66:00.0").gfx_target, "gfx1103");
-        assert_eq!(at("0000:67:00.0").gfx_target, "gfx1151");
+        assert_eq!(at("0000:67:00.0").gfx_target, "gfx902");
         assert_eq!(
             at("0000:67:00.0").is_apu,
             Some(true),

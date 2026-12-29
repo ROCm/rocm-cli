@@ -1103,8 +1103,9 @@ Feature: GPU detection and system inspection
   # name, so it read as a discrete card with no architecture. Its row carries
   # both, as a current `pci.ids` prints it; the unit tests in `gfx_target` and
   # `examine::linux_gpus` pin each lookup on its own. The Ryzen AI Max's Strix
-  # Halo iGPU (`1586`) was the same again: not in the name table either, so a
-  # `pci.ids` that predates it leaves the row bare, like Raphael's.
+  # Halo iGPU (`1586`) was the same again: not in the name table either, and
+  # at the time ROCm/rocm-cli#449 was filed `pci.ids` had no entry for it, so
+  # its row is planted bare, like Raphael's.
   #
   # The host is simulated, so this runs on every Linux lane, GPU or not. A
   # stand-in `lspci` on PATH lists the seven GPUs as `lspci -nn -D` prints

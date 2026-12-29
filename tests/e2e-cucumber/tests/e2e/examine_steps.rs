@@ -2430,8 +2430,8 @@ async fn assert_no_amdgpu_fault_evidence(world: &mut E2eWorld) {
 /// ids (`1114`, `1636`), which the scan asks before the name, so their
 /// codenames are never consulted here; the Granite Ridge iGPU its device id
 /// (`13c0`) too, whatever its name; the Strix Halo iGPU its device id (`1586`)
-/// alone as well, planted bare like Raphael's since no current `pci.ids`
-/// names it either; and Mendocino its codename alone, its
+/// alone as well, planted bare like Raphael's (ROCm/rocm-cli#449: `pci.ids`
+/// had no entry for it at the time); and Mendocino its codename alone, its
 /// device id (`1506`) being in no table. So the RX 7900 XTX row fails alone if
 /// the name door regresses, the Raphael or Strix Halo row if the device-id
 /// door does, and the Mendocino row if the codename rows do. The Renoir and
