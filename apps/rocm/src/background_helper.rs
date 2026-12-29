@@ -159,6 +159,43 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// ROCMAI-1650: an *unreadable* state file (as opposed to a corrupt one)
+    /// must swallow the same way — [`AutomationRuntimeState::load`]'s `fs::read`
+    /// I/O-error branch, not just its `serde_json` parse-error branch. Strips
+    /// read permission on the state file itself, mirroring the read-only
+    /// *directory* technique already used by `automation.rs`'s write-side test.
+    ///
+    /// Unix only and skipped as root, where a read-only mode is not enforced
+    /// and the read would simply succeed.
+    #[cfg(unix)]
+    #[test]
+    fn background_helper_already_running_false_for_unreadable_state_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if rocm_core::openmpi::running_as_root() {
+            return;
+        }
+
+        let (root, paths) = test_paths("helper-unreadable-state");
+        paths.ensure().expect("create app dirs");
+        let state_path = paths.automation_state_path();
+        fs::write(&state_path, b"{\"running\":true}").expect("seed a state file");
+        fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o000))
+            .expect("strip read permission");
+
+        let result = background_helper_already_running(&paths);
+
+        // Restore read access so the temp directory can be cleaned up.
+        fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o644))
+            .expect("restore permissions for cleanup");
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(
+            !result,
+            "an unreadable runtime-state file must read as \"not running\", not an error"
+        );
+    }
+
     /// ROCMAI-827: the helper note is derived from both facts, so it cannot
     /// disagree with the state it describes. Each combination: the exact wording,
     /// and the running/outlives flags the uninstall plan acts on.
