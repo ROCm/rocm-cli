@@ -7736,6 +7736,127 @@ exit "$rc"
         );
     }
 
+    /// Run the readiness step's own `first_failure` shell function and the two
+    /// assignments that call it, with the given results, and return
+    /// `(nightly_result, windows_result)`.
+    ///
+    /// The script is cut out of the workflow, so the test runs the shell the
+    /// workflow runs rather than a copy of it.
+    #[cfg(unix)]
+    fn run_readiness_result_folding(
+        job: &str,
+        build: &str,
+        sign_linux: &str,
+        stage: &str,
+        windows: &str,
+        sign_windows: &str,
+    ) -> (String, String) {
+        let lines: Vec<&str> = job.lines().collect();
+        let start = lines
+            .iter()
+            .position(|l| l.trim() == "first_failure() {")
+            .expect("the readiness step defines `first_failure`");
+        let indent = lines[start].len() - lines[start].trim_start().len();
+        let end = lines[start..]
+            .iter()
+            .position(|l| l.trim() == "}" && l.len() - l.trim_start().len() == indent)
+            .expect("`first_failure` ends with a closing brace")
+            + start;
+        let mut script = lines[start..=end].join("\n");
+        for prefix in ["nightly_result=", "windows_result="] {
+            let call = lines
+                .iter()
+                .find(|l| l.trim_start().starts_with(prefix))
+                .unwrap_or_else(|| panic!("the readiness step assigns `{prefix}`"));
+            script.push('\n');
+            script.push_str(call.trim());
+        }
+        script.push_str("\necho \"$nightly_result $windows_result\"\n");
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .env("NIGHTLY_RESULT", build)
+            .env("SIGN_LINUX_RESULT", sign_linux)
+            .env("STAGE_RESULT", stage)
+            .env("WINDOWS_RESULT", windows)
+            .env("SIGN_WINDOWS_RESULT", sign_windows)
+            .output()
+            .expect("running the readiness result folding");
+        assert!(
+            out.status.success(),
+            "the folding script failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let (nightly, windows) = text
+            .trim()
+            .split_once(' ')
+            .unwrap_or_else(|| panic!("two results on one line, got `{text}`"));
+        (nightly.to_string(), windows.to_string())
+    }
+
+    /// A signing failure must fail the readiness gate. The staging job that
+    /// follows a failed signing job is skipped by GitHub's default `success()`
+    /// condition, so the gate has to read the signing job's own result: this
+    /// runs the step's folding with each combination of results a platform can
+    /// end in and pins what `--nightly-result` / `--windows-result` receive.
+    #[test]
+    #[cfg(unix)]
+    fn release_readiness_nightly_folds_build_signing_and_staging_results() {
+        let nightly = read_workflow("nightly.yml");
+        let job = job_block(&nightly, "release-readiness-nightly");
+        let fold = |build, sign_linux, stage, windows, sign_windows| {
+            run_readiness_result_folding(job, build, sign_linux, stage, windows, sign_windows)
+        };
+        let s = |a: &str, b: &str| (a.to_string(), b.to_string());
+
+        assert_eq!(
+            fold("success", "success", "success", "success", "success"),
+            s("success", "success"),
+            "every job succeeded"
+        );
+        assert_eq!(
+            fold("success", "failure", "skipped", "success", "success"),
+            s("failure", "success"),
+            "a failed Linux signing job is reported even though staging is skipped behind it"
+        );
+        assert_eq!(
+            fold("success", "success", "success", "success", "failure"),
+            s("success", "failure"),
+            "a failed Windows signing job fails the Windows gate and not the Linux one"
+        );
+        assert_eq!(
+            fold("success", "success", "failure", "success", "success"),
+            s("failure", "success"),
+            "a failed staging job fails the Linux gate"
+        );
+        assert_eq!(
+            fold("failure", "skipped", "skipped", "failure", "skipped"),
+            s("failure", "failure"),
+            "a failed build is reported although its signing and staging jobs were skipped"
+        );
+        assert_eq!(
+            fold("success", "cancelled", "skipped", "success", "cancelled"),
+            s("cancelled", "cancelled"),
+            "a cancelled signing job is reported as cancelled"
+        );
+        assert_eq!(
+            fold("success", "success", "success", "cancelled", "skipped"),
+            s("success", "cancelled"),
+            "a cancelled Windows build is reported as cancelled"
+        );
+        assert_eq!(
+            fold("skipped", "skipped", "skipped", "skipped", "skipped"),
+            s("skipped", "skipped"),
+            "when nothing ran the gate reports the build job's own result"
+        );
+        assert_eq!(
+            fold("success", "failure", "failure", "success", "success"),
+            s("failure", "success"),
+            "the first failing result is the one reported"
+        );
+    }
+
     /// Every line of a self-hosted lane's job block in `text` that may set
     /// `continue-on-error` to anything but `false`, as `job: line` (the line
     /// trimmed), lanes and lines in file order.
