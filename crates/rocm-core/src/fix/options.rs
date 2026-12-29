@@ -18,8 +18,8 @@ pub struct FixOptions {
     /// Skip the interactive confirmation (the user already approved the plan).
     pub yes: bool,
     /// Show the plan without changing anything. A Windows fix that reads the
-    /// current value first stops with [`crate::exit_code::FAILED`] and no plan when that
-    /// read fails.
+    /// current value first stops with [`crate::exit_code::FAILED`] and no plan
+    /// when that read fails.
     pub dry_run: bool,
     /// For `fix-9-igpu-dgpu`: the discrete GPU index to pin.
     pub device_index: Option<i64>,

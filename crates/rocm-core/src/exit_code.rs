@@ -14,6 +14,12 @@
 //! ours. The dashboard's 130 and 143 for SIGINT and SIGTERM are `rocm-dash-tui`'s
 //! own constants, because that crate may not depend on `rocm-core`
 //! (`xtask/src/crate_edges.rs`).
+//!
+//! Production code names these constants (`fix.rs` lints for a bare number).
+//! A test may instead pin the number it expects as a literal, so that a changed
+//! constant does not move production and the test together; the e2e step for a
+//! declined confirmation does, and `each_named_exit_code_has_its_value` pins
+//! every value.
 
 use std::process::ExitCode;
 

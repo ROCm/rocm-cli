@@ -602,7 +602,7 @@ async fn ends_with_the_declined_status(world: &mut E2eWorld) {
     let rc = world.cli_rc.expect("no exit code captured");
     assert_eq!(
         rc,
-        rocm_core::exit_code::DECLINED,
+        5,
         "declining must end with the declined status, got exit {rc}:\n{}",
         output(world)
     );
