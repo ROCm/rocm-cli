@@ -1029,3 +1029,24 @@ Feature: Release install lifecycle
     Then the installer asks for a new terminal
     And rocm by name in that same terminal is still the other rocm
     And a new terminal that reads the shell profile runs rocm by name
+
+  @id:lifecycle-windows-well-formed-current-key-falls-through @lifecycle @requires-os:windows
+  Scenario: lifecycle-84 - Windows - a well-formed current key that does not match falls through to the next key
+    Given a freshly built release tree
+    And a generated signing keypair
+    When the release is packaged and signed with the private key file
+    And an installer fixture has the committed current release key and the generated public key next
+    And the signed bundle is installed through the pinned-key fixture
+    Then the installer reports the signature verified
+    And the installer says the bundle archive was checked against the pinned release key
+    And the installed rocm binary is present
+
+  @id:lifecycle-windows-no-pinned-key-matches @lifecycle @requires-os:windows
+  Scenario: lifecycle-85 - Windows - a bundle signed with a key in neither pinned slot is refused
+    Given a freshly built release tree
+    And a generated signing keypair
+    When the release is packaged and signed with the private key file
+    And an installer fixture has the committed current and next release keys
+    And the signed bundle is installed through the pinned-key fixture
+    Then the install fails reporting signature verification failed
+    And no binaries are activated in the target directory

@@ -10,9 +10,10 @@
 //! configured in its environment (see `cargo xtask verify-dist`) while
 //! installers and the binary trust a *separately embedded* copy. If those diverge,
 //! CI can bless a release that installers then reject, since installers verify
-//! every install against the pinned release key unless the user supplies
-//! another. This check enforces a single source of truth: the committed
-//! `docs/keys/*.pem` files.
+//! every install against the pinned release keys (the current and the next key;
+//! a release signed with either verifies) unless the user supplies another. This
+//! check enforces a single source of truth: the committed `docs/keys/*.pem`
+//! files.
 //!
 //! Design notes:
 //!
@@ -664,8 +665,8 @@ fn check_pinned_keys(root: &Path, ci_public_key: Option<&str>) -> Result<Vec<Str
     let mut next_release_body: Option<String> = None;
 
     for entry in PINNED_KEYS {
-        let canonical_path = root.join(entry.canonical);
-        let canonical_body = match std::fs::read_to_string(&canonical_path) {
+        let canonical_file = root.join(entry.canonical);
+        let canonical_body = match std::fs::read_to_string(&canonical_file) {
             Ok(text) if !text.trim().is_empty() => Some(pem_body(&text).with_context(|| {
                 format!(
                     "{}: {} is not a valid PUBLIC KEY PEM",
