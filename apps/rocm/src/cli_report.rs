@@ -81,8 +81,10 @@ pub(crate) fn write_marked_row(
 /// form must not) keeps its own branch on the flag but prints the JSON through
 /// [`print_json`], or [`write_json`] where it writes to a writer it is given,
 /// so every `--json` document is written the same way. Those two have no
-/// ASCII-safe override like [`JsonOrText::render_json`]: a value that can carry
-/// text the CLI did not write implements this trait instead.
+/// ASCII-safe override like [`JsonOrText::render_json`], so a command whose JSON
+/// has to stay ASCII implements this trait and overrides it, as `rocm diagnose`
+/// does. `examine`'s paths and `update`'s per-runtime messages go through
+/// `print_json` and carry whatever characters they hold, as they did before.
 pub(crate) trait JsonOrText: Serialize {
     fn render_text(&self) -> String;
 

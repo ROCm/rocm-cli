@@ -795,9 +795,10 @@ mod tests {
         assert_eq!(shown_report(&examination, false), expected);
     }
 
-    /// A refusal is printed in the same layout: pretty JSON, keys in the order
-    /// `refusal_envelope` builds them, one trailing newline; the text form is
-    /// the explanation alone on its line.
+    /// A refusal is printed in the same layout: pretty JSON, one trailing
+    /// newline, keys in alphabetical order (the envelope is a `serde_json::Value`,
+    /// whose object keys sort, not the order `refusal_envelope` writes them in);
+    /// the text form is the explanation alone on its line.
     #[test]
     fn a_refusal_prints_as_pretty_json_or_as_its_explanation() {
         // No AMD GPU read: the refusal that needs no hardware to reproduce.
