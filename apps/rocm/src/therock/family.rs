@@ -637,14 +637,26 @@ mod tests {
     /// tier, not a private re-derivation of it.
     ///
     /// Every case is one `gpu_support_level` answers, so a change there has to
-    /// come through here: `gfx90c` is the recognized-with-no-ROCm-build tier
-    /// and is refused; a covered target is `RocmHip` and is not; an
-    /// unrecognized one is `Unknown`, a gap in this build's catalog rather
-    /// than a fact about the card, and refusing it would be the exact false
-    /// claim `GpuSupportLevel`'s doc comment exists to prevent.
+    /// come through here: `gfx90c`, `gfx902` and `gfx909` are the
+    /// recognized-with-no-ROCm-build tier and are refused (ROCm/rocm-cli#519);
+    /// a covered target is `RocmHip` and is not; an unrecognized one is
+    /// `Unknown`, a gap in this build's catalog rather than a fact about the
+    /// card, and refusing it would be the exact false claim `GpuSupportLevel`'s
+    /// doc comment exists to prevent.
     #[test]
     fn the_install_refusal_gate_is_the_classifiers_vulkan_only_tier() {
-        for refused in ["gfx90c", "GFX90C", "gfx90c:xnack-", " gfx90c "] {
+        for refused in [
+            "gfx90c",
+            "GFX90C",
+            "gfx90c:xnack-",
+            " gfx90c ",
+            "gfx902",
+            "GFX902",
+            "gfx902:xnack-",
+            "gfx909",
+            "GFX909",
+            "gfx909:xnack-",
+        ] {
             assert!(
                 target_is_vulkan_only(refused),
                 "`{refused}` is the Vulkan-only tier and install must refuse it"

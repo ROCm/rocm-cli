@@ -1204,7 +1204,7 @@ mod tests {
     // and the Windows WMI read has no override. So a green `runtime-19` (the
     // `--family` door) is no evidence about host detection.
     #[test]
-    fn gfx_target_has_no_rocm_build_names_only_gfx90c() {
+    fn gfx_target_has_no_rocm_build_names_gfx90c() {
         assert!(gfx_target_has_no_rocm_build("gfx90c"));
         assert!(gfx_target_has_no_rocm_build("GFX90C"));
         assert!(gfx_target_has_no_rocm_build("gfx90c:xnack-"));
@@ -1246,7 +1246,7 @@ mod tests {
     /// counterfactual, not a description of the current code; drop both and
     /// `runtime-19` goes green through the regression it exists to catch, which
     /// is the one mutant this test fires against. Measured — see the mutant
-    /// list above `gfx_target_has_no_rocm_build_names_only_gfx90c`.
+    /// list above `gfx_target_has_no_rocm_build_names_gfx90c`.
     ///
     /// Note this is an implication, so it holds vacuously when the predicate
     /// answers `false`: it pins the two together but is not on its own the

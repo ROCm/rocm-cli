@@ -439,7 +439,7 @@ Feature: Runtime configuration
   # name gfx90c on its own, the explicit door would keep refusing from its own
   # copy of the target name and this scenario would stay green through exactly
   # the regression it exists to catch. Both halves of that are measured, not
-  # assumed -- see the mutant list above `gfx_target_has_no_rocm_build_names_only_gfx90c`
+  # assumed -- see the mutant list above `gfx_target_has_no_rocm_build_names_gfx90c`
   # in crates/rocm-core/src/gfx_target.rs. The direct, non-transitive evidence about the mapping is
   # the unit tests, and `no_rocm_build_implies_no_therock_family` is what keeps
   # the predicate from drifting away from it.
