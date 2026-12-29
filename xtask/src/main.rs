@@ -118,7 +118,7 @@ pub(crate) enum Command {
     /// Assert the release/metadata public keys pinned in the installers and
     /// `apps/rocm/src/therock/fetch.rs` match the canonical published keys under
     /// `docs/keys/`, and that any configured CI signing key matches the pinned
-    /// current release key. Each slot must be assigned exactly once (install.sh
+    /// current or next release key. Each slot must be assigned exactly once (install.sh
     /// must also mark it `readonly`), and a slot whose canonical key is not
     /// published yet must be empty.
     VerifyPinnedKeys,

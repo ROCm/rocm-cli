@@ -84,9 +84,10 @@
 //!   verifies against is one users pin. After a rotation CI signs with the next
 //!   key while the current key stays pinned for releases signed before it. Both
 //!   environment sources are resolved in the same order `cargo xtask verify-dist`
-//!   uses (path before PEM). An explicit `--public-key` passed to the gate is not visible here, and this
-//!   runs as its own workflow step, so a *relative* path would resolve against
-//!   each process's own working directory. No workflow does either today.
+//!   uses (path before PEM). An explicit `--public-key` passed to the gate is
+//!   not visible here, and this runs as its own workflow step, so a *relative*
+//!   path would resolve against each process's own working directory. No
+//!   workflow does either today.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -803,9 +804,21 @@ fn check_ci_public_key(
     bail!(
         "the CI signing public key matches neither canonical release key ({} or {}); CI \
          would verify against a different key than installers pin",
-        PINNED_KEYS[0].canonical,
-        PINNED_KEYS[1].canonical
+        canonical_path(CURRENT_RELEASE_KEY),
+        canonical_path(NEXT_RELEASE_KEY)
     )
+}
+
+/// The canonical file of the pinned key called `name`, found by name so a
+/// reordered [`PINNED_KEYS`] cannot make a message or test name the wrong file.
+fn canonical_path(name: &str) -> &'static str {
+    PINNED_KEYS
+        .iter()
+        .find(|entry| entry.name == name)
+        .map_or_else(
+            || panic!("{name} is not a pinned key"),
+            |entry| entry.canonical,
+        )
 }
 
 /// Resolve the CI signing public key the way `verify-dist`'s
@@ -2434,7 +2447,7 @@ mod tests {
     /// The canonical current release key exactly as committed, so the checks
     /// below run against the real trust root rather than a fixture.
     fn canonical_release_key_text() -> String {
-        std::fs::read_to_string(repo_root().join(PINNED_KEYS[0].canonical))
+        std::fs::read_to_string(repo_root().join(canonical_path(CURRENT_RELEASE_KEY)))
             .expect("the canonical current release key is committed")
     }
 
@@ -2493,8 +2506,11 @@ mod tests {
     fn release_layout(canonical: &str, sh: &str, ps1: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(dir.path().join("docs/keys")).expect("create docs/keys");
-        std::fs::write(dir.path().join(PINNED_KEYS[0].canonical), canonical)
-            .expect("write canonical key");
+        std::fs::write(
+            dir.path().join(canonical_path(CURRENT_RELEASE_KEY)),
+            canonical,
+        )
+        .expect("write canonical key");
         let rust = dir.path().join(rs_path());
         std::fs::create_dir_all(rust.parent().expect("a parent"))
             .expect("create the Rust source dir");
@@ -2682,7 +2698,7 @@ mod tests {
             &install_sh(&canonical, ""),
             &install_ps1(&canonical, ""),
         );
-        let next_canonical = root.path().join(PINNED_KEYS[1].canonical);
+        let next_canonical = root.path().join(canonical_path(NEXT_RELEASE_KEY));
 
         let cases = [
             (
@@ -2763,8 +2779,11 @@ mod tests {
 
         // Publish the key and pin it in install.sh, so the missing install.ps1
         // is the only fault left.
-        std::fs::write(root.path().join(PINNED_KEYS[0].canonical), &canonical)
-            .expect("write canonical key");
+        std::fs::write(
+            root.path().join(canonical_path(CURRENT_RELEASE_KEY)),
+            &canonical,
+        )
+        .expect("write canonical key");
         std::fs::write(root.path().join("install.sh"), install_sh(&canonical, ""))
             .expect("pin the key in install.sh");
         std::fs::remove_file(root.path().join("install.ps1")).expect("remove install.ps1");
