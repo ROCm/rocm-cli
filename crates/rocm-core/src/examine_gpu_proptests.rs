@@ -104,9 +104,9 @@ const AMD_LSPCI_DEVICES: &[(&str, &str, &str, bool)] = &[
     ("Phoenix3", "1900", "gfx1103", true),
     ("Strix [Radeon 880M / 890M]", "150e", "gfx1150", true),
     ("Krackan Point [Radeon 860M]", "1114", "gfx1152", true),
-    // Strix Halo, as reported in ROCm/rocm-cli#449: pci.ids has no entry, so
-    // `lspci` prints the bare word "Device". The device-id table now carries
-    // a row for 1586, so this row resolves by id alone.
+    // Strix Halo: at the time ROCm/rocm-cli#449 was filed, pci.ids had no
+    // entry for it, so `lspci` printed the bare word "Device". The device-id
+    // table now carries a row for 1586, so this row resolves by id alone.
     ("Device", "1586", "gfx1151", true),
 ];
 

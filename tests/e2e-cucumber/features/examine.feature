@@ -861,8 +861,9 @@ Feature: GPU detection and system inspection
     When the user inspects that machine in machine-readable form
     Then the GPU is reported with the architecture the kernel gives it, as a discrete GPU
 
-  # ROCMAI-40. When the PCI listing cannot name a GPU at all (no model name the
-  # table knows, as on a Strix Halo whose `pci.ids` has no entry for it), the
+  # ROCMAI-40. When the PCI listing cannot name a GPU at all (no model name
+  # either table knows, as on the Strix Halo of ROCm/rocm-cli#449 at the time
+  # it was filed, before its device id joined the table), the
   # scan has no architecture for it and calls it discrete by default. The
   # kernel's architecture fills that gap, and when it is an integrated GPU's the
   # GPU is reported as integrated. This scenario covers the host where the ROCm
