@@ -1250,9 +1250,10 @@ async fn user_previews_fix_for_second_gpu(world: &mut E2eWorld) {
 async fn user_declines_fix_interactively(world: &mut E2eWorld) {
     let fix_id = world.model_name.clone().expect("no fix id set");
     let home = fix_home(world).display().to_string();
-    // `run_rocm`'s piped stdin can never reach `confirm()`'s interactive
-    // branch: `is_terminal()` is always false there. A real pseudo-terminal is
-    // the only way to reach it, so this step (unlike every other one in this
+    // `run_rocm`'s piped streams can never reach `confirm()`'s interactive
+    // branch: `interactive_terminal()` needs stdin and stdout both to be a
+    // terminal and neither is there. A real pseudo-terminal is the only way to
+    // reach it, so this step (unlike every other one in this
     // file) drives the CLI through `TuiSession` instead of `run_rocm`.
     //
     // `TuiSession`'s own isolation (`pty_env`) sets HOME to a PTY-only sandbox

@@ -26,6 +26,7 @@ use crate::runtime_registry::{
 use anyhow::Result;
 use rocm_core::{AppPaths, RocmCliConfig};
 use std::cmp::Ordering;
+use std::io::{BufRead, Write, stdin, stdout};
 use std::path::PathBuf;
 
 /// Describe the managed runtime this install would displace as the active
@@ -421,24 +422,49 @@ pub(super) fn confirm_overwrite_existing_sdk(
     resolved_version: &str,
     relation: &str,
 ) -> Result<bool> {
-    println!("sdk install: an existing ROCm SDK is the active default runtime");
-    println!("  active default runtime: {relation}");
-    println!(
+    confirm_overwrite_existing_sdk_with(
+        &mut stdin().lock(),
+        &mut stdout(),
+        channel,
+        family,
+        resolved_version,
+        relation,
+    )
+}
+
+/// [`confirm_overwrite_existing_sdk`] on the given streams, so a test drives the
+/// summary and the question the user is shown.
+fn confirm_overwrite_existing_sdk_with(
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+    channel: TheRockChannel,
+    family: &str,
+    resolved_version: &str,
+    relation: &str,
+) -> Result<bool> {
+    writeln!(
+        out,
+        "sdk install: an existing ROCm SDK is the active default runtime"
+    )?;
+    writeln!(out, "  active default runtime: {relation}")?;
+    writeln!(
+        out,
         "  replacing with: ROCm {} for family {family} ({} channel)",
         runtime_version_display(resolved_version),
         channel.as_str()
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "  effect: this install becomes the active default runtime, overriding the current default"
-    );
+    )?;
     // The host-newer ROCm explanation is already emitted as a visible progress
     // line before this prompt on the real install path, so it is not repeated
     // here.
-    rocm_core::confirm::ask_yes_no(OVERWRITE_QUESTION)
+    rocm_core::confirm::ask_yes_no_with(input, out, OVERWRITE_QUESTION)
 }
 
-/// The question [`confirm_overwrite_existing_sdk`] asks, without the `[y/N]` that
-/// `rocm_core::confirm::ask_yes_no` adds.
+/// The question [`confirm_overwrite_existing_sdk`] asks, without the space and
+/// `[y/N]: ` that `rocm_core::confirm::ask_yes_no` adds after it.
 const OVERWRITE_QUESTION: &str = "Replace the existing ROCm SDK as the active default?";
 
 #[cfg(test)]
@@ -450,17 +476,54 @@ mod tests {
     use crate::runtime_registry::runtime_manifest_path;
     use std::fs;
 
-    /// The question the SDK-replace prompt asks, and the line the user sees: it
-    /// is asked through the one shared prompt, so the question carries no `[y/N]`
-    /// of its own and the shared suffix ends it. This pins the bytes of that line;
-    /// the refusal outside a terminal that comes before it is
-    /// `sdk_install_approval_only_prompts_when_an_active_default_is_displaced` below.
+    /// What the user is shown before the SDK-replace question, the question with
+    /// the one shared suffix, and what each answer decides. Drives the function
+    /// the install calls, on streams it is given, so a change to the question it
+    /// asks or to the summary above it fails here. The refusal outside a terminal
+    /// that comes before it is
+    /// `sdk_install_approval_only_prompts_when_an_active_default_is_displaced`
+    /// below.
     #[test]
-    fn the_replace_question_is_asked_with_the_shared_yes_no_suffix() {
-        assert_eq!(
-            rocm_core::confirm::yes_no_prompt(OVERWRITE_QUESTION),
-            "Replace the existing ROCm SDK as the active default? [y/N]: "
+    fn the_replace_prompt_shows_the_summary_then_the_shared_question_and_reads_the_answer() {
+        let shown = |answer: &str| {
+            let mut input = std::io::Cursor::new(answer.as_bytes().to_vec());
+            let mut out = Vec::new();
+            let approved = confirm_overwrite_existing_sdk_with(
+                &mut input,
+                &mut out,
+                TheRockChannel::Release,
+                "gfx1100",
+                "7.10.0",
+                "ROCm 7.9.0 (release channel)",
+            )
+            .unwrap();
+            (approved, String::from_utf8(out).unwrap())
+        };
+        let expected_start = format!(
+            "sdk install: an existing ROCm SDK is the active default runtime\n\
+             \x20 active default runtime: ROCm 7.9.0 (release channel)\n\
+             \x20 replacing with: ROCm 7.10.0 for family gfx1100 (release channel)\n\
+             \x20 effect: this install becomes the active default runtime, overriding the current default\n\
+             {}",
+            rocm_core::confirm::yes_no_prompt(
+                "Replace the existing ROCm SDK as the active default?"
+            ),
         );
+
+        let (approved, out) = shown("y\n");
+        assert!(approved, "{out}");
+        assert_eq!(
+            out, expected_start,
+            "the shared suffix ends the prompt line and an answer ending in a newline adds nothing"
+        );
+        assert!(
+            out.ends_with("Replace the existing ROCm SDK as the active default? [y/N]: "),
+            "{out}"
+        );
+
+        let (approved, out) = shown("n\n");
+        assert!(!approved, "{out}");
+        assert_eq!(out, expected_start);
     }
 
     /// Register `manifest` and make it the active default runtime, the way a

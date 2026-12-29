@@ -104,7 +104,8 @@ pub fn yes_no_prompt(question: &str) -> String {
 ///
 /// This does not decide whether to ask. A caller that has a `--yes` first calls
 /// [`require_yes_or_interactive_with`], so a command run with nobody to answer is
-/// refused before it gets here.
+/// refused before it gets here; `rocm install sdk`, whose two consents are not
+/// interchangeable, takes the decision from [`interactive_terminal`] itself.
 pub fn ask_yes_no(question: &str) -> Result<bool> {
     ask_yes_no_with(&mut stdin().lock(), &mut stdout(), question)
 }
