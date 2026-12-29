@@ -711,6 +711,15 @@ async fn reports_binary_units(world: &mut E2eWorld) {
     );
 }
 
+#[then("the CLI shows no approve or reject controls for the proposal")]
+async fn shows_no_review_controls(world: &mut E2eWorld) {
+    let out = ok_output(world);
+    assert!(
+        !out.contains("/automations approve") && !out.contains("/automations reject"),
+        "no `/automations approve|reject` command exists, so the listing must not print one:\n{out}"
+    );
+}
+
 #[then("the CLI refuses and names it as unknown")]
 async fn refuse_unknown(world: &mut E2eWorld) {
     let rc = world.cli_rc.expect("no command rc recorded");

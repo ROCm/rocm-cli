@@ -911,16 +911,19 @@ rocm logs --search error timeout")]
     /// Run the background supervisor that runs enabled automation watchers.
     ///
     /// The daemon runs enabled automation watchers, and only while at least one
-    /// is enabled (all are off by default). While running it:
-    ///   - executes the enabled watchers (update checks, driver-plan checks,
-    ///     artifact prefetch) on a 5s tick, inside the daemon process (no sandbox)
+    /// is enabled (all are off by default). Every 5s it checks which enabled
+    /// watchers are due. While running it:
+    ///   - runs the TheRock update check every 6h when the `therock-update`
+    ///     watcher is in `contained` mode, as an ordinary `rocm update` child
+    ///     process (no sandbox)
     ///   - health-checks and auto-recovers managed local model servers
     ///     (Lemonade, vLLM) when the `server-recover` watcher is enabled
     ///   - records GPU metrics roughly every 60s when the `gpu-metrics` or
     ///     `gpu-thermal-protect` watcher is enabled
     ///   - opens no webhook listener: that exists only when `rocmd run` is
     ///     started directly with `--local-webhook-port`, which `rocm daemon`
-    ///     does not pass
+    ///     does not pass. The driver-plan and artifact-prefetch watchers react
+    ///     only to webhook events, so they do not run under `rocm daemon`
     ///
     /// The dashboard does not need it: `rocm dash` has its own embedded daemon.
     ///

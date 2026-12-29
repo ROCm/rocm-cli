@@ -2,8 +2,9 @@ Feature: Automation watchers
 
   # `rocm automations enable/disable <watcher> --mode <mode>` toggles a built-in
   # automation watcher in the CLI config and prints a confirmation; bare `rocm
-  # automations` lists the most recent review requests (any status — only the
-  # per-entry approve/reject controls are gated on "pending"). This feature
+  # automations` lists the most recent review requests (any status) and prints
+  # no approve/reject controls; reviewing is done from the dashboard or `rocm
+  # mcp-call proposal_action`. This feature
   # pins the enable/disable/mode-confirmation slice, the proposal-history
   # listing's unit formatting, the bare listing's tolerance of a torn
   # audit-log tail, how the next write repairs one, and how the audit log
@@ -59,6 +60,7 @@ Feature: Automation watchers
     Given a pending artifact-download proposal approved for a size just under 1 MiB
     When the user lists automations
     Then the CLI reports the approved size in binary units
+    And the CLI shows no approve or reject controls for the proposal
 
   # Readers of the audit/events/proposals stores take no lock, so one can
   # catch a write mid-append; the cut-off last line that leaves is skipped

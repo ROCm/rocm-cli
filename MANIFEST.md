@@ -654,8 +654,9 @@ from the workspace source. The user-facing binaries are:
   install, engine management, configuration, and the TUI dashboard. The three
   first-party serving engines (`lemonade`, `vllm`, `aim`) are compiled into it
   and run in process
-- `rocmd` (`apps/rocmd`) — the background daemon, started on demand by `rocm`:
-  it runs the enabled automation watchers, supervises and health-checks managed
+- `rocmd` (`apps/rocmd`) — the background daemon; `rocm` starts it on demand by
+  re-running itself as `rocm daemon`, and the standalone `rocmd` binary runs the
+  same code. It runs the enabled automation watchers, supervises and health-checks managed
   model servers, and serves a local MCP server over stdio. It starts engines
   through `rocm`, not through separate engine binaries
 
@@ -736,7 +737,7 @@ When `rocm engines install lemonade` is run, the CLI downloads a prebuilt
 Lemonade embeddable archive from the official Lemonade SDK GitHub releases at
 `https://github.com/lemonade-sdk/lemonade/releases/`. The archive is extracted
 to the rocm-cli managed data directory and is reused for subsequent
-`rocm serve --engine lemonade` invocations. This is a self-contained binary
+`rocm serve <model> --engine lemonade` invocations. This is a self-contained binary
 distribution; no Python packages are installed for Lemonade by rocm-cli.
 On Linux/WSL and Windows, `rocm engines install lemonade` may also list
 `https://api.github.com/repos/lemonade-sdk/llama.cpp/releases` (the 30 newest

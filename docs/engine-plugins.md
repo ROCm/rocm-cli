@@ -19,9 +19,9 @@ list` shows the data-dir directories for the current host. They are owned by
 sibling lookup by [binary_paths.rs](../crates/rocm-core/src/binary_paths.rs).
 
 The engine-selecting commands accept only the built-in engines listed in
-`SUPPORTED_ENGINES` in [cli.rs](../apps/rocm/src/cli.rs). Discovery still lists
-external plugins, but selecting one by name from the CLI is not supported while
-the engine set is limited to the built-ins.
+`SUPPORTED_ENGINES` in [cli.rs](../apps/rocm/src/cli.rs). An external adapter
+cannot be selected by name from the CLI while the engine set is limited to the
+built-ins.
 
 GPU-required adapters fail explicitly where they are not supported, such as
 `vllm` and `aim` on native Windows, instead of selecting a CPU fallback.
