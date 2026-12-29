@@ -115,12 +115,12 @@ pub(crate) enum Command {
         #[arg(long)]
         signature: PathBuf,
     },
-    /// Assert the release/metadata public keys pinned in the installers and
-    /// `apps/rocm/src/therock/fetch.rs` match the canonical published keys under
-    /// `docs/keys/`, and that any configured CI signing key matches the pinned
-    /// current or next release key. Each slot must be assigned exactly once (install.sh
-    /// must also mark it `readonly`), and a slot whose canonical key is not
-    /// published yet must be empty.
+    /// Assert the public keys pinned in the installers (the release keys) and in
+    /// `crates/rocm-core/src/model_catalog.rs` (the model recipe index keys) match
+    /// the canonical published keys under `docs/keys/`, and that any configured
+    /// CI signing key matches the pinned current or next release key. Each slot
+    /// must be assigned exactly once (install.sh must also mark it `readonly`),
+    /// and a slot whose canonical key is not published yet must be empty.
     VerifyPinnedKeys,
     /// Verify release dist assets before publication: asset names, bundle
     /// contents, `.sha256` sidecars, detached `.sig` signatures (verified, not

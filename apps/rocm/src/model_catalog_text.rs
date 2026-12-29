@@ -620,14 +620,14 @@ fn append_model_recipe_registry_source(output: &mut String, registry: &ModelReci
         ModelRecipeRegistrySource::SignedIndex {
             index_path,
             signature_path,
-            public_key_path,
+            public_key,
         } => {
             let _ = writeln!(
                 output,
                 "  source: signed model recipe index path={} signature={} public_key={}",
                 index_path.display(),
                 signature_path.display(),
-                public_key_path.display()
+                public_key
             );
         }
     }
@@ -1880,7 +1880,9 @@ mod tests {
             source: ModelRecipeRegistrySource::SignedIndex {
                 index_path: PathBuf::from("/etc/rocm/recipes.json"),
                 signature_path: PathBuf::from("/etc/rocm/recipes.json.sig"),
-                public_key_path: PathBuf::from("/etc/rocm/recipes.pub"),
+                public_key: rocm_core::TrustKeySource::EnvPath(PathBuf::from(
+                    "/etc/rocm/recipes.pub",
+                )),
             },
         };
         assert_eq!(
@@ -1891,6 +1893,29 @@ mod tests {
         // carry non-ASCII punctuation that mojibakes on a Windows OEM code page.
         assert!(model_catalog_header(&builtin).is_ascii());
         assert!(model_catalog_header(&configured).is_ascii());
+    }
+
+    #[test]
+    fn the_source_line_of_a_signed_index_names_its_key_file() {
+        let registry = ModelRecipeRegistry {
+            recipes: Vec::new(),
+            platforms: Vec::new(),
+            source: ModelRecipeRegistrySource::SignedIndex {
+                index_path: PathBuf::from("/etc/rocm/recipes.json"),
+                signature_path: PathBuf::from("/etc/rocm/recipes.json.sig"),
+                public_key: rocm_core::TrustKeySource::EnvPath(PathBuf::from(
+                    "/etc/rocm/recipes.pub",
+                )),
+            },
+        };
+        let mut output = String::new();
+        append_model_recipe_registry_source(&mut output, &registry);
+
+        assert_eq!(
+            output,
+            "  source: signed model recipe index path=/etc/rocm/recipes.json \
+             signature=/etc/rocm/recipes.json.sig public_key=/etc/rocm/recipes.pub\n"
+        );
     }
 
     #[test]

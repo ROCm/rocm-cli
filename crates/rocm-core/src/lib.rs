@@ -87,6 +87,7 @@ mod sigpipe;
 pub mod step_progress;
 pub mod terminal;
 pub mod torch_stack;
+pub mod trust_key;
 pub mod user_path;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -316,6 +317,9 @@ pub use tensorizer_override::{
     TENSORIZER_PYTHON314_FIX, tensorizer_override_requirement, vllm_tensorizer_override_installed,
 };
 pub use terminal::{quotable_in_single_quotes, strip_terminal_control_sequences};
+pub use trust_key::{
+    TrustKeyRequest, TrustKeySlots, TrustKeySource, TrustKeys, resolve_trust_keys,
+};
 pub use untrusted_certificate::{
     CertificateClient, advise_on_untrusted_issuer, carries_untrusted_certificate_guidance,
     reports_untrusted_certificate, untrusted_certificate_guidance,

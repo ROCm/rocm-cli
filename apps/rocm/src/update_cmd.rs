@@ -172,7 +172,7 @@ fn append_update_surfaces(output: &mut String) {
             ModelRecipeRegistrySource::SignedIndex {
                 index_path,
                 signature_path,
-                public_key_path,
+                public_key,
             } => {
                 let _ = writeln!(
                     output,
@@ -180,7 +180,7 @@ fn append_update_surfaces(output: &mut String) {
                     registry.recipes.len(),
                     index_path.display(),
                     signature_path.display(),
-                    public_key_path.display()
+                    public_key
                 );
             }
         },

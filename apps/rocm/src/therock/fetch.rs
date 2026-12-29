@@ -6,19 +6,21 @@
 //! etag cache and detached-signature verification, the streaming artifact
 //! download, and the size and free-space preflight for the tarball.
 //!
-//! Owns the pinned metadata trust root (`PINNED_METADATA_PUBLIC_KEY_PEM`, whose
-//! doc says when signature verification is opt-in), which `cargo xtask
-//! verify-pinned-keys` checks against the canonical published key. Depends on
-//! `rocm_core::atomic_write` for atomic writes and on `slugify` in the parent for
-//! cache file names.
+//! Owns the metadata signature policy: `MetadataSignaturePolicy` says when
+//! verification is on and resolves its key through `rocm_core::trust_key`. No key
+//! is compiled in, so verification stays opt-in through the
+//! `ROCM_CLI_METADATA_PUBLIC_KEY_*` and `ROCM_CLI_REQUIRE_METADATA_SIGNATURE`
+//! variables. Depends on `rocm_core::atomic_write` for atomic writes and on
+//! `slugify` in the parent for cache file names.
 
 use super::slugify;
 use anyhow::{Context, Result, bail};
+use rocm_core::atomic_write::write_file_atomically;
 #[cfg(test)]
 use rocm_core::atomic_write::{publish_temp_file, write_file_atomically_with_publish};
-use rocm_core::atomic_write::{stage_file_for_atomic_publish, write_file_atomically};
 use rocm_core::{
-    AppPaths, CertificateClient, disk_space, unix_time_millis, verify_rsa_pkcs1_sha256_signature,
+    AppPaths, CertificateClient, TrustKeyRequest, TrustKeySlots, TrustKeys, disk_space,
+    resolve_trust_keys, unix_time_millis,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -78,11 +80,11 @@ struct CachedHttpCacheEntry {
     signature_bytes: Option<Vec<u8>>,
 }
 
+/// Whether detached metadata signatures are verified, and against which keys:
+/// `None` leaves metadata unverified.
 #[derive(Debug, Clone, Default)]
 struct MetadataSignaturePolicy {
-    required: bool,
-    public_key_path: Option<PathBuf>,
-    public_key_pem: Option<String>,
+    keys: Option<TrustKeys>,
 }
 
 #[derive(Debug)]
@@ -92,74 +94,65 @@ struct HttpResponseBody {
     body: Vec<u8>,
 }
 
-/// Pinned production metadata signing public key (trust root). Empty until the
-/// repository owner publishes production keys (see docs/release-trust.md,
-/// "Remaining Owner Step"). While empty, metadata verification stays opt-in
-/// (enabled only via the `ROCM_CLI_METADATA_PUBLIC_KEY_*` env vars). Once
-/// populated, metadata signatures are verified by default with this key as the
-/// trust root.
-const PINNED_METADATA_PUBLIC_KEY_PEM: &str = "";
-
-/// The pinned metadata trust root, or `None` while the sentinel is still empty.
-fn pinned_metadata_public_key() -> Option<String> {
-    let pem = PINNED_METADATA_PUBLIC_KEY_PEM.trim();
-    (!pem.is_empty()).then(|| pem.to_owned())
-}
+const METADATA_PUBLIC_KEY_PATH_ENV: &str = "ROCM_CLI_METADATA_PUBLIC_KEY_PATH";
+const METADATA_PUBLIC_KEY_PEM_ENV: &str = "ROCM_CLI_METADATA_PUBLIC_KEY_PEM";
 
 impl MetadataSignaturePolicy {
-    fn from_env() -> Self {
+    fn from_env() -> Result<Self> {
         Self::resolve(
             truthy_env("ROCM_CLI_REQUIRE_METADATA_SIGNATURE"),
-            env_path("ROCM_CLI_METADATA_PUBLIC_KEY_PATH"),
-            env_nonempty("ROCM_CLI_METADATA_PUBLIC_KEY_PEM"),
-            pinned_metadata_public_key(),
+            env_path(METADATA_PUBLIC_KEY_PATH_ENV),
+            env_nonempty(METADATA_PUBLIC_KEY_PEM_ENV),
         )
     }
 
-    /// Combine the env-provided inputs with the pinned trust root. An explicit
-    /// env key (path or PEM) wins as an escape hatch; otherwise the pinned key is
-    /// used, and its presence makes verification required by default.
+    /// Resolve the policy from the env-provided inputs. No key is compiled in, so
+    /// verification is on only when the environment names a key or requires one,
+    /// and requiring one with none named fails.
     fn resolve(
         env_required: bool,
         env_path: Option<PathBuf>,
         env_pem: Option<String>,
-        pinned_pem: Option<String>,
-    ) -> Self {
-        let pinned = if env_path.is_none() && env_pem.is_none() {
-            pinned_pem
-        } else {
-            None
-        };
-        Self {
-            required: env_required || pinned.is_some(),
-            public_key_path: env_path,
-            public_key_pem: env_pem.or(pinned),
-        }
+    ) -> Result<Self> {
+        let keys = resolve_trust_keys(&TrustKeyRequest {
+            slots: TrustKeySlots::NONE,
+            env_path,
+            env_pem,
+            required: env_required,
+            subject: "metadata signature verification",
+            env_vars: &[METADATA_PUBLIC_KEY_PATH_ENV, METADATA_PUBLIC_KEY_PEM_ENV],
+        })?;
+        Ok(Self { keys })
     }
 
     const fn active(&self) -> bool {
-        self.required || self.public_key_path.is_some() || self.public_key_pem.is_some()
+        self.keys.is_some()
     }
 
     fn validate_configuration(&self) -> Result<()> {
-        if !self.active() {
+        let Some(keys) = &self.keys else {
             return Ok(());
-        }
-        if let Some(public_key_path) = &self.public_key_path {
+        };
+        for public_key_path in keys.key_files() {
             if !public_key_path.is_file() {
                 bail!(
                     "metadata public key not found: {}",
                     public_key_path.display()
                 );
             }
-            return Ok(());
         }
-        if self.public_key_pem.is_some() {
-            return Ok(());
-        }
-        bail!(
-            "metadata signature verification requires ROCM_CLI_METADATA_PUBLIC_KEY_PATH or ROCM_CLI_METADATA_PUBLIC_KEY_PEM"
-        )
+        Ok(())
+    }
+
+    /// Verify `signature` over `payload`, returning where the key came from for
+    /// the cache record, or `None` when verification is off.
+    fn verify(&self, payload: &[u8], signature: &[u8]) -> Result<Option<&'static str>> {
+        let Some(keys) = &self.keys else {
+            return Ok(None);
+        };
+        self.validate_configuration()?;
+        keys.verify(payload, signature, "metadata")?;
+        Ok(Some(keys.source().label()))
     }
 }
 
@@ -188,29 +181,6 @@ fn env_path(name: &str) -> Option<PathBuf> {
     env_nonempty(name).map(PathBuf::from)
 }
 
-fn with_metadata_public_key<T>(
-    policy: &MetadataSignaturePolicy,
-    temp_key_path: &Path,
-    verify: impl FnOnce(&Path, &'static str) -> Result<T>,
-) -> Result<Option<T>> {
-    if !policy.active() {
-        return Ok(None);
-    }
-    if let Some(public_key_path) = &policy.public_key_path {
-        policy.validate_configuration()?;
-        return verify(public_key_path, "path").map(Some);
-    }
-    if let Some(public_key_pem) = &policy.public_key_pem {
-        let staged_key = stage_file_for_atomic_publish(temp_key_path, public_key_pem.as_bytes())?;
-        let result = verify(&staged_key, "env-pem");
-        let _ = fs::remove_file(staged_key);
-        return result.map(Some);
-    }
-    bail!(
-        "metadata signature verification requires ROCM_CLI_METADATA_PUBLIC_KEY_PATH or ROCM_CLI_METADATA_PUBLIC_KEY_PEM"
-    )
-}
-
 fn metadata_signature_url(url: &str) -> String {
     format!("{url}.sig")
 }
@@ -223,7 +193,6 @@ fn fetch_and_verify_metadata_signature(
     policy: &MetadataSignaturePolicy,
     url: &str,
     payload: &[u8],
-    temp_key_path: &Path,
     max_time_secs: Option<u64>,
 ) -> Result<Option<(CachedHttpSignatureMetadata, Vec<u8>)>> {
     if !policy.active() {
@@ -238,12 +207,10 @@ fn fetch_and_verify_metadata_signature(
         );
     }
     let signature = response.body;
-    let public_key_source =
-        with_metadata_public_key(policy, temp_key_path, |public_key, source| {
-            verify_metadata_signature_bytes(payload, &signature, public_key)?;
-            Ok(source.to_owned())
-        })?
-        .context("metadata signature policy was active but no public key was resolved")?;
+    let public_key_source = policy
+        .verify(payload, &signature)?
+        .context("metadata signature policy was active but no public key was resolved")?
+        .to_owned();
     Ok(Some((
         CachedHttpSignatureMetadata {
             url: signature_url,
@@ -259,7 +226,6 @@ fn verify_cached_metadata_signature(
     policy: &MetadataSignaturePolicy,
     payload_path: &Path,
     signature_path: &Path,
-    temp_key_path: &Path,
 ) -> Result<()> {
     if !policy.active() {
         return Ok(());
@@ -270,24 +236,6 @@ fn verify_cached_metadata_signature(
             signature_path.display()
         );
     }
-    with_metadata_public_key(policy, temp_key_path, |public_key, _source| {
-        verify_metadata_signature(payload_path, signature_path, public_key)
-    })?;
-    Ok(())
-}
-
-#[cfg(test)]
-fn verify_metadata_signature(
-    payload_path: &Path,
-    signature_path: &Path,
-    public_key_path: &Path,
-) -> Result<()> {
-    let public_key_pem = fs::read_to_string(public_key_path).with_context(|| {
-        format!(
-            "failed to read metadata public key: {}",
-            public_key_path.display()
-        )
-    })?;
     let signature = fs::read(signature_path).with_context(|| {
         format!(
             "failed to read metadata signature: {}",
@@ -300,21 +248,8 @@ fn verify_metadata_signature(
             payload_path.display()
         )
     })?;
-    verify_rsa_pkcs1_sha256_signature(&public_key_pem, &payload, &signature, "metadata")
-}
-
-fn verify_metadata_signature_bytes(
-    payload: &[u8],
-    signature: &[u8],
-    public_key_path: &Path,
-) -> Result<()> {
-    let public_key_pem = fs::read_to_string(public_key_path).with_context(|| {
-        format!(
-            "failed to read metadata public key: {}",
-            public_key_path.display()
-        )
-    })?;
-    verify_rsa_pkcs1_sha256_signature(&public_key_pem, payload, signature, "metadata")
+    policy.verify(&payload, &signature)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -361,7 +296,6 @@ const fn cached_http_entry_can_revalidate(
 fn verify_cached_http_entry_signature(
     policy: &MetadataSignaturePolicy,
     entry: &CachedHttpCacheEntry,
-    temp_key_path: &Path,
 ) -> Result<()> {
     if !policy.active() {
         return Ok(());
@@ -369,9 +303,7 @@ fn verify_cached_http_entry_signature(
     let signature = entry.signature_bytes.as_deref().context(
         "metadata signature verification requested but cached signature bytes are missing",
     )?;
-    with_metadata_public_key(policy, temp_key_path, |public_key, _source| {
-        verify_metadata_signature_bytes(entry.body.as_bytes(), signature, public_key)
-    })?;
+    policy.verify(entry.body.as_bytes(), signature)?;
     Ok(())
 }
 
@@ -437,7 +369,7 @@ fn fetch_text_cached(
 ) -> Result<CachedHttpText> {
     let (body_path, metadata_path) = metadata_cache_paths(paths, cache_key);
     let signature_path = metadata_signature_path(&body_path);
-    let signature_policy = MetadataSignaturePolicy::from_env();
+    let signature_policy = MetadataSignaturePolicy::from_env()?;
     signature_policy.validate_configuration()?;
     let previous_entry = load_cached_http_entry(&metadata_path, &body_path, &signature_path)
         .filter(|entry| entry.metadata.url == url);
@@ -446,7 +378,6 @@ fn fetch_text_cached(
         .context("metadata cache path has no parent directory")?;
     prepare_metadata_cache_dir(paths, cache_dir)?;
 
-    let tmp_public_key = body_path.with_extension("public-key.pem");
     let mut headers = Vec::new();
     if let Some(etag) = previous_entry
         .as_ref()
@@ -461,7 +392,7 @@ fn fetch_text_cached(
         let entry = previous_entry.context(
             "metadata cache returned 304 but no complete cached generation is available",
         )?;
-        verify_cached_http_entry_signature(&signature_policy, &entry, &tmp_public_key)?;
+        verify_cached_http_entry_signature(&signature_policy, &entry)?;
         return Ok(CachedHttpText { text: entry.body });
     }
     if response.status != 200 {
@@ -474,7 +405,6 @@ fn fetch_text_cached(
         &signature_policy,
         url,
         body.as_bytes(),
-        &tmp_public_key,
         max_time_secs,
     )?;
     let signature_metadata = fetched_signature
@@ -950,107 +880,71 @@ mod tests {
 
     #[test]
     fn metadata_signature_policy_requires_public_key_when_enabled() {
-        let (root, paths) = test_paths("metadata-signature-requires-key");
-        let policy = MetadataSignaturePolicy {
-            required: true,
-            public_key_path: None,
-            public_key_pem: None,
-        };
-        let temp_key = paths.cache_dir.join("metadata-key.pem");
-
-        let error = with_metadata_public_key(&policy, &temp_key, |_path, _source| Ok(()))
+        let error = MetadataSignaturePolicy::resolve(true, None, None)
             .unwrap_err()
             .to_string();
 
-        assert!(error.contains("ROCM_CLI_METADATA_PUBLIC_KEY_PATH"));
-        assert!(error.contains("ROCM_CLI_METADATA_PUBLIC_KEY_PEM"));
-        let _ = fs::remove_dir_all(root);
+        assert_eq!(
+            error,
+            "metadata signature verification requires ROCM_CLI_METADATA_PUBLIC_KEY_PATH or \
+             ROCM_CLI_METADATA_PUBLIC_KEY_PEM"
+        );
     }
 
     #[test]
-    fn metadata_signature_policy_writes_inline_public_key_temporarily() -> Result<()> {
-        let (root, paths) = test_paths("metadata-signature-inline-key");
-        let policy = MetadataSignaturePolicy {
-            required: true,
-            public_key_path: None,
-            public_key_pem: Some(
-                "-----BEGIN PUBLIC KEY-----\nunit-test\n-----END PUBLIC KEY-----\n".to_owned(),
-            ),
-        };
-        let temp_key = paths.cache_dir.join("metadata-key.pem");
+    fn metadata_signature_policy_verifies_with_an_inline_public_key() -> Result<()> {
+        let (private_pem, public_pem) = rocm_core::generate_rsa_signing_keypair()?;
+        let payload = b"version = 1\n";
+        let signature = rocm_core::sign_rsa_pkcs1_sha256_signature(&private_pem, payload)?;
 
-        let observed = with_metadata_public_key(&policy, &temp_key, |path, source| {
-            assert_eq!(source, "env-pem");
-            assert_eq!(
-                fs::read_to_string(path)?,
-                "-----BEGIN PUBLIC KEY-----\nunit-test\n-----END PUBLIC KEY-----\n"
-            );
-            Ok(path.to_path_buf())
-        })?
-        .expect("inline key should be active");
+        let policy = MetadataSignaturePolicy::resolve(false, None, Some(public_pem))?;
+        assert!(policy.active());
+        assert_eq!(policy.verify(payload, &signature)?, Some("env-pem"));
 
-        assert_eq!(observed.parent(), temp_key.parent());
-        assert!(
-            observed
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("metadata-key.pem.tmp-")),
-            "inline key must use a reserved sibling path: {}",
-            observed.display()
-        );
-        assert!(!observed.exists());
-        assert!(!temp_key.exists());
-        let _ = fs::remove_dir_all(root);
+        let error = policy
+            .verify(b"version = 2\n", &signature)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("metadata signature verification failed"));
         Ok(())
     }
 
     #[test]
-    fn metadata_policy_uses_pinned_key_and_requires_by_default() {
-        // A pinned trust root with no env inputs: verification becomes required
-        // by default and the pinned PEM is used.
-        let pinned = "-----BEGIN PUBLIC KEY-----\npinned\n-----END PUBLIC KEY-----\n";
-        let policy = MetadataSignaturePolicy::resolve(false, None, None, Some(pinned.to_owned()));
-        assert!(policy.required);
+    fn metadata_policy_env_path_wins_over_env_pem_and_must_exist() {
+        let (root, paths) = test_paths("metadata-policy-path-wins");
+        let missing = paths.cache_dir.join("no-such-key.pem");
+
+        let policy = MetadataSignaturePolicy::resolve(
+            false,
+            Some(missing.clone()),
+            Some("-----BEGIN PUBLIC KEY-----\nenv\n-----END PUBLIC KEY-----\n".to_owned()),
+        )
+        .expect("resolves");
         assert!(policy.active());
-        assert_eq!(policy.public_key_pem.as_deref(), Some(pinned));
-        assert!(policy.public_key_path.is_none());
+        let error = policy.validate_configuration().unwrap_err().to_string();
+        assert_eq!(
+            error,
+            format!("metadata public key not found: {}", missing.display())
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
-    fn metadata_policy_env_key_overrides_pinned_key() {
-        // An explicit env PEM wins over the pinned root (escape hatch), and does
-        // not force `required` on its own.
-        let pinned = "-----BEGIN PUBLIC KEY-----\npinned\n-----END PUBLIC KEY-----\n";
-        let env_pem = "-----BEGIN PUBLIC KEY-----\nenv\n-----END PUBLIC KEY-----\n";
-        let policy = MetadataSignaturePolicy::resolve(
-            false,
-            None,
-            Some(env_pem.to_owned()),
-            Some(pinned.to_owned()),
-        );
-        assert_eq!(policy.public_key_pem.as_deref(), Some(env_pem));
-
-        let env_path = PathBuf::from("/keys/metadata.pem");
-        let policy = MetadataSignaturePolicy::resolve(
-            false,
-            Some(env_path.clone()),
-            None,
-            Some(pinned.to_owned()),
-        );
-        assert_eq!(policy.public_key_path, Some(env_path));
-        assert!(policy.public_key_pem.is_none());
-    }
-
-    #[test]
-    fn metadata_policy_without_pinned_key_preserves_optin_behavior() {
-        // Empty pinned sentinel + no env inputs: verification stays inactive,
-        // exactly as before pinning was introduced.
-        let policy = MetadataSignaturePolicy::resolve(false, None, None, None);
-        assert!(!policy.required);
+    fn metadata_policy_without_a_key_preserves_optin_behavior() {
+        // No key is compiled in, so with no env inputs verification stays
+        // inactive: metadata is used unverified, as before.
+        let policy = MetadataSignaturePolicy::resolve(false, None, None).expect("resolves");
         assert!(!policy.active());
+        assert_eq!(policy.verify(b"payload", b"signature").expect("off"), None);
 
-        // `ROCM_CLI_REQUIRE_METADATA_SIGNATURE=1` alone still activates it.
-        let policy = MetadataSignaturePolicy::resolve(true, None, None, None);
-        assert!(policy.required);
+        // Either key variable alone turns it on without the require switch.
+        let policy = MetadataSignaturePolicy::resolve(
+            false,
+            Some(PathBuf::from("/keys/metadata.pem")),
+            None,
+        )
+        .expect("resolves");
+        assert!(policy.active());
     }
 
     #[test]
@@ -1074,11 +968,8 @@ mod tests {
             ..unsigned_metadata.clone()
         };
         let inactive_policy = MetadataSignaturePolicy::default();
-        let active_policy = MetadataSignaturePolicy {
-            required: true,
-            public_key_path: None,
-            public_key_pem: Some("key".to_owned()),
-        };
+        let active_policy =
+            MetadataSignaturePolicy::resolve(true, None, Some("key".to_owned())).expect("resolves");
 
         assert!(metadata_cache_can_revalidate(
             &unsigned_metadata,
@@ -1114,24 +1005,18 @@ mod tests {
         let public_key = paths.cache_dir.join("metadata-public.pem");
         let payload_path = paths.cache_dir.join("index.body");
         let signature_path = paths.cache_dir.join("index.sig");
-        let temp_key = paths.cache_dir.join("metadata-public.tmp.pem");
 
         generate_test_signing_key(&private_key, &public_key)?;
         fs::write(&payload_path, "version = 1\n")?;
         sign_test_payload(&private_key, &payload_path, &signature_path)?;
 
-        let policy = MetadataSignaturePolicy {
-            required: true,
-            public_key_path: Some(public_key),
-            public_key_pem: None,
-        };
-        verify_cached_metadata_signature(&policy, &payload_path, &signature_path, &temp_key)?;
+        let policy = MetadataSignaturePolicy::resolve(true, Some(public_key), None)?;
+        verify_cached_metadata_signature(&policy, &payload_path, &signature_path)?;
 
         fs::write(&payload_path, "version = 2\n")?;
-        let error =
-            verify_cached_metadata_signature(&policy, &payload_path, &signature_path, &temp_key)
-                .unwrap_err()
-                .to_string();
+        let error = verify_cached_metadata_signature(&policy, &payload_path, &signature_path)
+            .unwrap_err()
+            .to_string();
 
         assert!(error.contains("metadata signature verification failed"));
         let _ = fs::remove_dir_all(root);
