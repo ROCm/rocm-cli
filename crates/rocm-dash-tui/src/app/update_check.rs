@@ -405,6 +405,44 @@ mod tests {
         );
     }
 
+    /// The indented document, one entry per output line, for the two tests below.
+    fn indented_document_lines() -> Vec<String> {
+        let document = serde_json::json!({
+            "runtimes": [{ "runtime_key": "rocm", "status": "up_to_date" }]
+        });
+        serde_json::to_string_pretty(&document)
+            .expect("serializes")
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A stderr line spliced into the middle of the document fails the parse
+    /// rather than reading as something else: `None`, which the tile shows as
+    /// `Error`.
+    #[test]
+    fn update_document_is_none_when_a_stray_line_sits_inside_the_document() {
+        let mut lines = indented_document_lines();
+        assert!(
+            lines.len() > 4,
+            "the premise: a document with interior lines"
+        );
+        lines.insert(2, "warning: a note on stderr".to_owned());
+        assert_eq!(update_document(&lines.into_iter().collect()), None);
+    }
+
+    /// A document whose opening the job's output ring has evicted has no
+    /// unindented `{` left, so it reads as nothing rather than as a nested object.
+    #[test]
+    fn update_document_is_none_when_the_opening_of_the_document_is_gone() {
+        let lines = indented_document_lines();
+        assert_eq!(update_document(&lines[1..].iter().cloned().collect()), None);
+        assert!(
+            update_document(&lines.iter().cloned().collect()).is_some(),
+            "the whole document reads"
+        );
+    }
+
     #[test]
     fn update_document_finds_nothing_in_output_without_an_unindented_object() {
         assert_eq!(update_document(&output_of(&["warning: a note"])), None);
