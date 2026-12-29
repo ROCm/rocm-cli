@@ -50,11 +50,16 @@ release, and if a platform job fails the previous public nightly stays.
 Installers always verify checksums, and while a release key is pinned they
 verify the detached signature on every install whatever the channel, except
 a `pr-<number>` channel (see [Pull request builds](#pull-request-builds)). The
-release public key is pinned in both [install.sh](../install.sh) and
-[install.ps1](../install.ps1) (canonical copy
-[rocm-cli-release-current-public.pem](keys/rocm-cli-release-current-public.pem)),
-so a key always resolves and a missing `.sig` sidecar fails the install (again
-except on a `pr-<number>` channel, which empties the key list). An
+release public keys are pinned in both [install.sh](../install.sh) and
+[install.ps1](../install.ps1), in two slots. The current slot (canonical copy
+[rocm-cli-release-current-public.pem](keys/rocm-cli-release-current-public.pem))
+holds the key that releases up to the signing-key rotation were signed with. The
+next slot (canonical copy
+[rocm-cli-release-next-public.pem](keys/rocm-cli-release-next-public.pem)) holds
+the key that signs releases since. The installers trust both, so a release signed
+with either verifies, a key always resolves, and a missing `.sig` sidecar fails
+the install (again except on a `pr-<number>` channel, which empties the key
+list). An
 unset or `0` `ROCM_CLI_REQUIRE_SIGNATURE` does not turn verification off. A key
 supplied through `ROCM_CLI_SIGNING_PUBLIC_KEY_PATH` or
 `ROCM_CLI_SIGNING_PUBLIC_KEY_PEM` (or `install.ps1`'s `-SigningPublicKeyPath` or
@@ -223,13 +228,24 @@ from reaching a user in a different way:
   `dash_test_clock_file` in [paths.rs](../crates/rocm-core/src/paths.rs) and
   `dash_test_clock_offset_path` in [dash.rs](../apps/rocm/src/dash.rs).
 
+## Key Rotation
+
+The private half of the earlier release signing key was lost, so it can no
+longer sign. Releases and nightlies signed from the rotation onward use the new
+key, which is pinned in the next slot (see
+[Installer Verification](#installer-verification)). The earlier key stays pinned
+in the current slot, so installs of releases and nightlies published before the
+rotation still verify. Nothing about an install changes for users: the
+installers accept a release signed with either key.
+
 ## Remaining Owner Step
 
-The release signing key is published as
+The release signing keys are published as
 [rocm-cli-release-current-public.pem](keys/rocm-cli-release-current-public.pem)
+and [rocm-cli-release-next-public.pem](keys/rocm-cli-release-next-public.pem)
 and pinned in both installers. The release and nightly workflows sign every
-archive the installers download with the matching private key and verify the
-signature before upload, and the installers already enforce it (see
+archive the installers download with the private key of the key in use and
+verify the signature before upload, and the installers already enforce it (see
 [Installer Verification](#installer-verification)). The nightly release also
 carries convenience assets uploaded with neither a `.sig` nor a `.sha256` of
 their own: `linux-binaries.tar.gz` and `windows-binaries.zip`, byte-identical
@@ -253,10 +269,11 @@ The trust-root slots are the `PINNED_RELEASE_PUBLIC_KEY_CURRENT`/`_NEXT` slots
 in [install.sh](../install.sh), `$PinnedReleasePublicKeyCurrent`/`Next` in
 [install.ps1](../install.ps1), and `PINNED_METADATA_PUBLIC_KEY_PEM` in
 [fetch.rs](../apps/rocm/src/therock/fetch.rs). A slot holds a pinned copy of a
-published key, and a slot whose key is not published yet (the `_NEXT`/`Next`
-release slots and the metadata slot) must stay `""`. `cargo xtask
-verify-pinned-keys` enforces that and compares each pinned copy with its
-canonical file under `docs/keys/`. The full rules, and what a textual check
+published key, and a slot whose key is not published yet (the metadata slot)
+must stay `""`. `cargo xtask verify-pinned-keys` enforces that and compares each
+pinned copy with its canonical file under `docs/keys/`. When CI supplies a
+signing public key, the same check requires it to equal the current or the next
+release key. The full rules, and what a textual check
 cannot catch, are in
 [verify_pinned_keys.rs](../xtask/src/verify_pinned_keys.rs).
 

@@ -325,6 +325,95 @@ INSTALLER="${saved_installer}"
 assert_log_contains "${WORK}/pinned.log" "signature verified: rocm-cli-linux-amd64.tar.gz against the pinned release key" "an install with no key supplied did not report the pinned release key"
 assert_log_lacks "${WORK}/pinned.log" "the key you supplied" "a pinned install was reported as a supplied key"
 
+# The real installer pins two release keys, the current slot and the next slot,
+# and trusts a release signed with either. Both slots hold a parseable key and
+# they are different keys, so the next slot is not a copy of the current one.
+slot_pem() {
+  awk -v slot="$2" '
+    index($0, slot "=\"-----BEGIN") == 1 { sub("^[^\"]*\"", ""); inside = 1 }
+    inside { sub("\"$", ""); print; if ($0 ~ /-----END PUBLIC KEY-----$/) { exit } }
+  ' "$1"
+}
+slot_pem "${INSTALLER}" PINNED_RELEASE_PUBLIC_KEY_CURRENT > "${WORK}/slot-current.pem"
+slot_pem "${INSTALLER}" PINNED_RELEASE_PUBLIC_KEY_NEXT > "${WORK}/slot-next.pem"
+for slot_name in current next; do
+  if ! openssl pkey -pubin -in "${WORK}/slot-${slot_name}.pem" -noout 2>/dev/null; then
+    fail "the ${slot_name} release key slot does not hold a public key"
+  fi
+done
+if cmp -s "${WORK}/slot-current.pem" "${WORK}/slot-next.pem"; then
+  fail "the current and next release key slots hold the same key"
+fi
+
+# A copy of the installer with both release slots replaced by the given keys:
+# the real slots are readonly, and the real keys have no private half here, so
+# a test that signs an archive pins throwaway keys in their place.
+pin_two_keys() {
+  awk -v current="$2" -v next_key="$3" '
+    function emit(name, file,   line, sep) {
+      printf "%s=\"", name
+      sep = ""
+      while ((getline line < file) > 0) { printf "%s%s", sep, line; sep = "\n" }
+      close(file)
+      print "\""
+    }
+    /^PINNED_RELEASE_PUBLIC_KEY_CURRENT="-----BEGIN/ { emit("PINNED_RELEASE_PUBLIC_KEY_CURRENT", current); skipping = 1; next }
+    /^PINNED_RELEASE_PUBLIC_KEY_NEXT="-----BEGIN/ { emit("PINNED_RELEASE_PUBLIC_KEY_NEXT", next_key); skipping = 1; next }
+    skipping { if ($0 ~ /-----END PUBLIC KEY-----"$/) { skipping = 0 } ; next }
+    { print }
+  ' "${INSTALLER}" > "$1"
+  if ! grep -F -q -- "$(sed -n 2p "$2")" "$1" || ! grep -F -q -- "$(sed -n 2p "$3")" "$1"; then
+    fail "the two-key copy of the installer does not hold the test keys"
+  fi
+}
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "${WORK}/other-private.pem" 2>/dev/null
+openssl pkey -in "${WORK}/other-private.pem" -pubout -out "${WORK}/other-public.pem"
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "${WORK}/third-private.pem" 2>/dev/null
+openssl pkey -in "${WORK}/third-private.pem" -pubout -out "${WORK}/third-public.pem"
+
+# install_pinned <log> <home> <installer>: an install with no key supplied, so
+# the installer's own pinned keys decide. Succeeds when the install does.
+install_pinned() {
+  mkdir -p "$2"
+  env -i \
+    HOME="$2" \
+    SHELL=/bin/bash \
+    PATH="${BASE_PATH}" \
+    TMPDIR="${WORK}/tmp" \
+    ROCM_CLI_INSTALL_DIR="$2/.local/bin" \
+    ROCM_CLI_ARCHIVE="${ARCHIVE}" \
+    ROCM_CLI_UPDATE_SHELL_PATH=0 \
+    "${TOOLS}/sh" "$3" release < "${STDIN_FIXTURE}" > "$1" 2>&1
+}
+
+# ${ARCHIVE} is signed with private.pem. It verifies when that key is pinned in
+# the next slot (a release signed since the rotation) or in the current slot (a
+# release signed before it), whichever slot the other key sits in.
+pin_two_keys "${WORK}/install-next-slot.sh" "${WORK}/other-public.pem" "${WORK}/public.pem"
+if install_pinned "${WORK}/next-slot.log" "${WORK}/homes/next-slot" "${WORK}/install-next-slot.sh"; then
+  assert_log_contains "${WORK}/next-slot.log" "signature verified: rocm-cli-linux-amd64.tar.gz against the pinned release key" "an archive signed with the next slot's key did not verify against the pinned keys"
+else
+  install_failed "${WORK}/next-slot.log"
+fi
+pin_two_keys "${WORK}/install-current-slot.sh" "${WORK}/public.pem" "${WORK}/other-public.pem"
+if install_pinned "${WORK}/current-slot.log" "${WORK}/homes/current-slot" "${WORK}/install-current-slot.sh"; then
+  assert_log_contains "${WORK}/current-slot.log" "signature verified: rocm-cli-linux-amd64.tar.gz against the pinned release key" "an archive signed with the current slot's key did not verify against the pinned keys"
+else
+  install_failed "${WORK}/current-slot.log"
+fi
+
+# A signature from a key in neither slot is refused, and nothing is installed.
+pin_two_keys "${WORK}/install-neither-slot.sh" "${WORK}/other-public.pem" "${WORK}/third-public.pem"
+if install_pinned "${WORK}/neither-slot.log" "${WORK}/homes/neither-slot" "${WORK}/install-neither-slot.sh"; then
+  fail "an archive signed with a key in neither release slot was installed"
+else
+  assert_log_contains "${WORK}/neither-slot.log" "signature verification failed" "an archive signed with a key in neither release slot was not refused for its signature"
+  assert_absent_file "${WORK}/homes/neither-slot/.local/bin/rocm" "a refused archive left a rocm binary behind"
+fi
+if [ "${FAILURES}" -eq 0 ]; then
+  pass "an archive signed with either pinned release key verifies, and any other key is refused"
+fi
+
 # A second install must not append another marked block or another record line.
 install_case "${WORK}/bash-fish-again.log" "${bash_home}" /bin/bash "${FISH_PATH}" 1
 assert_eq "bash marker count after reinstall" "$(marker_count "${bash_profile}")" 1
