@@ -1170,16 +1170,18 @@ jobs:
     /// What the key-holding jobs of one file get wrong, as messages.
     ///
     /// `files` are `(path, text)` pairs of every workflow and local action. A
-    /// file may name the signing key only in the `env:` of jobs that run in the
-    /// environment listed for it, and those jobs must have no other duties: no
-    /// build of the shipped binaries, no release write access, no `gh release`.
+    /// file may name the signing key only within jobs that run in the
+    /// environment listed for it (in practice the `env:` of a signing step; the
+    /// scan checks the job, not the key's position inside it), and those jobs
+    /// must have no other duties: no build of the shipped binaries, no release
+    /// write access, no `gh release`.
     /// Nothing may pass secrets on wholesale: `secrets: inherit` and
     /// `toJSON(secrets)` hand the key to a job that never names it.
     fn signing_key_violations(files: &[(String, String)]) -> Vec<String> {
         const KEY: &str = "secrets.ROCM_CLI_SIGNING_PRIVATE_KEY";
         let code = |text: &str| -> Vec<String> {
-            text.lines()
-                .filter(|line| !line.trim_start().starts_with('#'))
+            without_comments(text)
+                .lines()
                 .map(|line| strip_comment(line).to_owned())
                 .collect()
         };
@@ -1289,6 +1291,50 @@ jobs:
                 text.lines()
                     .any(|line| line.contains("secrets.ROCM_CLI_SIGNING_PRIVATE_KEY_PEM")),
                 "{path} no longer signs anything with the key; update this test with it"
+            );
+        }
+    }
+
+    /// A failed signing job must stop the release being drafted or published.
+    /// `release.yml` has no always-run readiness job to fold results, so this
+    /// rests on the default `success()` gate of `needs:`: each link below
+    /// needs the one before it, and none overrides the gate with a job-level
+    /// `if:` (`always()`, `!cancelled()`), which would let a failed signing
+    /// job through (ROCMAI-2019).
+    #[test]
+    fn a_failed_release_signing_job_stops_the_draft_and_the_publish() {
+        let release = read_workflow("release.yml");
+        let needs_of = |job: &str| job_needs(job_block(&release, job));
+        assert_eq!(needs_of("sign-release-linux"), ["release"]);
+        assert_eq!(
+            needs_of("sign-release-windows"),
+            ["release", "windows-release"]
+        );
+        let draft = needs_of("draft-release");
+        for signer in ["sign-release-linux", "sign-release-windows"] {
+            assert!(
+                draft.iter().any(|need| need == signer),
+                "draft-release must need {signer}: {draft:?}"
+            );
+        }
+        assert!(
+            needs_of("publish-release")
+                .iter()
+                .any(|need| need == "draft-release"),
+            "publish-release must need draft-release"
+        );
+        for job in [
+            "sign-release-linux",
+            "sign-release-windows",
+            "draft-release",
+            "publish-release",
+        ] {
+            assert!(
+                !job_block(&release, job)
+                    .lines()
+                    .any(|line| indent_of(line) == 4 && line.trim_start().starts_with("if:")),
+                "{job} must keep the default success() gate on its needs, so a failed signing \
+                 job stops it"
             );
         }
     }
