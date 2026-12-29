@@ -370,7 +370,7 @@ mod tests {
 
     /// `ureq` is built here without its `socks-proxy` feature, so a SOCKS
     /// address parses and is kept: the request then fails at connect instead
-    /// of silently going direct. `docs/rocm-docs/install/installation.md`
+    /// of silently going direct. `docs/rocm-docs/environment-variables.md`
     /// says so.
     #[test]
     fn socks_proxy_address_is_kept_not_dropped() {
