@@ -4,24 +4,24 @@
 
 //! The one scan of the feature folder.
 //!
-//! Three checks read every feature file (`every_expectation_row_names_a_scenario_that_exists`
-//! in `expectation.rs`, `tests/feature_naming.rs`, `tests/escape_steps.rs`). They
-//! share this scan so that they cover the same set of files, and so that a
-//! feature may sit in a subfolder of `features/` without any of them going blind
-//! to it or disagreeing with the others.
+//! Every check that reads the feature files takes them from here, so they cover
+//! the same set of files, and a feature may sit in a subfolder of `features/`
+//! without any of them going blind to it or disagreeing with the others.
 
 use std::path::{Path, PathBuf};
 
 /// Every `.feature` file under `dir`, at any depth, sorted by path.
 ///
 /// A file counts by [`Path::extension`], not by a `.feature` suffix: a file named
-/// exactly `.feature` has no extension and is not one. Symbolic links are not
-/// followed, so a link cannot make the walk loop or leave the folder.
+/// exactly `.feature` has no extension and is not one.
 ///
 /// # Panics
 ///
-/// When `dir` cannot be read, or holds no feature file anywhere under it: a scan
-/// that found nothing would let every check built on it pass without checking.
+/// When `dir` cannot be read, when a symbolic link sits anywhere under it (it is
+/// neither followed, which could loop or leave the folder, nor skipped, which
+/// would hide a feature from every check), or when it holds no feature file
+/// anywhere: a scan that found nothing would let every check built on it pass
+/// without checking.
 #[must_use]
 pub fn feature_files_under(dir: &Path) -> Vec<PathBuf> {
     fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
@@ -33,6 +33,11 @@ pub fn feature_files_under(dir: &Path) -> Vec<PathBuf> {
             let kind = entry
                 .file_type()
                 .expect("unreadable features folder entry type");
+            assert!(
+                !kind.is_symlink(),
+                "{} is a symbolic link; the features folder holds real files and folders only",
+                path.display()
+            );
             if kind.is_dir() {
                 walk(&path, found);
             } else if path.extension().is_some_and(|ext| ext == "feature") {
@@ -140,6 +145,17 @@ mod tests {
             feature_names_under(dir.path()),
             ["recipe/deep/serve.feature", "top.feature"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[should_panic(expected = "is a symbolic link")]
+    fn the_scan_refuses_a_symbolic_link_instead_of_skipping_it() {
+        let dir = tempfile::tempdir().expect("no temp dir");
+        write(dir.path(), "real/serve.feature");
+        std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("linked"))
+            .expect("no symlink");
+        let _ = feature_files_under(dir.path());
     }
 
     #[test]

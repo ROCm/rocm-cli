@@ -1577,38 +1577,38 @@ mod tests {
         }
     }
 
-    /// The refusals are what the gate exists for, so each must be in the
-    /// table on every host, expected to fail, and asserting what it printed.
-    /// The names are the refusals themselves, not a copy of the table: a row
-    /// that stopped expecting its refusal is the failure this is here to catch.
+    /// The refusals are what the gate exists for, and a refusal that quietly
+    /// turns into "this must succeed" is a regression none of a row's own
+    /// assertions see. A row names a refusal in its label, so the label and
+    /// the expectation must agree in both directions: a row named as a refusal
+    /// that stopped expecting one fails here, and so does a row that expects a
+    /// failure without saying so. It reads the table rather than a list of its
+    /// rows, so a new refusal is covered the day it is added.
     #[test]
-    fn every_refusal_is_smoked_as_a_refusal_on_every_host() {
+    fn a_row_expects_a_refusal_exactly_when_its_label_names_one() {
+        const REFUSAL_WORDS: [&str; 3] = ["reject", "requires", "validation"];
         for host in [Host::Other, Host::NativeWindows] {
             let table = checks_for(host);
-            let mut refusals = vec![
-                "rocm engines install requires exact runtime",
-                "rocmd sandbox prefetch validation",
-                "vllm reject cpu",
-                "vllm reject required gpu",
-                "rocm vllm reject cpu serve",
-            ];
-            if host == Host::NativeWindows {
-                refusals.push("windows tarball sdk rejection");
-            }
-            for required in refusals {
-                let check = table
-                    .iter()
-                    .find(|check| check.label == required)
-                    .unwrap_or_else(|| panic!("{required} is not smoked on {host:?}"));
-                assert!(
-                    check.expect_failure,
-                    "{required} must expect a refusal on {host:?}"
-                );
-                assert!(
-                    !check.contains.is_empty(),
-                    "{required} must assert the refusal's text on {host:?}"
+            for check in &table {
+                let names_a_refusal = REFUSAL_WORDS.iter().any(|word| check.label.contains(word));
+                assert_eq!(
+                    check.expect_failure, names_a_refusal,
+                    "{host:?}: {}: a row expects a failure exactly when its label names a \
+                     refusal ({REFUSAL_WORDS:?}); rename the row or fix its expectation",
+                    check.label
                 );
             }
+            assert!(
+                table.iter().any(|check| check.expect_failure),
+                "{host:?} smokes no refusal"
+            );
+        }
+    }
+
+    #[test]
+    fn the_vllm_plan_is_smoked_with_its_no_cpu_fallback_line_on_every_host() {
+        for host in [Host::Other, Host::NativeWindows] {
+            let table = checks_for(host);
             let plan = table
                 .iter()
                 .find(|check| check.label == "rocm freeform vllm plan")

@@ -13,44 +13,26 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-/// How deep the walk follows a command group before it stops, so a help page
-/// that lists itself cannot make it run forever. Deeper than any tree `rocm` has.
-const MAX_DEPTH: usize = 8;
+/// The longest command the walk reports, in words.
+///
+/// The coverage report matches what the suite ran against this list, and what the
+/// suite ran is recorded as at most this many words (`derive_subcommand` in the
+/// harness), so a longer entry could never be matched. It also keeps a help page
+/// that lists itself from making the walk run forever. No tree `rocm` has is
+/// deeper.
+pub const MAX_COMMAND_WORDS: usize = 2;
 
 /// The subcommands a clap help page lists, in the order it lists them.
 ///
-/// Reads the `Commands:` section: an entry is a line indented by exactly two
-/// spaces, and a longer indent is the wrapped rest of the entry above. clap's own
-/// `help` subcommand is left out; it prints help and is no command of `rocm`'s.
-/// A command the CLI hides is not in its help, so it is not here either.
+/// Wrapped continuation lines are not entries, and clap's own `help` subcommand is
+/// left out: it prints help and is no command of `rocm`'s. A command the CLI hides
+/// is not in its help, so it is not here either.
 #[must_use]
 pub fn listed_subcommands(help: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut in_commands = false;
-    for line in help.lines() {
-        if line.trim_end() == "Commands:" {
-            in_commands = true;
-            continue;
-        }
-        if !in_commands {
-            continue;
-        }
-        // The section ends at the first line that is not indented (the next
-        // heading) or is blank.
-        if !line.starts_with("  ") {
-            in_commands = false;
-            continue;
-        }
-        if line.starts_with("   ") {
-            continue;
-        }
-        if let Some(name) = line.split_whitespace().next()
-            && name != "help"
-        {
-            names.push(name.to_owned());
-        }
-    }
-    names
+    crate::help_text::listed_commands(help)
+        .into_iter()
+        .filter(|name| name != "help")
+        .collect()
 }
 
 /// The leaf commands under the root, each as `rocm <words>`, sorted.
@@ -58,16 +40,15 @@ pub fn listed_subcommands(help: &str) -> Vec<String> {
 /// `help_of` returns the help page of the command at the given path (empty for
 /// the root), or `None` when it cannot. A command whose page lists subcommands is
 /// a group and is not itself in the result; one whose page lists none, or whose
-/// page cannot be read, is a command. No page for the root gives an empty list:
-/// nothing is known about the tree, which is not the same as a tree with no
-/// commands.
+/// page cannot be read, is a command, as is any command already
+/// [`MAX_COMMAND_WORDS`] words long. No page for the root gives an empty list.
 pub fn leaf_commands(help_of: &mut dyn FnMut(&[String]) -> Option<String>) -> Vec<String> {
     fn walk(
         path: &mut Vec<String>,
         help_of: &mut dyn FnMut(&[String]) -> Option<String>,
         leaves: &mut Vec<String>,
     ) {
-        let subcommands = if path.len() < MAX_DEPTH {
+        let subcommands = if path.len() < MAX_COMMAND_WORDS {
             help_of(path).map(|help| listed_subcommands(&help))
         } else {
             None
@@ -87,9 +68,6 @@ pub fn leaf_commands(help_of: &mut dyn FnMut(&[String]) -> Option<String>) -> Ve
     }
 
     let mut leaves = Vec::new();
-    if help_of(&[]).is_none() {
-        return leaves;
-    }
     walk(&mut Vec::new(), help_of, &mut leaves);
     leaves.sort();
     leaves.dedup();
@@ -211,7 +189,7 @@ EXAMPLES:
     }
 
     #[test]
-    fn a_tree_whose_root_page_cannot_be_read_is_unknown_not_empty_of_commands() {
+    fn a_tree_whose_root_page_cannot_be_read_has_no_commands() {
         assert!(leaf_commands(&mut |_| None).is_empty());
     }
 
@@ -223,7 +201,7 @@ EXAMPLES:
             Some("Commands:\n  again   lists itself\n".to_owned())
         });
         assert_eq!(leaves.len(), 1, "{leaves:?}");
-        assert!(calls <= MAX_DEPTH + 2, "{calls} pages read");
+        assert!(calls <= MAX_COMMAND_WORDS + 1, "{calls} pages read");
     }
 
     #[test]

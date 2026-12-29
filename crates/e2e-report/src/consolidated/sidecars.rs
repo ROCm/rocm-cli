@@ -59,10 +59,10 @@ pub(super) struct PlatformManifest {
     /// scenarios executed"); absent when it passed, and in older artifacts.
     #[serde(default)]
     pub(super) lane_failure: Option<String>,
-    /// Every command of the `rocm` binary the run exercised, each as the
-    /// `rocm <words>` form `commands.jsonl` signatures take, read from that
-    /// binary's own help by the harness. The denominator of the command
-    /// coverage; absent in older artifacts.
+    /// Every command of the `rocm` binary under test, each as the `rocm <words>`
+    /// form `commands.jsonl` signatures take, read from that binary's own help by
+    /// the harness. The denominator of the command coverage, whatever the run
+    /// did or did not invoke; absent in older artifacts.
     #[serde(default)]
     pub(super) command_surface: Vec<String>,
     #[serde(default)]
