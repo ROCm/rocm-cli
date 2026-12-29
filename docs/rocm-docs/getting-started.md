@@ -51,7 +51,7 @@ Before you start, you need:
 Follow these steps:
 
 1. Install ROCm CLI with the command for your platform in
-   [Installing ROCm CLI](install/installation.md). Then open a new terminal and
+   [Installing ROCm CLI](install/installation.md). Then, if `rocm` is not found, open a new terminal and
    confirm that `rocm version` prints the CLI version.
 
 ```{include} ../../README.md
