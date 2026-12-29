@@ -2306,19 +2306,6 @@ async fn assert_unsupported_family_points_at_examine(world: &mut E2eWorld) {
     );
 }
 
-/// Install the SDK with no `--family`, so the refusal has to come from host
-/// detection, and keep all three streams: the message goes to stderr.
-///
-/// `--dry-run` keeps the run to the resolution step. The refusal comes before
-/// the preview is built, so it is the same refusal a real install prints.
-#[when("the user installs the SDK without naming a package family")]
-async fn user_installs_sdk_without_family(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["install", "sdk", "--dry-run"]);
-    world.cli_output = Some(stdout);
-    world.cli_stderr = Some(stderr);
-    world.cli_rc = Some(rc);
-}
-
 #[then("the install is refused because no AMD GPU was detected")]
 async fn assert_install_refused_for_missing_gpu(world: &mut E2eWorld) {
     let output = unsupported_family_attempt(world);
@@ -2344,7 +2331,7 @@ async fn assert_refusal_orders_cause_before_families(world: &mut E2eWorld) {
             .unwrap_or_else(|| panic!("the refusal lacks `{needle}`:\n{output}"))
     };
     let cause = position("Likely cause:");
-    let diagnose = position("`rocm diagnose`");
+    let diagnose = position("Run `rocm diagnose` to see what it finds.");
     let families = position("Recognized families:");
     assert!(
         cause < diagnose && diagnose < families,
@@ -2360,20 +2347,46 @@ async fn assert_target_refusal_points_at_diagnose(world: &mut E2eWorld) {
         "the refusal should give the missing target as its reason:\n{err}"
     );
     assert!(
-        err.contains("Run `rocm diagnose` to see which check fails."),
+        err.contains("Run `rocm diagnose` to see what it finds."),
         "the refusal should point at `rocm diagnose`:\n{err}"
     );
 }
 
-/// `rocm diagnose` is the command the refusal sends the user to, so it has to
-/// find what the refusal could only guess at.
-#[then("running `rocm diagnose` reports a ranked cause")]
-async fn assert_diagnose_reports_a_cause(world: &mut E2eWorld) {
-    let (stdout, stderr, _rc) = crate::run_rocm(world, &["diagnose"]);
+#[then("the refusal explains the pinned install needs a GPU without suggesting a preview")]
+async fn assert_no_gpu_refusal_explains_pinned_install(world: &mut E2eWorld) {
+    let output = unsupported_family_attempt(world);
     assert!(
-        stdout.contains("#1 (fix-"),
-        "`rocm diagnose` named no cause on a host the install refused for having no GPU:\n\
-         {stdout}\n{stderr}"
+        output.contains("that pinned install needs a visible GPU on this host")
+            && !output.contains("--dry-run"),
+        "the advice should explain why the pinned install cannot be prepared:\n{output}"
+    );
+}
+
+#[then("running `rocm diagnose` identifies the amdgpu blacklist on that host")]
+async fn assert_diagnose_identifies_blacklisted_driver(world: &mut E2eWorld) {
+    push_no_gpu_host_root(world);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["diagnose", "--json"]);
+    assert_eq!(rc, 0, "`rocm diagnose --json` failed:\n{stdout}\n{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("invalid diagnose JSON ({e}):\n{stdout}"));
+    let minimum = report["min_score_for_match"]
+        .as_i64()
+        .expect("match threshold");
+    let findings = report["matched"].as_array().expect("matched findings");
+    assert!(
+        findings.iter().any(|finding| {
+            finding["id"] == "fix-5-amdgpu-load"
+                && finding["score"]
+                    .as_i64()
+                    .is_some_and(|score| score >= minimum)
+                && finding["evidence"].as_array().is_some_and(|lines| {
+                    lines.iter().any(|line| {
+                        line.as_str()
+                            .is_some_and(|text| text.contains("/etc/modprobe.d/no-amdgpu.conf"))
+                    })
+                })
+        }),
+        "`rocm diagnose` did not identify the fixture's amdgpu blacklist:\n{stdout}\n{stderr}"
     );
 }
 
@@ -2405,6 +2418,15 @@ fn push_no_gpu_host_root(world: &mut E2eWorld) {
 async fn simulated_host_without_a_gpu(world: &mut E2eWorld) {
     std::fs::create_dir_all(no_gpu_host_root(world)).expect("failed to create the host root");
     push_no_gpu_host_root(world);
+}
+
+#[given("a simulated Linux host with amdgpu blacklisted")]
+async fn simulated_host_with_amdgpu_blacklisted(world: &mut E2eWorld) {
+    simulated_host_without_a_gpu(world).await;
+    let modprobe = no_gpu_host_root(world).join("etc/modprobe.d");
+    std::fs::create_dir_all(&modprobe).expect("failed to create modprobe.d");
+    std::fs::write(modprobe.join("no-amdgpu.conf"), "blacklist amdgpu\n")
+        .expect("failed to write the amdgpu blacklist");
 }
 
 #[when("the user installs the SDK without naming a package family on that host")]
@@ -2458,7 +2480,7 @@ async fn assert_refusal_quotes_the_top_finding(world: &mut E2eWorld) {
             .find(needle)
             .unwrap_or_else(|| panic!("the refusal lacks `{needle}`:\n{output}"))
     };
-    let pointer = position("Run `rocm diagnose` to see which check fails");
+    let pointer = position("Run `rocm diagnose` to see what it finds");
     let quoted = position(&expected);
     assert!(
         pointer < quoted,

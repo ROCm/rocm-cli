@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: MIT
 
 //! Which TheRock package family a request targets, and the refusals when none
-//! resolves. Builds on the `source` types.
+//! resolves. When no GPU is visible, Linux and WSL point to the diagnostic
+//! catalog. Native Windows uses the hardware examination report.
 
 use super::source::{FamilyResolution, TheRockChannel};
 use anyhow::{Result, bail};
@@ -169,15 +170,14 @@ pub(super) fn resolve_family(
         bail!("{message}\n\n{diagnostics}");
     }
 
-    // Only for "no AMD GPU is visible", the case `rocm diagnose` ranks a cause
-    // for; a detected GPU that maps to no family is not what it checks.
-    let top_cause = host_arch
-        .is_none()
+    let wsl = is_wsl_host();
+    let windows = runtime_is_windows();
+    let top_cause = (host_arch.is_none() && (wsl || !windows))
         .then(super::no_gpu_cause::top_cause)
         .flatten();
     bail!(
         "{}\n\n{}",
-        unresolved_family_message(host_arch.as_deref(), is_wsl_host(), top_cause.as_deref()),
+        unresolved_family_message(host_arch.as_deref(), wsl, windows, top_cause.as_deref()),
         detect_host_gpu_diagnostics()
     )
 }
@@ -194,49 +194,70 @@ pub(super) fn resolve_family(
 /// family (`select_source_layout`, same file). A pinned earlier build uses the
 /// canonical layout, which takes it from the host probe, so
 /// `AggregateDeviceTarget::resolve` in `resolve/wheel.rs` leaves it undetermined
-/// and `install_wheel_runtime` (`therock.rs`) refuses outside `--dry-run`.
+/// and `install_wheel_runtime` (`therock.rs`) refuses in both modes: a real install
+/// bails, and under `--dry-run` it prints the plan, reports the refusal through
+/// `refused_plan` and exits non-zero. So on a host with no visible GPU that pinned
+/// install cannot be prepared at all, and the message does not offer `--dry-run`
+/// for it.
 ///
-/// Both branches end on `rocm diagnose`, which names the failing check, and
-/// `rocm examine`, which prints what was detected. With no GPU visible,
-/// `top_cause` (`no_gpu_cause::top_cause`) is the cause `rocm diagnose` ranks
-/// first, quoted right after that pointer so the user need not run it; `None`
-/// leaves the message as it was. It is ignored when a GPU target was detected.
+/// `rocm diagnose` is named only for a missing GPU on Linux and WSL, where the
+/// catalog has checks for it: `check_5_amdgpu_blacklisted` (`diagnose/linux.rs`)
+/// and `check_wsl_1_gpu_not_exposed` (`diagnose/wsl.rs`), registered in
+/// `diagnose/catalog.rs`. What it ranks first on a given host can still be
+/// something else. No check registered for native Windows scores a host with
+/// no GPU and no symptom text (`check_13_hip_sdk_missing`,
+/// `check_14_adrenalin_too_old`, `check_22_display_driver_old` in
+/// `diagnose/windows.rs`), and `check_20_gpu_unsupported_by_rocm` does not fire
+/// on an unrecognized target, so those cases name only `rocm examine`.
+/// `top_cause` (`no_gpu_cause::top_cause`) is quoted alongside the Linux and
+/// WSL pointer when the catalog found a match.
 fn unresolved_family_message(
     host_arch: Option<&str>,
     wsl: bool,
+    windows: bool,
     top_cause: Option<&str>,
 ) -> String {
     let families = known_therock_families().join(", ");
-    let inspect = "Run `rocm diagnose` to see which check fails, and `rocm examine` to see \
-                   what was detected.";
     let Some(raw_arch) = host_arch else {
-        let cause = if wsl {
-            "this is WSL and the GPU device `/dev/dxg` or the Windows AMD driver is missing, \
-             or the GPU is not exposed to this distribution"
-        } else if runtime_is_windows() {
-            "the AMD display driver is not installed or the GPU is disabled"
+        let cause = no_gpu_cause(wsl, windows);
+        let examine = "Run `rocm examine` to see what was detected.";
+        let inspect = if windows && !wsl {
+            examine.to_owned()
         } else {
-            "the `amdgpu` kernel driver is not loaded, or `/dev/kfd` is missing or not \
-             readable by this user"
+            let top_cause = top_cause.map_or_else(String::new, |text| format!("\n{text}"));
+            format!("Run `rocm diagnose` to see what it finds. {examine}{top_cause}")
         };
-        let top_cause = top_cause.map_or_else(String::new, |text| format!("\n{text}"));
         return format!(
             "no AMD GPU was detected on this host, so `rocm install sdk` cannot choose a \
-             package family.\nLikely cause: {cause}.\n{inspect}{top_cause}\n\n\
+             package family.\nLikely cause: {cause}.\n{inspect}\n\n\
              To prepare an install for a GPU on another machine, pass its exact arch: run \
              `rocm examine --verbose` there and use `detected_gfx_target`, for example `rocm install sdk \
              --family gfx1100`. A group family such as `gfx110X-all` is refused unless you pin an \
-             earlier build (`--version 7.14.1`), and that install still needs a visible GPU here: \
-             preview it with `--dry-run`.\n\
+             earlier build (`--version 7.14.1`), and that pinned install needs a visible GPU on \
+             this host, so it cannot be prepared here.\n\
              Recognized families: {families}."
         );
     };
     format!(
         "unable to resolve a supported TheRock GPU family for the detected GPU target \
-         `{raw_arch}`.\n{inspect}\n\n\
+         `{raw_arch}`.\nRun `rocm examine` to see what was detected.\n\n\
          Re-run with an explicit package family: `rocm install sdk --family <FAMILY>`.\n\
          Recognized families: {families}."
     )
+}
+
+/// The likely reason no AMD GPU is visible. `wsl` wins over `windows` because a
+/// WSL distro is examined as a distro, whatever the host OS.
+const fn no_gpu_cause(wsl: bool, windows: bool) -> &'static str {
+    if wsl {
+        "this is WSL and the GPU device `/dev/dxg` or the Windows AMD driver is missing, \
+         or the GPU is not exposed to this distribution"
+    } else if windows {
+        "the AMD display driver is not installed or the GPU is disabled"
+    } else {
+        "the `amdgpu` kernel driver is not loaded, or `/dev/kfd` is missing or not \
+         readable by this user"
+    }
 }
 
 /// Whether `value` is a GPU target the CLI recognizes and knows has no ROCm
@@ -494,7 +515,7 @@ mod tests {
     #[test]
     fn no_detected_gpu_message_names_cause_and_diagnose_before_families() {
         for wsl in [false, true] {
-            let message = unresolved_family_message(None, wsl, None);
+            let message = unresolved_family_message(None, wsl, false, None);
             let cause = message.find("no AMD GPU was detected").expect(&message);
             let diagnose = message.find("`rocm diagnose`").expect(&message);
             let families = message.find("Recognized families").expect(&message);
@@ -505,7 +526,10 @@ mod tests {
                 message.contains("`rocm examine --verbose` there and use `detected_gfx_target`"),
                 "{message}"
             );
-            assert!(message.contains("`--dry-run`"), "{message}");
+            // `--dry-run` is not offered: the pinned install's preview refuses the same
+            // way (`install_wheel_runtime` in `therock.rs`), so it would be a dead end.
+            assert!(!message.contains("--dry-run"), "{message}");
+            assert!(message.contains("needs a visible GPU"), "{message}");
             assert_eq!(message.contains("/dev/dxg"), wsl, "{message}");
         }
     }
@@ -516,26 +540,58 @@ mod tests {
     fn no_detected_gpu_message_quotes_what_diagnose_ranks_first_after_the_pointer() {
         let line = "Ranked first by `rocm diagnose`: a title (fix-x)\n  - evidence";
         for wsl in [false, true] {
-            let with = unresolved_family_message(None, wsl, Some(line));
+            let with = unresolved_family_message(None, wsl, false, Some(line));
             let pointer = with.find("Run `rocm diagnose`").expect(&with);
             let quoted = with.find(line).expect(&with);
             let families = with.find("Recognized families").expect(&with);
             assert!(pointer < quoted && quoted < families, "{with}");
             assert_eq!(
                 with.replace(&format!("\n{line}"), ""),
-                unresolved_family_message(None, wsl, None)
+                unresolved_family_message(None, wsl, false, None)
             );
         }
     }
 
     #[test]
-    fn unmapped_detected_gpu_message_keeps_families_and_points_at_diagnose() {
-        let message = unresolved_family_message(Some("gfx9999"), false, Some("ignored"));
+    fn unmapped_detected_gpu_message_keeps_families_and_points_at_examine() {
+        // `rocm diagnose` ranks a missing GPU, not an unrecognized target, so it is
+        // not named here.
+        let message = unresolved_family_message(Some("gfx9999"), false, false, Some("ignored"));
         assert!(message.contains("`gfx9999`"), "{message}");
-        assert!(message.contains("`rocm diagnose`"), "{message}");
+        assert!(message.contains("`rocm examine`"), "{message}");
+        assert!(!message.contains("rocm diagnose"), "{message}");
         assert!(message.contains("--family <FAMILY>"), "{message}");
         assert!(!message.contains("no AMD GPU was detected"), "{message}");
         assert!(!message.contains("ignored"), "{message}");
+    }
+
+    #[test]
+    fn native_windows_no_gpu_message_does_not_name_diagnose() {
+        // No Windows check scores "no GPU, no symptom" (see the doc comment on
+        // `unresolved_family_message`), so the pointer would send the user to a
+        // report that names nothing.
+        let ranked = "Ranked first by `rocm diagnose`: a finding";
+        let message = unresolved_family_message(None, false, true, Some(ranked));
+        assert!(!message.contains("`rocm diagnose`"), "{message}");
+        assert!(message.contains("`rocm examine`"), "{message}");
+        assert!(message.contains("display driver"), "{message}");
+        // WSL on a Windows host is still a WSL distro.
+        let wsl = unresolved_family_message(None, true, true, None);
+        assert!(wsl.contains("`rocm diagnose`"), "{wsl}");
+    }
+
+    #[test]
+    fn each_platform_names_its_own_no_gpu_cause() {
+        let linux = no_gpu_cause(false, false);
+        let windows = no_gpu_cause(false, true);
+        let wsl = no_gpu_cause(true, false);
+        assert!(linux.contains("`amdgpu` kernel driver"), "{linux}");
+        assert!(windows.contains("AMD display driver"), "{windows}");
+        assert!(wsl.contains("/dev/dxg"), "{wsl}");
+        assert_eq!(no_gpu_cause(true, true), wsl);
+        // And the message carries the cause for the platform it was asked about.
+        assert!(unresolved_family_message(None, false, true, None).contains(windows));
+        assert!(unresolved_family_message(None, false, false, None).contains(linux));
     }
 
     #[test]
