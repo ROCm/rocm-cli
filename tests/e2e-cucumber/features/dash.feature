@@ -1343,7 +1343,8 @@ Feature: Interactive dashboard
     And the dashboard uses colored output
     When the user opens the dashboard
     And the user opens the Observe view
-    And the user opens the Logs tab with its number key
+    Then the managed model is displayed
+    When the user opens the Logs tab with its number key
     Then recent activity appears without opening a source
     When the user searches recent activity for needle
     Then only the matching activity line is displayed
