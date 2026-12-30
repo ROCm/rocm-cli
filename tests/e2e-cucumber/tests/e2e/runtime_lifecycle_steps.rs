@@ -2623,7 +2623,7 @@ async fn assert_unknown_channel_is_a_usage_error(world: &mut E2eWorld) {
     // clap's usage-error exit code, the one a bad `--format` already ends with.
     assert_eq!(
         world.cli_rc,
-        Some(2),
+        Some(rocm_core::exit_code::USAGE),
         "an unknown channel is a usage error:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(

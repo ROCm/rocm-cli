@@ -243,7 +243,7 @@ pub(crate) fn serve_http(mut request: ServeHttpRequest) -> Result<()> {
     if status.success() {
         Ok(())
     } else {
-        std::process::exit(status.code().unwrap_or(1));
+        std::process::exit(status.code().unwrap_or(rocm_core::exit_code::INTERNAL));
     }
 }
 

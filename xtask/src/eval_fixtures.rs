@@ -37,7 +37,7 @@
 //! machine. A rocm-core unit test holds that preview to the runner's own output,
 //! and the e2e scenario skill-08 holds the committed replay to the real command.
 //! The refusal's exit code and message are the CLI's own constants
-//! ([`rocm_core::fix_exit`], [`rocm_core::NON_INTERACTIVE_REFUSAL`]).
+//! ([`rocm_core::exit_code`], [`rocm_core::NON_INTERACTIVE_REFUSAL`]).
 //!
 //! Some replies are not rendered from the catalog. What an OLDER CLI printed was
 //! recorded once from a real older binary and is committed under `recorded/`. The
@@ -399,7 +399,7 @@ fn apply_for(fix_id: &str, os: &str, report: &rocm_core::DiagnoseReport) -> Resu
         bare: Reply {
             stdout: preview.refused,
             stderr: format!("{}\n", rocm_core::NON_INTERACTIVE_REFUSAL),
-            rc: rocm_core::fix_exit::DECLINED,
+            rc: rocm_core::exit_code::DECLINED,
         },
     })
 }
@@ -1162,10 +1162,10 @@ mod tests {
             .title;
         assert!(apply.dry_run.stdout.contains(&title));
         assert!(apply.dry_run.stdout.contains(rocm_core::DRY_RUN_NOTICE));
-        assert_eq!(apply.dry_run.rc, rocm_core::fix_exit::OK);
+        assert_eq!(apply.dry_run.rc, rocm_core::exit_code::OK);
         assert!(apply.bare.stdout.contains(&title));
         assert!(!apply.bare.stdout.contains(rocm_core::DRY_RUN_NOTICE));
-        assert_eq!(apply.bare.rc, rocm_core::fix_exit::DECLINED);
+        assert_eq!(apply.bare.rc, rocm_core::exit_code::DECLINED);
         assert_eq!(
             apply.bare.stderr,
             format!("{}\n", rocm_core::NON_INTERACTIVE_REFUSAL)

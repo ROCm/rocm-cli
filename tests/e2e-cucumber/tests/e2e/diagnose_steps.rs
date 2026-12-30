@@ -1506,7 +1506,7 @@ async fn assert_unknown_engine_refused(world: &mut E2eWorld) {
     // clap's usage-error exit code.
     assert_eq!(
         world.cli_rc,
-        Some(2),
+        Some(rocm_core::exit_code::USAGE),
         "an unknown engine is a usage error:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(
@@ -2189,7 +2189,7 @@ async fn assert_inapplicable_fix_declined(world: &mut E2eWorld) {
     // reports a broken machine when the truth is "wrong operating system".
     assert_eq!(
         world.cli_rc,
-        Some(3),
+        Some(rocm_core::exit_code::NOT_APPLICABLE),
         "a fix that does not apply here should exit 3, distinct from 2/4/5"
     );
     let stderr = world.cli_stderr.as_deref().unwrap_or("");
@@ -2409,7 +2409,7 @@ async fn assert_unknown_fix_refused(world: &mut E2eWorld) {
     // Unknown fix-id is a usage error, not a query: it must exit non-zero (2).
     assert_eq!(
         world.cli_rc,
-        Some(2),
+        Some(rocm_core::exit_code::UNKNOWN_ID),
         "unknown fix-id should exit 2 (unknown id)"
     );
     let stderr = world.cli_stderr.as_deref().unwrap_or("");
@@ -2425,7 +2425,7 @@ async fn assert_position_argument_corrected(world: &mut E2eWorld) {
     // refusal, not a new outcome a script could come to depend on.
     assert_eq!(
         world.cli_rc,
-        Some(2),
+        Some(rocm_core::exit_code::UNKNOWN_ID),
         "a position argument should exit 2 like any unknown id"
     );
     let stderr = world.cli_stderr.as_deref().unwrap_or("");
@@ -2462,7 +2462,7 @@ async fn assert_refuses_without_agreement(world: &mut E2eWorld) {
     // not agree" apart from "no such fix".
     assert_eq!(
         world.cli_rc,
-        Some(5),
+        Some(rocm_core::exit_code::DECLINED),
         "declining to apply is its own outcome, not an error:\n{stderr}"
     );
 }
@@ -2473,7 +2473,7 @@ async fn assert_interactive_decline_reported(world: &mut E2eWorld) {
     // its own outcome, not an error.
     assert_eq!(
         world.cli_rc,
-        Some(5),
+        Some(rocm_core::exit_code::DECLINED),
         "declining an interactive prompt is its own outcome, not an error"
     );
     let screen = world.cli_output.as_deref().unwrap_or("");
@@ -2511,7 +2511,7 @@ async fn assert_command_failure_reported_on_stderr(world: &mut E2eWorld) {
     // (does not apply here) and 5 (user declined).
     assert_eq!(
         world.cli_rc,
-        Some(4),
+        Some(rocm_core::exit_code::FAILED),
         "a fix whose helper command fails should exit 4"
     );
     let stderr = world.cli_stderr.as_deref().unwrap_or("");
@@ -2541,7 +2541,7 @@ async fn assert_command_timeout_reported_on_stderr(world: &mut E2eWorld) {
     let stderr = world.cli_stderr.as_deref().unwrap_or("");
     assert_eq!(
         world.cli_rc,
-        Some(4),
+        Some(rocm_core::exit_code::FAILED),
         "a helper stopped at the deadline is a failed attempt, exit 4:\n{stdout}\n{stderr}"
     );
     // Not run as root (see `plant_render_group_helpers`), so the command is
@@ -2734,7 +2734,7 @@ fn assert_read_failure_stops_the_fix(world: &E2eWorld, var: &str, after: &[&str]
     let stderr = world.cli_stderr.as_deref().unwrap_or("");
     assert_eq!(
         world.cli_rc,
-        Some(4),
+        Some(rocm_core::exit_code::FAILED),
         "a read that did not complete must stop the fix with exit 4:\n{stdout}\n{stderr}"
     );
     // How PowerShell failed to start is the host's to say (not found, or a
@@ -3634,7 +3634,7 @@ async fn assert_send_without_report_refused(world: &mut E2eWorld) {
     let out = world.cli_output.clone().expect("no CLI output");
     assert_eq!(
         world.cli_rc,
-        Some(2),
+        Some(rocm_core::exit_code::USAGE),
         "asking for a way to send a report without asking to see it first is an argument \
          mistake, caught before anything is examined, so it exits the way any other bad \
          argument combination does:\n{out}"
@@ -9430,7 +9430,7 @@ async fn user_names_python_env_with(world: &mut E2eWorld, other: String) {
 async fn assert_python_env_refused_with(world: &mut E2eWorld, other: String) {
     let stderr = world.cli_stderr.as_ref().expect("no diagnose stderr");
     // clap's usage-error exit code, not a refusal from reading the path.
-    assert_eq!(world.cli_rc, Some(2), "{stderr}");
+    assert_eq!(world.cli_rc, Some(rocm_core::exit_code::USAGE), "{stderr}");
     assert!(
         stderr.contains("cannot be used with")
             && stderr.contains("--python")

@@ -5,7 +5,7 @@
 //! Apply remediations for diagnosed ROCm failure modes.
 //!
 //! Rust port of the `rocm-doctor` skill's `apply_fix.py`. Exit codes are named in
-//! [`exit`].
+//! [`crate::exit_code`].
 
 mod catalog;
 mod consent;
@@ -15,6 +15,7 @@ mod render;
 mod render_group;
 mod runners;
 
+use crate::exit_code as exit;
 use catalog::{FixRecipe, find_recipe};
 use consent::{current_os, fail};
 use render::{
@@ -34,7 +35,7 @@ pub use manifest::{
     CATALOG_CONTRACT_VERSION, CatalogManifest, ManifestEntry, ManifestPlatform, catalog_manifest,
     catalog_manifest_json,
 };
-pub use options::{FixClass, FixOptions, exit};
+pub use options::{FixClass, FixOptions};
 pub(crate) use render::format_flags;
 pub use render::{fix_plan_text, list_recipes};
 pub(crate) use render_group::{

@@ -262,7 +262,7 @@ fn supervise_service_on(
     if exit_status.success() {
         Ok(())
     } else {
-        std::process::exit(exit_status.code().unwrap_or(1));
+        std::process::exit(exit_status.code().unwrap_or(rocm_core::exit_code::INTERNAL));
     }
 }
 

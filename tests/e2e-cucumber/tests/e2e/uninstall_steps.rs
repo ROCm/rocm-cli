@@ -1904,8 +1904,8 @@ async fn error_does_not_suggest_dev_binaries(world: &mut E2eWorld) {
     let stderr = world.cli_stderr.as_deref().unwrap_or("");
     assert_eq!(
         world.cli_rc,
-        Some(2),
-        "an unknown flag exits 2\nstderr:\n{stderr}"
+        Some(rocm_core::exit_code::USAGE),
+        "an unknown flag is a usage error\nstderr:\n{stderr}"
     );
     assert!(
         stderr.contains("unexpected argument"),
