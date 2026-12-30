@@ -98,6 +98,10 @@ Because only links are checked, cite a specific repository file as a link relati
 
 The docs site also includes part of README.md, CONTRIBUTING.md, `docs/vllm.md` and `docs/wsl.md`: `{include}` directives under `docs/rocm-docs/` pull in a part of each, bounded by anchors that are each a phrase from the included file or an HTML comment marker in it. Search `docs/rocm-docs/` for a file's name to find the pages that include it. Rewording a sentence or heading that an anchor names, or moving a marker, needs the including page's edit in the same change. A dead anchor fails the docs-site build, so build the site before pushing; `.github/workflows/ci.yml` shows how.
 
+### Command output and UX
+
+What a command prints, and how it behaves in a terminal, in a pipe and with `--verbose` or `--json`, follows the [default command output section of the UX guidelines](https://github.com/ROCm/rocm-cli/blob/main/docs/ux-guidelines.md#default-command-output). Read it before you add or change a message, a prompt, a progress display or a flag that changes what is printed.
+
 ### Updating the AIM catalog
 
 AIM model entries are hand-maintained in `crates/rocm-core/src/model_catalog.json`; see [`docs/aim-catalog.md`](https://github.com/ROCm/rocm-cli/blob/main/docs/aim-catalog.md) for the refresh process and staleness warning.
