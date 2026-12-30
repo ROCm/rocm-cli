@@ -26,11 +26,19 @@ use std::time::{Duration, SystemTime};
 mod install;
 mod process;
 mod runtime_env;
+mod runtime_removal;
 mod source_swap;
 
 pub(crate) use install::install;
 use process::StopReport;
 pub(crate) use process::{start, stop};
+pub(crate) use runtime_removal::{
+    InstalledInside, Removal, forget_after_removal, installed_inside,
+};
+#[cfg(test)]
+pub(crate) use runtime_removal::{PlantedRun, plant_for_test};
+#[cfg(test)]
+pub(crate) use source_swap::PRESERVED_SOURCE_ENTRIES;
 
 const APP_ID: &str = "comfyui";
 const APP_NAME: &str = "ComfyUI";

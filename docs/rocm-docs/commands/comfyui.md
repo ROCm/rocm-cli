@@ -103,3 +103,34 @@ A reinstall also behaves as follows:
 - **Failure after the new code is in place.** If the install fails at that point
   (in the GPU check, say), the error names that command too, and what was
   replaced or set aside.
+
+## Uninstalling the ROCm runtime that holds ComfyUI
+
+ComfyUI is installed into the folder of the ROCm runtime it was installed with.
+`rocm runtimes uninstall` therefore removes the ComfyUI code and everything in
+its `source/` folder, including every entry listed under **Kept** above, along
+with the runtime.
+This holds for a runtime ROCm CLI installed itself; the folder of an external or
+imported runtime is never removed, and neither is the ComfyUI in it.
+
+- **Named in the plan.** The plan the uninstall prints before it asks for
+  confirmation names the ComfyUI folder and which of your folders in it would be
+  removed, and the result says they were. `--dry-run` shows the same plan.
+- **Refused while running.** The uninstall, a dry run included, is refused while
+  the ComfyUI that `rocm comfyui start` launched is running or still starting
+  from that runtime; stop it with `rocm comfyui stop` first. It is refused the
+  same way when the saved record of the ComfyUI that was started cannot be
+  parsed, because whether it runs is then unknown; `rocm comfyui stop` moves that
+  record aside, unless something answers on ComfyUI's default address, where it
+  keeps the record, and the refusal then says to stop what answers there first.
+  This is checked again, whatever it found before, right before the
+  folder is removed. `rocm storage remove-old-installs` leaves such a runtime in
+  place and says why. If a runtime still cannot be removed once the plan is
+  confirmed (a ComfyUI started in it since, say), `remove-old-installs` names the
+  runtime and the reason, goes on with the remaining runtimes of the plan, and
+  exits with code 1 when it is done.
+- **Records.** Once the folder is gone, ROCm CLI removes its records of that
+  ComfyUI (the install record and the saved record of the ComfyUI it started),
+  so `rocm comfyui status` says nothing is installed. A record that cannot be
+  parsed is left in place and reported when the runtime held ComfyUI, and a
+  record that cannot be deleted is reported too.

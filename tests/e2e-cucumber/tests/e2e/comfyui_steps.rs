@@ -118,6 +118,13 @@
 //! and no assistant model running, which the CLI answers from its own
 //! read-only `comfyui status` call, and read its "ROCm CLI summary".
 //!
+//! `comfyui-26` and `comfyui-27` run `rocm runtimes uninstall` over the used install
+//! of `comfyui-05` with the manifest `comfyui-20` plants, after copying the
+//! runtime's registry entry into its folder as the proof that rocm-cli made it.
+//! `comfyui-26` leaves a record of a ComfyUI that has exited; `comfyui-27` plants
+//! a running stand-in as `comfyui-08` does and runs the `rocm comfyui stop` the
+//! refusal names.
+//!
 //! `comfyui-25` plants the same kind of install with a `fake-python` that, set
 //! by `FAKE_PYTHON_HANG_GPU_CHECK`, writes its process id and never returns from
 //! the GPU check, and gives the check three seconds through
@@ -2077,6 +2084,216 @@ async fn comfyui_is_installed(world: &mut E2eWorld) {
         &serde_json::to_string_pretty(&manifest).expect("manifest serializes"),
     );
     disable_startup_update_check(world);
+}
+
+// --- comfyui-26 and comfyui-27: uninstalling the runtime that holds ComfyUI ---
+
+/// The folder of the planted runtime, which also holds ComfyUI's `apps/` folder.
+fn planted_runtime_root(world: &E2eWorld) -> PathBuf {
+    data_dir(world)
+        .join("runtimes")
+        .join("roots")
+        .join(RUNTIME_KEY)
+}
+
+/// `runtimes uninstall` only deletes a folder it can show rocm-cli made: the
+/// runtime's manifest, copied into it. The planted runtime's copy is a stub, so
+/// it is replaced with the registry entry's own manifest, which is what an
+/// install writes.
+#[given("the ROCm runtime holding that ComfyUI was installed by rocm-cli")]
+async fn runtime_installed_by_rocm_cli(world: &mut E2eWorld) {
+    let manifest = std::fs::read(registry_dir(world).join(format!("{RUNTIME_KEY}.json")))
+        .expect("the planted runtime is registered");
+    std::fs::write(
+        planted_runtime_root(world).join(".rocm-cli-runtime.json"),
+        manifest,
+    )
+    .expect("failed to write the runtime's in-tree manifest");
+}
+
+/// The record `start` saved for a ComfyUI that has since exited: process 0
+/// never runs, and nothing answers on the port.
+#[given("rocm-cli's saved record is of a ComfyUI that has exited")]
+async fn saved_record_of_an_exited_comfyui(world: &mut E2eWorld) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("failed to find a free loopback port")
+        .port();
+    plant_running_state(world, 0, port);
+}
+
+#[when("the user uninstalls the ROCm runtime holding ComfyUI")]
+async fn uninstall_runtime_holding_comfyui(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) =
+        run_keeping_scenario_env(world, &["runtimes", "uninstall", RUNTIME_KEY, "--yes"]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the uninstall plan named ComfyUI's code and the user's data as removed with the runtime")]
+async fn uninstall_plan_names_comfyui(world: &mut E2eWorld) {
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let source = comfyui_source_dir(world);
+    for expected in [
+        format!(
+            "  comfyui: its install at {} is inside this runtime folder and would be removed with it\n",
+            source.display()
+        ),
+        format!(
+            "  comfyui: your ComfyUI data in {} ({KEPT_LIST}) would be removed with it\n",
+            source.display()
+        ),
+    ] {
+        assert!(
+            stdout.contains(&expected),
+            "the plan must say:\n{expected}\ngot:\n{stdout}"
+        );
+    }
+}
+
+#[then("the runtime folder is gone and the uninstall says ComfyUI went with it")]
+async fn runtime_folder_gone_and_comfyui_with_it(world: &mut E2eWorld) {
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    let source = comfyui_source_dir(world);
+    assert!(
+        !planted_runtime_root(world).exists(),
+        "the runtime folder must be gone:\n{stdout}"
+    );
+    assert!(
+        !source.exists(),
+        "ComfyUI's code and the user's files go with the runtime folder"
+    );
+    for expected in [
+        format!(
+            "  comfyui: its install at {} was inside this runtime and was removed with it\n",
+            source.display()
+        ),
+        format!(
+            "  comfyui: your ComfyUI data in {} ({KEPT_LIST}) was removed with it\n",
+            source.display()
+        ),
+    ] {
+        assert!(
+            stdout.contains(&expected),
+            "the result must say:\n{expected}\ngot:\n{stdout}"
+        );
+    }
+}
+
+#[then("no record of ComfyUI points at the removed folder")]
+async fn no_comfyui_record_points_at_the_removed_folder(world: &mut E2eWorld) {
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    for record in [
+        data_dir(world)
+            .join("apps")
+            .join("comfyui")
+            .join("manifests")
+            .join("current.json"),
+        running_state_path(world),
+    ] {
+        assert!(
+            !record.exists(),
+            "{} still names the removed folder",
+            record.display()
+        );
+    }
+    assert!(
+        stdout.contains("  comfyui: ComfyUI is no longer recorded as installed\n"),
+        "the result must say ComfyUI is no longer recorded as installed, got:\n{stdout}"
+    );
+    // The CLI's own view agrees.
+    let (status, stderr, rc) = run_keeping_scenario_env(world, &["comfyui", "status"]);
+    assert_eq!(rc, 0, "status failed\nstdout:\n{status}\nstderr:\n{stderr}");
+    assert!(
+        status.contains("  installed: no\n"),
+        "status must say nothing is installed, got:\n{status}"
+    );
+}
+
+#[then("the uninstall says it removed the saved record of the ComfyUI that had exited")]
+async fn uninstall_says_it_removed_the_run_record(world: &mut E2eWorld) {
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    assert!(
+        stdout.contains("  comfyui: the saved record of the ComfyUI it ran was removed\n"),
+        "the result must say the run record was removed, got:\n{stdout}"
+    );
+}
+
+#[then("the uninstall is refused and names rocm comfyui stop")]
+async fn uninstall_refused_while_comfyui_runs(world: &mut E2eWorld) {
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    assert_ne!(
+        world.cli_rc,
+        Some(0),
+        "expected the uninstall to be refused\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "ComfyUI is running from {}",
+            comfyui_source_dir(world).display()
+        )) && stderr.contains("`rocm comfyui stop`")
+            && stderr.contains("Nothing was changed."),
+        "the refusal must say ComfyUI is running, name `rocm comfyui stop` and say nothing changed, got:\n{stderr}"
+    );
+}
+
+/// The refusal over a run record that cannot be parsed: it names the record,
+/// says whether ComfyUI runs is unknown, ends with `next_step`, as `status` and
+/// `stop` word it for what answers on the default address, and says nothing was
+/// changed.
+fn assert_uninstall_refused_over_unreadable_record(world: &E2eWorld, next_step: &str) {
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    assert_ne!(
+        world.cli_rc,
+        Some(0),
+        "expected the uninstall to be refused\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(&unreadable_state_note_prefix(world))
+            && stderr.contains("so whether that ComfyUI is running is unknown; ")
+            && stderr.contains(&format!(
+                "; {next_step}, then try again. Nothing was changed."
+            )),
+        "the refusal must name the unreadable record and end with `{next_step}`, got:\n{stderr}"
+    );
+}
+
+#[then(
+    "the uninstall is refused because it cannot tell whether ComfyUI runs, and says to stop what answers there first"
+)]
+async fn uninstall_refused_over_unreadable_record_while_something_answers(world: &mut E2eWorld) {
+    let next_step = what_answers_next_step(world);
+    assert_uninstall_refused_over_unreadable_record(world, &next_step);
+}
+
+#[then(
+    "the uninstall is refused because it cannot tell whether ComfyUI runs, and names rocm comfyui stop"
+)]
+async fn uninstall_refused_over_unreadable_record_while_nothing_answers(world: &mut E2eWorld) {
+    assert_uninstall_refused_over_unreadable_record(
+        world,
+        "run `rocm comfyui stop`, which moves the unreadable record aside and stops no process",
+    );
+}
+
+#[then("the runtime, its ComfyUI and the user's files are untouched")]
+async fn runtime_and_comfyui_untouched(world: &mut E2eWorld) {
+    assert!(
+        registry_dir(world)
+            .join(format!("{RUNTIME_KEY}.json"))
+            .is_file(),
+        "the runtime must still be registered"
+    );
+    assert!(planted_runtime_root(world).is_dir());
+    assert_user_files_intact(world);
+    assert!(running_state_path(world).is_file());
 }
 
 /// The lines the run log `start` saved holds.

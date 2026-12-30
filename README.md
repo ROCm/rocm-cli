@@ -1714,6 +1714,16 @@ exits with code 5, the status `rocm uninstall` and `rocm fix` use when a
 confirmation is declined. `--dry-run` prints the plan and
 exits without prompting or making changes.
 
+`rocm comfyui install` puts ComfyUI inside the runtime's own folder, so
+`runtimes uninstall` removes ComfyUI, and your data in it, along with the
+runtime; the folders are listed in the
+[ComfyUI reference](https://github.com/ROCm/rocm-cli/blob/main/docs/rocm-docs/commands/comfyui.md).
+The plan names them before you confirm. A ComfyUI that is running from the
+runtime, or whose saved run record cannot be parsed, makes the uninstall refuse
+until you run `rocm comfyui stop`, which says what to do first if something
+still answers on ComfyUI's default address. For an external or imported
+runtime, whose folder is never removed, ComfyUI stays.
+
 `import` registers a runtime from a runtime manifest file, the JSON record
 ROCm CLI keeps for a runtime, without installing or copying anything. The
 manifest must name a runtime key and a runtime id, and describe a runtime that
@@ -1758,7 +1768,10 @@ choice, a machine that has tried several channels keeps `--keep` installs for
 each of them. A runtime-only install never evicts a `--devel` one, because the
 two are separate runtimes serving different purposes instead of newer and
 older versions of the same thing. Anything it declines to remove is listed with
-the reason, and `--dry-run` shows the whole plan without changing anything.
+the reason, and `--dry-run` shows the whole plan without changing anything. If an
+install cannot be removed once the plan is confirmed (a ComfyUI started in it
+meanwhile, say), the command names it and the reason, still removes the others,
+and exits with code 1.
 
 `remove-downloads` clears cached archives that ROCm CLI can download again. A
 cache folder that is a link to somewhere else is left alone instead of being

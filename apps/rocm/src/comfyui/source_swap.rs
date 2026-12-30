@@ -46,7 +46,7 @@ use std::path::{Component, Path, PathBuf};
 /// `datasets` (training data; ComfyUI's `folder_paths.py` registers it under
 /// the same base folder) and `extra_model_paths.yaml` (user-written; the
 /// release ships only the `.example`).
-pub(super) const PRESERVED_SOURCE_ENTRIES: &[&str] = &[
+pub(crate) const PRESERVED_SOURCE_ENTRIES: &[&str] = &[
     "models",
     "user",
     "output",
