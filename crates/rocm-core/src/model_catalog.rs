@@ -552,14 +552,7 @@ pub fn verify_model_recipe_index_signature(
             signature_path.display()
         );
     }
-    for public_key_path in public_key.key_files() {
-        if !public_key_path.is_file() {
-            bail!(
-                "model recipe index public key is missing: {}",
-                public_key_path.display()
-            );
-        }
-    }
+    public_key.ensure_key_files_exist("model recipe index public key is missing")?;
     let signature = fs::read(signature_path).with_context(|| {
         format!(
             "failed to read model recipe index signature: {}",

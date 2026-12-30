@@ -19,9 +19,9 @@
 //! the keys published under `docs/keys/`.
 
 use crate::crypto::verify_rsa_pkcs1_sha256_signature;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// The compiled-in key slots of one kind of signed file. An empty slot holds no
 /// key: `current` is empty until a key is published, `next` until a rotation key
@@ -108,12 +108,18 @@ impl TrustKeys {
         &self.source
     }
 
-    /// The key files, so a caller can check they exist before verifying.
-    pub fn key_files(&self) -> impl Iterator<Item = &Path> {
-        self.keys.iter().filter_map(|key| match key {
-            TrustKey::File(path) => Some(path.as_path()),
-            TrustKey::Pem(_) => None,
-        })
+    /// Check that every key file exists, before verifying. `problem` names what
+    /// is wrong and leads the error, which then gives the missing path:
+    /// `{problem}: {path}`.
+    pub fn ensure_key_files_exist(&self, problem: &str) -> Result<()> {
+        for key in &self.keys {
+            if let TrustKey::File(path) = key
+                && !path.is_file()
+            {
+                bail!("{problem}: {}", path.display());
+            }
+        }
+        Ok(())
     }
 
     /// Verify `signature` over `payload` against each key and accept when any
@@ -152,7 +158,7 @@ fn verify_with_key(key: &TrustKey, payload: &[u8], signature: &[u8], label: &str
 /// replaces the pinned slots; otherwise the non-empty slots, `current` then
 /// `next`. With no key the answer is `Ok(None)`, the file is not verified, unless
 /// `required`, which fails naming what supplies a key. This never reads a key
-/// file: a caller that wants it present checks [`TrustKeys::key_files`].
+/// file: a caller that wants it present checks [`TrustKeys::ensure_key_files_exist`].
 pub fn resolve_trust_keys(request: &TrustKeyRequest<'_>) -> Result<Option<TrustKeys>> {
     if let Some(path) = &request.env_path {
         return Ok(Some(TrustKeys {
@@ -340,10 +346,37 @@ mod tests {
             &TrustKeySource::EnvPath(PathBuf::from("/keys/thing.pem")),
             "the key file wins over the key text"
         );
+    }
+
+    #[test]
+    fn key_files_must_exist_and_the_error_names_the_subject_and_path() {
+        let signer = signer();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_file = dir.path().join("thing.pem");
+        std::fs::write(&key_file, &signer.public_pem).expect("write key");
+        let mut present = request(TrustKeySlots::NONE, false);
+        present.env_path = Some(key_file);
+        resolved(&present)
+            .ensure_key_files_exist("thing public key is missing")
+            .expect("a present key file passes");
+
+        let gone = dir.path().join("gone.pem");
+        let mut missing = request(TrustKeySlots::NONE, false);
+        missing.env_path = Some(gone.clone());
+        let error = resolved(&missing)
+            .ensure_key_files_exist("thing public key is missing")
+            .unwrap_err()
+            .to_string();
         assert_eq!(
-            keys.key_files().collect::<Vec<_>>(),
-            [Path::new("/keys/thing.pem")]
+            error,
+            format!("thing public key is missing: {}", gone.display())
         );
+
+        let mut pem = request(TrustKeySlots::NONE, false);
+        pem.env_pem = Some(signer.public_pem);
+        resolved(&pem)
+            .ensure_key_files_exist("thing public key is missing")
+            .expect("key text has no file to miss");
     }
 
     #[test]

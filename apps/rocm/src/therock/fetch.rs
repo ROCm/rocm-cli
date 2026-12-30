@@ -133,15 +133,7 @@ impl MetadataSignaturePolicy {
         let Some(keys) = &self.keys else {
             return Ok(());
         };
-        for public_key_path in keys.key_files() {
-            if !public_key_path.is_file() {
-                bail!(
-                    "metadata public key not found: {}",
-                    public_key_path.display()
-                );
-            }
-        }
-        Ok(())
+        keys.ensure_key_files_exist("metadata public key not found")
     }
 
     /// Verify `signature` over `payload`, returning where the key came from for
