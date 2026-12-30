@@ -9,7 +9,11 @@
 //! legacy locations, then to the bare `amd-smi` name for a `PATH` lookup.
 //!
 //! Launching goes through [`amd_smi_json`], which runs the `/dev/kfd` pre-flight
-//! in `kfd_readable` first. The launch contract is checked by `xtask`'s
+//! first. The rule itself is written once, in `kfd_readable`.
+//! [`amd_smi_preflight_passes`] exposes it, against the same device, to a launch
+//! site that cannot call [`amd_smi_json`] (the dashboard's async collector);
+//! [`amd_smi_json`] runs `kfd_readable` itself, and a test pins that the two
+//! agree. The launch contract is checked by `xtask`'s
 //! `amd_smi_launch_contract.rs`.
 
 use std::ffi::{OsStr, OsString};
@@ -34,13 +38,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
+#[cfg(target_os = "linux")]
+use crate::host_path;
 use crate::managed_runtime::{
     TheRockFamilyManifest, managed_sdk_tool_path, managed_therock_environment_records,
     sort_records_newest_install_first,
 };
-use crate::{default_data_dir, runtime_home_dir};
-#[cfg(target_os = "linux")]
-use crate::{has_usable_amd_gpu, host_path, is_wsl_host};
+use crate::{default_data_dir, has_usable_amd_gpu, is_wsl_host, runtime_home_dir};
 
 pub fn resolve_amd_smi_binary() -> OsString {
     if let Some(path) = default_data_dir()
@@ -217,62 +221,89 @@ fn preflight_kfd_device() -> PathBuf {
 /// every WSL host. WSL identity alone is not the condition, though — `/dev/dxg`
 /// is vendor-agnostic, and a WSL host whose ROCDXG plumbing is not ready is one
 /// where `amd-smi` still hangs, which a bare "is this WSL" test cannot tell
-/// apart from a healthy one. The condition is therefore
-/// `is_wsl_host() && has_usable_amd_gpu()`, the same conjunction
-/// `apps/rocm/src/dash.rs::gpu_reachable_for_preflight` feeds the dashboard, so
-/// `serve`, `rocmd` and the dashboard keep one cross-surface verdict. On bare
-/// metal `is_wsl_host()` short-circuits and the behaviour is a plain
-/// `/dev/kfd` open.
+/// apart from a healthy one. The condition is therefore [`wsl_gpu_reachable`],
+/// `is_wsl_host() && has_usable_amd_gpu()`. On bare metal `is_wsl_host()`
+/// short-circuits and the behaviour is a plain `/dev/kfd` open.
 ///
 /// # Hardware-probe routing
 ///
-/// Like the dashboard pre-flight, this reads `host_path("/dev/kfd")` *and*
-/// keeps the real node's veto (see [`crate::hardware_root`]). A simulated E2E
-/// root can make the gate decline on a machine that has a GPU, but can never
-/// make it allow a launch on a machine that does not.
+/// This reads `host_path("/dev/kfd")` *and* keeps the real node's veto (see
+/// [`crate::hardware_root`]). A simulated E2E root can make the gate decline on
+/// a machine that has a GPU, but can never make it allow a launch on a machine
+/// that does not.
 #[cfg(target_os = "linux")]
 fn kfd_readable(device: &Path) -> bool {
-    kfd_readable_with(
-        // Second argument is a closure, not a value: extracting this condition
-        // into a named function turned a short-circuit into two eager
-        // evaluations, so `has_usable_amd_gpu` was running on every Linux
-        // launch rather than on WSL only. Passing the probe unevaluated keeps
-        // the original behaviour and still lets the condition be tested.
-        wsl_wave_through(is_wsl_host(), has_usable_amd_gpu),
-        device,
-        &host_path(device),
-    )
+    kfd_readable_with(wsl_gpu_reachable(), device, &host_path(device))
 }
 
-/// The WSL wave-through's own condition: a WSL host **and** a reachable GPU.
+/// Whether this is a WSL host whose GPU is reachable: the one condition under
+/// which the `amd-smi` pre-flight does not need a readable `/dev/kfd`.
 ///
-/// Extracted so it can be pinned by a truth table. The tests below drive
-/// [`kfd_readable_with`] with literal booleans, which says nothing about how
-/// the caller computes that argument — `&&` could become `||`, or
+/// [`kfd_readable`] reads it itself, and so [`amd_smi_preflight_passes`] does.
+/// It is public so the dashboard can tell, when `amd-smi` then finds nothing,
+/// that a GPU was reachable by this route and word the warning accordingly. It
+/// is never a pre-flight input of its own, so no caller can substitute a
+/// different verdict for it.
+///
+/// The conjunction is pinned by a truth table on [`wsl_wave_through`]. The tests
+/// that drive [`kfd_readable_with`] use literal booleans, which says nothing
+/// about how this value is produced: `&&` could become `||`, or
 /// `has_usable_amd_gpu()` could be dropped entirely, and every one of them
-/// would stay green on a GPU-less lane. The GPU probe is taken unevaluated so
-/// the short-circuit survives the extraction: on bare metal `is_wsl` is false
-/// and `has_usable_amd_gpu` must not run at all. Both conjuncts are
-/// load-bearing in
+/// would stay green on a GPU-less lane. Both conjuncts are load-bearing in
 /// opposite directions: without `is_wsl_host` a bare-metal host with a GPU
-/// would skip the device check the gate exists for, and without
+/// would skip the device check the gate exists for (`has_usable_amd_gpu` is
+/// deliberately fail-open on a platform it cannot probe), and without
 /// `has_usable_amd_gpu` an unready WSL host would be waved through to an
 /// `amd-smi` that cannot work.
-#[cfg(target_os = "linux")]
+#[must_use]
+pub fn wsl_gpu_reachable() -> bool {
+    // The probe is passed as a function, not called: evaluating it ahead of the
+    // `&&` would run `has_usable_amd_gpu` on every host rather than on WSL only.
+    wsl_wave_through(is_wsl_host(), has_usable_amd_gpu)
+}
+
+/// [`wsl_gpu_reachable`]'s condition with its inputs injected, so the truth
+/// table can be pinned on a host that is not WSL.
+///
+/// The GPU probe is taken unevaluated so the short-circuit survives the
+/// extraction: on bare metal `is_wsl` is false and `has_usable_gpu` must not
+/// run at all.
 fn wsl_wave_through(is_wsl: bool, has_usable_gpu: impl FnOnce() -> bool) -> bool {
     is_wsl && has_usable_gpu()
+}
+
+/// Whether `amd-smi` may be launched on this host: the one statement of the
+/// `/dev/kfd` pre-flight rule (EAI-8457), for a launch site that cannot go
+/// through [`amd_smi_json`].
+///
+/// `rocm-dash-collectors` gates the dashboard's GPU metrics on it, and
+/// [`amd_smi_json`] (`serve`, `rocmd` and the other synchronous callers) runs
+/// the same [`kfd_readable`] check on the same device before it spawns, so every
+/// surface agrees about the same host. The rule is the one on [`kfd_readable`],
+/// read against the device [`preflight_kfd_device`] names: the real node must
+/// open, so must its host-root view, and a WSL host with a reachable GPU passes
+/// without either. Nothing is passed in on purpose: a verdict a caller could
+/// supply is a verdict a caller could get wrong.
+///
+/// **Blocking.** The device open is bounded by [`KFD_OPEN_TIMEOUT`] (2s on
+/// Linux) per probe, so an async caller runs this on the blocking pool, as the
+/// dashboard collector does. Off Linux it returns `true` without probing, for
+/// the reason [`kfd_readable`] gives.
+#[must_use]
+pub fn amd_smi_preflight_passes() -> bool {
+    kfd_readable(&preflight_kfd_device())
 }
 
 /// [`kfd_readable`] with its two non-syscall inputs injected, so the
 /// wave-through and the simulated-root routing can both be pinned from a test
 /// on an ordinary Linux host rather than only on WSL or under an E2E root.
 ///
-/// `wsl_gpu_reachable` may only ever be the WSL conjunction described on
+/// `wsl_reachable` may only ever be the WSL conjunction described on
 /// [`kfd_readable`]; it substitutes for the device open entirely, so widening it
 /// to any fail-open verdict would disable the gate on bare metal.
 #[cfg(target_os = "linux")]
-fn kfd_readable_with(wsl_gpu_reachable: bool, real_device: &Path, host_device: &Path) -> bool {
-    wsl_gpu_reachable
+fn kfd_readable_with(wsl_reachable: bool, real_device: &Path, host_device: &Path) -> bool {
+    wsl_reachable
         || (device_readable(real_device)
             && (host_device == real_device || device_readable(host_device)))
 }
@@ -439,42 +470,6 @@ fn device_readable_within_budget(
     // Both error arms — timeout and a probe thread that died without sending —
     // mean "no readable answer", which the gate must read as not readable.
     receiver.recv_timeout(timeout).unwrap_or(false)
-}
-
-/// A read probe of `device` that cannot park the caller.
-///
-/// The same bounded open this module uses for its own `/dev/kfd` pre-flight,
-/// exposed for `rocm-dash-collectors`, which gates the dashboard's GPU-metrics
-/// `amd-smi` launch on the same device. Shared rather than restated there so
-/// the bound, the budget and the reasoning on `device_readable_within_budget`
-/// stay in one place; a second copy would be free to drift from all three.
-///
-/// Off Linux this is a direct open, matching [`kfd_readable`]'s wave-through:
-/// there is no `/dev/kfd` to wedge, and the bound would buy nothing.
-#[cfg(target_os = "linux")]
-pub fn device_readable_bounded(device: &Path) -> bool {
-    device_readable(device)
-}
-
-/// Off-Linux counterpart of [`device_readable_bounded`]: a direct open, with no
-/// bound and no wave-through.
-///
-/// It does **not** mirror [`kfd_readable`]'s off-Linux wave-through, and an
-/// earlier revision that made it do so was wrong. The two answer different
-/// questions. `kfd_readable` gates *this crate's* `amd-smi` launch, which off
-/// Linux has no `/dev/kfd` to reason about, so waving through is right there.
-/// This function is the shared probe `rocm-dash-collectors` calls for its own
-/// pre-flight, and that pre-flight is expected to decline a missing device on
-/// every platform — `missing_kfd_and_no_reachability_fails_preflight` and
-/// `real_kfd_keeps_a_veto_over_the_host_root_view` assert exactly that, and a
-/// wave-through turns both green while removing the veto they exist to protect.
-///
-/// The bound is Linux-only because the hazard is: `/dev/kfd` is what can park a
-/// process in uninterruptible sleep. An ordinary file open elsewhere returns or
-/// errors.
-#[cfg(not(target_os = "linux"))]
-pub fn device_readable_bounded(device: &Path) -> bool {
-    std::fs::OpenOptions::new().read(true).open(device).is_ok()
 }
 
 /// Off-Linux counterpart of [`kfd_readable`]: see that function's docs for why
@@ -709,6 +704,9 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     fn the_kfd_preflight_waves_through_hosts_that_have_no_kfd() {
         assert!(kfd_readable(Path::new("/definitely/not/a/device/node")));
+        // The dashboard collector reads the same verdict through the public
+        // entry point, so a Windows host must not be declined there either.
+        assert!(amd_smi_preflight_passes());
     }
 
     /// WSL has no `/dev/kfd` either, but unlike Windows cannot be waved through
@@ -743,7 +741,6 @@ mod tests {
     /// `has_usable_amd_gpu()`, leaves it green on a GPU-less lane. Only the
     /// `(true, false)` and `(false, true)` rows here fail for those mutations.
     #[test]
-    #[cfg(target_os = "linux")]
     fn the_wsl_wave_through_needs_both_a_wsl_host_and_a_reachable_gpu() {
         assert!(
             wsl_wave_through(true, || true),
@@ -1061,6 +1058,14 @@ mod tests {
         };
 
         let gate_allows = kfd_readable(Path::new(KFD_DEVICE));
+        // The dashboard collector gates on this function rather than on
+        // `amd_smi_json`, so it has to agree with the gate on the same device.
+        assert_eq!(
+            amd_smi_preflight_passes(),
+            gate_allows,
+            "the public pre-flight must be the gate on {KFD_DEVICE}: a constant or a different \
+             device here changes what the dashboard collector launches"
+        );
 
         // A deliberately bogus subcommand: if the gate allows the launch this
         // still fails, but with a *launch* error rather than a decline, and it
@@ -1115,6 +1120,22 @@ mod tests {
                 preflight_kfd_device(),
                 absent,
                 "an e2e-test-hooks build must honour the seam"
+            );
+
+            // A WSL host with a reachable GPU is waved through whatever the
+            // device is, so the declined branch cannot be reached there.
+            if wsl_gpu_reachable() {
+                skip_notice(
+                    "this is a WSL host with a reachable GPU, which the KFD gate waves through \
+                     by design",
+                );
+                return;
+            }
+
+            assert!(
+                !amd_smi_preflight_passes(),
+                "the public pre-flight must read the seam too, or the dashboard collector \
+                 gates on a different device than `amd_smi_json` does"
             );
 
             let error = amd_smi_json(&["--rocm-cli-gate-probe"], Duration::from_secs(5))

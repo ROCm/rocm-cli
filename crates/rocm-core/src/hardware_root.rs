@@ -28,23 +28,19 @@
 //! run against the real machine. Process liveness under `/proc/<pid>` and
 //! `/dev/shm` sizing are about this process's environment, not the hardware.
 //!
-//! Routed, but with the real device keeping a veto: the two `amd-smi`
-//! pre-flights. Each decides whether a real `amd-smi` process may start, so
-//! each requires `host_path("/dev/kfd")` *and* the real `/dev/kfd` to be
-//! readable. A simulated root can hide the GPU from them, but cannot start
-//! `amd-smi` on a machine without one. They are:
+//! Routed, but with the real device keeping a veto: the `amd-smi` pre-flight,
+//! [`crate::amd_smi_preflight_passes`]. It decides whether a real `amd-smi`
+//! process may start, so it requires `host_path("/dev/kfd")` *and* the real
+//! `/dev/kfd` to be readable. A simulated root can hide the GPU from it, but
+//! cannot start `amd-smi` on a machine without one. There are two launch
+//! routes and both run that one rule: the `rocm dash` collector in
+//! `rocm-dash-collectors` (which depends on this crate, EAI-8457, so as to call
+//! the function rather than restate it) calls it directly, and
+//! `crate::amd_smi_json` (`serve`, `rocmd`) runs the same `kfd_readable` check
+//! on the same device before it spawns.
 //!
-//! - the `rocm dash` collector's, where `apps/rocm/src/dash.rs` passes the
-//!   re-rooted path down to the dash daemon. `rocm-dash-collectors` depends on
-//!   this crate (EAI-8457) and shares [`crate::device_readable_bounded`], but it
-//!   is *handed* the re-rooted path rather than calling [`host_path`] itself: the
-//!   path has to come from the same resolution `apps/rocm` used for its own
-//!   probes;
-//! - the synchronous one behind `crate::amd_smi_json`, which calls
-//!   [`host_path`] itself.
-//!
-//! The WSL reachability verdict still substitutes for the whole device check in
-//! both, so the veto does not cover it.
+//! The WSL reachability verdict still substitutes for the whole device check,
+//! so the veto does not cover it.
 //!
 //! In a normal build [`host_path`] is the identity: the path is returned as
 //! written and the probes read the real host. A build compiled with the
