@@ -1518,7 +1518,9 @@ async fn venv_is_home(world: &mut E2eWorld) {
 async fn dashboard_uninstall(world: &mut E2eWorld) {
     // The same entry point the dashboard and the assistant use for an approved
     // `rocm_command`: it starts a `rocm` child with the folders pinned.
-    let arguments = r#"{"args":[cmd::UNINSTALL,"--keep-binaries","--keep-cache"]}"#;
+    let arguments =
+        serde_json::json!({ "args": [cmd::UNINSTALL, "--keep-binaries", "--keep-cache"] })
+            .to_string();
     run_command_in(
         world,
         &[
@@ -1526,7 +1528,7 @@ async fn dashboard_uninstall(world: &mut E2eWorld) {
             "rocm_command",
             "--allow-mutation",
             "--arguments-json",
-            arguments,
+            &arguments,
         ],
         None,
     );
