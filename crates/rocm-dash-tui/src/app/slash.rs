@@ -70,8 +70,7 @@ impl AppState {
                     Some(crate::ui::config_manager::ConfigManagerState::default());
             }
             "logs" => {
-                self.close_overlays();
-                self.logs_view = Some(crate::ui::logs_view::LogsViewState::default());
+                crate::app::actions::apply_action(self, crate::app::KeyAction::OpenLogs);
             }
             // --- Group B: read-only executor-backed (no overlay; off-thread) ---
             "model" => {

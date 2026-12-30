@@ -17,6 +17,7 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, Padding, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
@@ -136,22 +137,32 @@ fn stamp_title(f: &mut Frame, area: Rect, title: &str, border: Color, bg: Color,
     if !title_fits(area.width, title) {
         return; // empty, or not enough room — leave the plain rounded top edge
     }
-    let label_w = title.chars().count() as u16;
-    // corner(x0) + at least one dash, then the left bracket.
-    let lb = area.x + 2;
-    let rb = lb + 1 + label_w; // right bracket column
-    let y0 = area.y;
-    let bracket = Style::default().fg(border).bg(bg);
     let text = Style::default()
         .fg(text_fg)
         .bg(bg)
         .add_modifier(Modifier::BOLD);
+    stamp_notch(
+        f,
+        area.x + 2,
+        area.y,
+        &Line::styled(title, text),
+        area.width - 5,
+        border,
+    );
+}
 
-    // Brackets hug the label directly (no inner spaces); their own downward arc
-    // is the whole notch — a short half-cell turn, not a full descender.
-    put(f, lb, y0, "╮", bracket);
-    put(f, lb + 1, y0, title, text);
-    put(f, rb, y0, "╭", bracket);
+fn stamp_notch(f: &mut Frame, x: u16, y: u16, label: &Line<'_>, width: u16, border: Color) -> Rect {
+    if width == 0 {
+        return Rect::default();
+    }
+    let (end, _) = f.buffer_mut().set_line(x + 1, y, label, width);
+    if end == x + 1 {
+        return Rect::default();
+    }
+    let bracket = Style::default().fg(border);
+    put(f, x, y, "╮", bracket);
+    put(f, end, y, "╭", bracket);
+    Rect::new(x + 1, y, end - x - 1, 1)
 }
 
 /// Core box renderer shared by [`bento`] and [`popup`].
@@ -214,6 +225,43 @@ pub fn bento(
     theme: &Theme,
 ) -> Rect {
     render_box(f, area, title, role, focused, theme, false)
+}
+
+/// Focusable bento with a styled title and an optional right-aligned action.
+pub fn focus_bento(
+    f: &mut Frame,
+    area: Rect,
+    title: Line<'_>,
+    action: Option<Span<'_>>,
+    focused: bool,
+    theme: &Theme,
+) -> (Rect, Option<Rect>) {
+    let role = if focused {
+        BoxRole::Primary
+    } else {
+        BoxRole::Neutral
+    };
+    let inner = bento(f, area, None, role, focused, theme);
+    if area.height == 0 || area.width < 6 {
+        return (inner, None);
+    }
+    let border = border_color(role, focused, theme);
+    let action = action.and_then(|action| {
+        let width = u16::try_from(action.width()).ok()?;
+        // Leave room for the title, its brackets, and the space between notches.
+        (area.width >= width.saturating_add(14)).then_some((action, width))
+    });
+    let (title_end, action_hit) = action.map_or_else(
+        || (area.right() - 2, None),
+        |(action, width)| {
+            let x = area.right() - width - 3;
+            let hit = stamp_notch(f, x, area.y, &Line::from(action), width, border);
+            (x - 1, Some(hit))
+        },
+    );
+    let x = area.x + 2;
+    stamp_notch(f, x, area.y, &title, title_end - x - 1, border);
+    (inner, action_hit)
 }
 
 /// Compact rounded frame for centered popups / manager overlays.

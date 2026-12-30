@@ -47,7 +47,7 @@ pub fn draw_right_dock(f: &mut Frame, area: Rect, state: &AppState, theme: &Them
         ActiveTab::Observe | ActiveTab::Rocm | ActiveTab::Serving => {
             logs_dock(f, area, state, theme);
         }
-        ActiveTab::Home | ActiveTab::Chat => context_rail(f, area, state, theme),
+        ActiveTab::Home | ActiveTab::Chat | ActiveTab::Logs => context_rail(f, area, state, theme),
     }
 }
 

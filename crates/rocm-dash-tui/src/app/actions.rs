@@ -49,7 +49,7 @@ pub(crate) fn run_approved(
 }
 
 /// Wrap a list cursor by `delta`, cycling within `0..len`. `len == 0` → 0.
-const fn wrap_cursor(cur: usize, delta: isize, len: usize) -> usize {
+pub(crate) const fn wrap_cursor(cur: usize, delta: isize, len: usize) -> usize {
     if len == 0 {
         return 0;
     }
@@ -135,6 +135,11 @@ pub(crate) fn apply_action(state: &mut AppState, action: KeyAction) -> bool {
             }
         }
         KeyAction::PaneActivate => {
+            if state.active_tab == ActiveTab::Serving
+                && state.pane_verb_action() == KeyAction::OpenLogs
+            {
+                return apply_action(state, KeyAction::OpenLogs);
+            }
             if matches!(state.active_tab, ActiveTab::Rocm | ActiveTab::Serving) {
                 match state.pane_focus {
                     // From the Actions list, Enter steps INTO the Details pane.
@@ -242,8 +247,12 @@ pub(crate) fn apply_action(state: &mut AppState, action: KeyAction) -> bool {
                 Some(crate::ui::install_manager::InstallManagerState::default());
         }
         KeyAction::OpenLogs => {
+            let from_serving = state.active_tab == ActiveTab::Serving;
             state.close_overlays();
-            state.logs_view = Some(crate::ui::logs_view::LogsViewState::default());
+            state.enter_tab(ActiveTab::Logs);
+            if from_serving && let Some(logs) = &mut state.logs_view {
+                logs.prefer_service();
+            }
         }
         KeyAction::OpenRuntimes => {
             state.close_overlays();
@@ -536,7 +545,7 @@ pub(crate) fn handle_key(
     }
     // Chat tab key handling, placed BEFORE the global hotkey match so focused
     // text entry and the consent prompt absorb keys (the short-circuit that
-    // stops `q`, `1`–`5`, etc. from firing while typing / deciding consent).
+    // stops `q`, `1`–`6`, etc. from firing while typing / deciding consent).
     if current == ActiveTab::Chat && *modal == Modal::None {
         // A detected-endpoint offer (gate-only) absorbs its decision keys before
         // the normal consent prompt: y use now, n/Esc dismiss. ([s] use & save
@@ -720,7 +729,7 @@ pub(crate) fn handle_key(
                 KeyAction::SwitchTab(current.next())
             }
         }
-        KeyCode::Char(c @ '1'..='5') => match ActiveTab::from_digit(c) {
+        KeyCode::Char(c @ '1'..='6') => match ActiveTab::from_digit(c) {
             Some(t) => KeyAction::SwitchTab(t),
             None => KeyAction::Nothing,
         },
@@ -1148,7 +1157,7 @@ mod tests {
 
     #[test]
     fn tab_cycles_forward_and_wraps() {
-        // 5-tab IA: Home → ROCm → Serving → Observe → Chat → Home.
+        // Home → ROCm → Serving → Observe → Chat → Logs → Home.
         assert_eq!(
             hk(KeyCode::Tab, ActiveTab::Home),
             KeyAction::SwitchTab(ActiveTab::Rocm)
@@ -1161,9 +1170,12 @@ mod tests {
             hk(KeyCode::Tab, ActiveTab::Observe),
             KeyAction::SwitchTab(ActiveTab::Chat)
         );
-        // Chat wraps back to Home.
         assert_eq!(
             hk(KeyCode::Tab, ActiveTab::Chat),
+            KeyAction::SwitchTab(ActiveTab::Logs)
+        );
+        assert_eq!(
+            hk(KeyCode::Tab, ActiveTab::Logs),
             KeyAction::SwitchTab(ActiveTab::Home)
         );
     }
@@ -1309,15 +1321,13 @@ mod tests {
 
     #[test]
     fn back_tab_and_shift_tab_both_cycle_backward() {
-        // prev(Observe) = Serving in the 5-tab IA.
         assert_eq!(
             hk(KeyCode::BackTab, ActiveTab::Observe),
             KeyAction::SwitchTab(ActiveTab::Serving)
         );
-        // Home's previous tab is Chat (the last tab).
         assert_eq!(
             hk(KeyCode::BackTab, ActiveTab::Home),
-            KeyAction::SwitchTab(ActiveTab::Chat)
+            KeyAction::SwitchTab(ActiveTab::Logs)
         );
         let shift_tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT);
         assert_eq!(
@@ -1333,7 +1343,7 @@ mod tests {
 
     #[test]
     fn number_keys_jump_to_tab() {
-        // 5-tab: '1'→Home, '2'→ROCm, '3'→Serving, '4'→Observe, '5'→Chat.
+        // Dashboard shortcuts are stable when a tab is added.
         assert_eq!(
             hk(KeyCode::Char('1'), ActiveTab::Home),
             KeyAction::SwitchTab(ActiveTab::Home)
@@ -1350,12 +1360,14 @@ mod tests {
             hk(KeyCode::Char('4'), ActiveTab::Home),
             KeyAction::SwitchTab(ActiveTab::Observe)
         );
-        // `5` reaches the Chat tab (digit guard widened to '1'..='5').
         assert_eq!(
             hk(KeyCode::Char('5'), ActiveTab::Home),
             KeyAction::SwitchTab(ActiveTab::Chat)
         );
-        assert_eq!(hk(KeyCode::Char('6'), ActiveTab::Home), KeyAction::Nothing);
+        assert_eq!(
+            hk(KeyCode::Char('6'), ActiveTab::Home),
+            KeyAction::SwitchTab(ActiveTab::Logs)
+        );
     }
 
     #[test]
@@ -1654,14 +1666,13 @@ mod tests {
 
     #[test]
     fn tab_bar_hit_matches_per_chip_extents() {
-        // 5-tab layout: Home 0..10, ROCm 11..21, Serving 22..35, Observe 36..49,
-        // Chat 50..60.
         let bar = Rect::new(0, 0, 80, 1);
         assert_eq!(tab_bar_hit(bar, 5, 0), Some(ActiveTab::Home));
         assert_eq!(tab_bar_hit(bar, 15, 0), Some(ActiveTab::Rocm));
         assert_eq!(tab_bar_hit(bar, 28, 0), Some(ActiveTab::Serving));
         assert_eq!(tab_bar_hit(bar, 42, 0), Some(ActiveTab::Observe));
         assert_eq!(tab_bar_hit(bar, 55, 0), Some(ActiveTab::Chat));
+        assert_eq!(tab_bar_hit(bar, 65, 0), Some(ActiveTab::Logs));
         // Separator gap between Home (ends 10 excl.) and ROCm (starts 11).
         assert_eq!(tab_bar_hit(bar, 10, 0), None);
         // Wrong row.

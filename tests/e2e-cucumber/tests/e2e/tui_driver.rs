@@ -195,12 +195,23 @@ impl TermSignal {
 /// `dash_steps`'s `Then` step for the prompt so the two can't drift apart.
 pub(crate) const QUIT_CONFIRM_MARKER: &str = "quit anyway";
 
+#[derive(Default)]
+struct TerminalCallbacks {
+    clipboard: Vec<u8>,
+}
+
+impl vt100::Callbacks for TerminalCallbacks {
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _: &[u8], data: &[u8]) {
+        self.clipboard = data.to_vec();
+    }
+}
+
 /// A running `rocm` TUI attached to a pseudo-terminal.
 pub struct TuiSession {
     child: Box<dyn Child + Send + Sync>,
     writer: Box<dyn Write + Send>,
     /// The emulated screen, updated continuously by the reader thread.
-    parser: Arc<Mutex<vt100::Parser>>,
+    parser: Arc<Mutex<vt100::Parser<TerminalCallbacks>>>,
     reader_stop: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
     /// Published by the reader thread if `vt100::Parser::process` panics. Keeps
@@ -407,10 +418,11 @@ impl TuiSession {
             .take_writer()
             .map_err(|e| reap_orphan(format!("failed to take pty writer: {e}")))?;
 
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(
+        let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
             VT_ROWS,
             VT_COLS,
             VT_SCROLLBACK,
+            TerminalCallbacks::default(),
         )));
         let reader_stop = Arc::new(AtomicBool::new(false));
         let reader_failure = Arc::new(ReaderFailure::default());
@@ -448,6 +460,17 @@ impl TuiSession {
     /// exactly what a user sees — color/attribute independent.
     pub fn screen_text(&self) -> String {
         self.screen_snapshot().0
+    }
+
+    pub fn copied_text(&self) -> Vec<u8> {
+        use base64::Engine as _;
+        let parser = self
+            .parser
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        base64::engine::general_purpose::STANDARD
+            .decode(&parser.callbacks().clipboard)
+            .expect("valid OSC 52 clipboard payload")
     }
 
     /// Everything the child has painted that the emulator still holds: the
@@ -991,6 +1014,17 @@ impl TuiSession {
         mut is_ready: impl FnMut(&str) -> bool,
         timeout: Duration,
     ) -> Result<(), String> {
+        self.wait_for_terminal_where(describe, |tui| is_ready(&tui.screen_text()), timeout)
+            .await
+    }
+
+    /// Like `wait_for_screen_where`, with access to styled terminal cells.
+    pub async fn wait_for_terminal_where(
+        &mut self,
+        describe: &str,
+        mut is_ready: impl FnMut(&Self) -> bool,
+        timeout: Duration,
+    ) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(panic_message) = self.take_reader_panic() {
@@ -1007,7 +1041,7 @@ impl TuiSession {
                     self.framed_screen()
                 ));
             }
-            if is_ready(&self.screen_text()) {
+            if is_ready(self) {
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -1660,7 +1694,7 @@ impl Drop for TuiSession {
 /// update again.
 fn spawn_reader(
     mut reader: Box<dyn Read + Send>,
-    parser: Arc<Mutex<vt100::Parser>>,
+    parser: Arc<Mutex<vt100::Parser<TerminalCallbacks>>>,
     stop: Arc<AtomicBool>,
     reader_failure: Arc<ReaderFailure>,
 ) -> JoinHandle<()> {

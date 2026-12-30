@@ -19,6 +19,8 @@ use rocm_dash_core::state::{JobState, JobStatus, SideEffect, State, StateEvent};
 
 use crate::app::{ScrollTarget, ScrollbarHandle, TailViewport};
 use crate::ui::exec::display_args;
+use crate::ui::log_lines::{LogLineSelection, styled_line};
+use crate::ui::log_search::LogSearch;
 use crate::ui::panel::{centered_rect, draw_popup_frame};
 use crate::ui::theme::{Theme, readable_text_on};
 use crate::ui::widgets::shortcut_key;
@@ -43,16 +45,10 @@ pub enum ConsoleOutcome {
     Unhandled,
 }
 
-/// What an overlay does with a [`ConsoleOutcome::Closed`] on a running job.
-///
-/// This is the one thing that is NOT uniform across the managers, named here
-/// so the hints can say which applies.
-///
-/// `on_console_key` itself is uniform: `q` and Esc never get swallowed. This
-/// only records what the owner does next, and it only drives wording — the
-/// console footer hint below and the dashboard footer's Esc chip.
+/// Owner-specific hints and presentation for the shared console. Logs has an
+/// inline header and a selectable body, while job managers use the popup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConsoleExit {
+pub enum ConsoleExit<'a> {
     /// Leaving is immediate and the job keeps running in the background. Every
     /// manager except the one below.
     Immediate,
@@ -60,6 +56,18 @@ pub enum ConsoleExit {
     /// launch that is still starting can hide a near-immediate failure. Only
     /// `ui::serve_wizard`'s running launch console does this.
     Confirmed,
+    /// Return to the Logs source list.
+    LogViewer,
+    /// Service logs have their own header.
+    ServiceLogViewer {
+        selection: LogLineSelection,
+        search: &'a LogSearch,
+    },
+    /// Activity has its own header and search keys.
+    ActivityViewer {
+        clear_search: bool,
+        selection: LogLineSelection,
+    },
 }
 
 /// Whether Esc on `job` leaves the console entirely (a
@@ -206,6 +214,7 @@ pub struct ConsoleFrame {
     /// happens to equal the stored offset reads as "at the tail" and resumes
     /// a reader's deliberately paused console.
     pub measured: bool,
+    pub viewport_rows: usize,
     /// The vertical offset actually rendered at — the incoming one, or the tail
     /// if the console was following.
     pub scroll: u16,
@@ -228,16 +237,26 @@ pub fn draw_job_console(
     job: &JobState,
     scroll: ConsoleScroll,
     tick_count: u64,
-    exit: ConsoleExit,
+    exit: ConsoleExit<'_>,
     theme: &Theme,
 ) -> ConsoleFrame {
-    let popup = centered_rect(90, 84, 140, 40, area);
-    let title = format!("{} {}", job.cmd, display_args(&job.args));
-    let inner = draw_popup_frame(f, popup, title.trim(), theme);
+    let inner = if matches!(
+        exit,
+        ConsoleExit::LogViewer
+            | ConsoleExit::ServiceLogViewer { .. }
+            | ConsoleExit::ActivityViewer { .. }
+    ) {
+        area
+    } else {
+        let popup = centered_rect(90, 84, 140, 40, area);
+        let title = format!("{} {}", job.cmd, display_args(&job.args));
+        draw_popup_frame(f, popup, title.trim(), theme)
+    };
     if inner.height == 0 {
         return ConsoleFrame {
             handles: Vec::new(),
             measured: false,
+            viewport_rows: 0,
             scroll: scroll.vertical,
             max_scroll: scroll.vertical,
             follow: scroll.follow,
@@ -247,7 +266,10 @@ pub fn draw_job_console(
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),
+            Constraint::Length(u16::from(!matches!(
+                exit,
+                ConsoleExit::ServiceLogViewer { .. } | ConsoleExit::ActivityViewer { .. }
+            ))),
             Constraint::Min(1),
             Constraint::Length(1),
         ])
@@ -318,17 +340,37 @@ pub fn draw_job_console(
 
     // Body: streamed output lines, with a scrollbar when the ring overflows the
     // viewport so the user can see there's more above/below.
+    let selection = match exit {
+        ConsoleExit::ServiceLogViewer { selection, .. }
+        | ConsoleExit::ActivityViewer { selection, .. } => Some(selection),
+        _ => None,
+    };
+    let search = match exit {
+        ConsoleExit::ServiceLogViewer { search, .. } => Some(search),
+        _ => None,
+    };
+    let mut selected = None;
+    let mut content_w = 0;
     let lines: Vec<Line> = job
         .output
         .iter()
-        .map(|l| Line::from(Span::styled(l.clone(), Style::default().fg(theme.fg))))
+        .enumerate()
+        .filter(|(_, line)| search.is_none_or(|search| search.matches(line)))
+        .enumerate()
+        .map(|(row, (index, line))| {
+            content_w = content_w.max(line.chars().count());
+            let highlighted = selection.is_some_and(|selection| selection.index == Some(index));
+            if highlighted {
+                selected = Some(row);
+            }
+            if selection.is_some() {
+                styled_line(line, highlighted, theme)
+            } else {
+                Line::styled(line, Style::default().fg(theme.fg))
+            }
+        })
         .collect();
-    let content_w = job
-        .output
-        .iter()
-        .map(|l| l.chars().count())
-        .max()
-        .unwrap_or(0);
+    let line_count = lines.len();
     // Resolve the vertical offset against the body we are about to render
     // into, before anything is drawn with it: a following console renders at
     // the tail, and every consumer below — the scrollbar thumb, the paragraph,
@@ -336,12 +378,16 @@ pub fn draw_job_console(
     // bar and the text disagree about where the view is. Lines are not wrapped
     // here (the console pans horizontally instead), so one output line is one
     // row.
-    let view = TailViewport::measure(
-        job.output.len(),
-        body_rows(rows[1], job.output.len(), content_w) as usize,
-        scroll.vertical,
-        scroll.follow,
-    );
+    let viewport_rows = usize::from(body_rows(rows[1], line_count, content_w));
+    let mut view = TailViewport::measure(line_count, viewport_rows, scroll.vertical, scroll.follow);
+    if let Some(index) = selected
+        && viewport_rows > 0
+    {
+        let earliest = index.saturating_sub(viewport_rows - 1);
+        let offset = usize::from(view.scroll).clamp(earliest, index);
+        view.scroll = (offset as u16).min(view.max_scroll);
+        view.follow = false;
+    }
     let vbody = crate::ui::panel::vertical_scrollbar(
         f,
         rows[1],
@@ -358,10 +404,12 @@ pub fn draw_job_console(
         scroll.horizontal as usize,
         theme,
     );
-    f.render_widget(
-        Paragraph::new(lines).scroll((view.scroll, scroll.horizontal)),
-        body,
-    );
+    let body_text = if lines.is_empty() && search.is_some_and(LogSearch::active) {
+        Paragraph::new("No matching lines").style(Style::default().fg(theme.muted))
+    } else {
+        Paragraph::new(lines).scroll((view.scroll, scroll.horizontal))
+    };
+    f.render_widget(body_text, body);
 
     // Report the drawn bars so the caller can hit-test mouse clicks/drags.
     let handles = [
@@ -391,6 +439,24 @@ pub fn draw_job_console(
     // a confirmation would describe behaviour the key no longer has.
     let running = matches!(job.status, JobStatus::Running);
     let exit_hint = match (running, exit) {
+        (_, ConsoleExit::LogViewer) => "Esc sources",
+        (_, ConsoleExit::ServiceLogViewer { search, .. }) if search.escape_clears() => {
+            "/ search · Esc clear search"
+        }
+        (_, ConsoleExit::ServiceLogViewer { .. }) => "/ search · Esc sources",
+        (
+            _,
+            ConsoleExit::ActivityViewer {
+                clear_search: true, ..
+            },
+        ) => "/ search · Esc clear search",
+        (
+            _,
+            ConsoleExit::ActivityViewer {
+                clear_search: false,
+                ..
+            },
+        ) => "/ search · Esc sources",
         (true, ConsoleExit::Immediate) => "Esc close (keeps running)",
         (true, ConsoleExit::Confirmed) => "Esc leave (asks first)",
         (false, _) => "Enter/Esc dismiss",
@@ -408,7 +474,28 @@ pub fn draw_job_console(
     // the exit prose — losing the only on-screen way to stop a running job is
     // the worst thing the truncation can take — and the scroll hint, which a
     // reader who has already scrolled has demonstrably found, comes last.
-    let hints = if running && !view.follow {
+    let hints = if let Some(selection) = selection {
+        if selection.index.is_some() && running {
+            format!("{} · Ctrl+C cancel", selection.hints())
+        } else if selection.index.is_some() {
+            selection.hints().to_owned()
+        } else if running && !view.follow {
+            format!(
+                "{exit_hint} · {} · End to follow · Ctrl+C cancel",
+                selection.hints()
+            )
+        } else if running {
+            format!(
+                "{exit_hint} · {} · Ctrl+C cancel · wheel / PgUp·PgDn scroll",
+                selection.hints()
+            )
+        } else {
+            format!(
+                "{exit_hint} · {} · wheel / PgUp·PgDn scroll",
+                selection.hints()
+            )
+        }
+    } else if running && !view.follow {
         format!("paused · Ctrl+C cancel · End to follow · {exit_hint} · wheel / PgUp·PgDn scroll")
     } else if running {
         format!("Ctrl+C cancel · {exit_hint} · wheel / PgUp·PgDn scroll")
@@ -426,6 +513,7 @@ pub fn draw_job_console(
     ConsoleFrame {
         handles: handles.into_iter().flatten().collect(),
         measured: true,
+        viewport_rows: view.viewport_rows,
         scroll: view.scroll,
         max_scroll: view.max_scroll,
         follow: view.follow,

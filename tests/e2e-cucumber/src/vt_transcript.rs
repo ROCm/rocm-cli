@@ -25,7 +25,7 @@
 /// retained line exactly once, oldest first — which is why this is a row-0 walk
 /// and not a sequence of whole-window reads.
 #[must_use]
-pub fn transcript_of(parser: &mut vt100::Parser) -> String {
+pub fn transcript_of(parser: &mut vt100::Parser<impl vt100::Callbacks>) -> String {
     let (_, cols) = parser.screen().size();
     let cols = cols.get();
     let retained = parser.screen().scrollback_len();

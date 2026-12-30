@@ -81,6 +81,7 @@ url = "2"
 vt100 = "0.18"
 
 [dev-dependencies]
+base64.workspace = true
 # `ENGINE_PROTOCOL_VERSION`, so the engine protocol scenarios name this
 # release's version from the constant the binaries stamp rather than a copy of
 # it. A dev edge, which `xtask check-crate-edges` exempts.

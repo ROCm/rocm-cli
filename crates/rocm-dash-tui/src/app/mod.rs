@@ -26,6 +26,7 @@ mod chat_runtime;
 mod chat_state;
 mod event_loop;
 mod focus;
+mod log_clipboard;
 mod overlays;
 mod quit_confirm;
 mod scroll;
@@ -44,6 +45,7 @@ mod update_check;
 // because it was reachable there pre-split (see the removed
 // `NO_CHAT_BACKEND_MSG` re-export this rule cost).
 pub(crate) use actions::request_quit;
+pub(crate) use actions::wrap_cursor;
 pub use actions::{KeyAction, handle_mouse, tab_bar_hit};
 pub use event_loop::run;
 pub(crate) use scroll::TailViewport;
@@ -596,9 +598,22 @@ impl AppState {
     /// Against that, a changed-tab condition would sit on the one gateway every
     /// arrival takes, including the tab the dashboard opens on.
     pub(crate) fn enter_tab(&mut self, tab: ActiveTab) {
+        if self.active_tab == ActiveTab::Logs && tab != ActiveTab::Logs {
+            self.close_logs_view();
+        }
         self.active_tab = tab;
+        if tab == ActiveTab::Logs {
+            self.ensure_logs_view();
+        }
         if tab == ActiveTab::Chat {
             self.on_chat_tab_entered();
+        }
+    }
+
+    pub(crate) fn ensure_logs_view(&mut self) {
+        if self.logs_view.is_none() {
+            let instances = self.instances.values().filter(|_| !self.simulated);
+            self.logs_view = Some(crate::ui::logs_view::LogsViewState::with_sources(instances));
         }
     }
 

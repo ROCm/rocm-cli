@@ -75,7 +75,7 @@ pub(super) fn draw_footer(
             (!hotkeys_owned_elsewhere).then_some(KeyAction::SwitchTab(state.active_tab.next())),
         ),
         Seg::Sep(" next  "),
-        Seg::Key("1–5", None),
+        Seg::Key("1–6", None),
         Seg::Sep(" jump  "),
     ];
     // Exactly one Esc chip is shown at all times, and it must match what Esc
@@ -94,6 +94,13 @@ pub(super) fn draw_footer(
     if state.blocks_body_absolutely() {
         segs.push(Seg::Key("Esc", None));
         segs.push(Seg::Sep(" cancel  "));
+    } else if state
+        .logs_view
+        .as_ref()
+        .is_some_and(crate::ui::logs_view::LogsViewState::info_open)
+    {
+        segs.push(Seg::Key("Esc", None));
+        segs.push(Seg::Sep(" close info  "));
     } else if state.has_open_overlay() && state.active_overlay_at_root() {
         segs.push(Seg::Key("Esc", None));
         segs.push(Seg::Sep(" back out  "));
@@ -145,6 +152,32 @@ pub(super) fn draw_footer(
     {
         segs.push(Seg::Key("Esc", Some(KeyAction::ChatDetectDismiss)));
         segs.push(Seg::Sep(" dismiss  "));
+    } else if state.active_tab == ActiveTab::Logs
+        && !modal_open
+        && state
+            .logs_view
+            .as_ref()
+            .is_some_and(|logs| logs.claims_tab_key(crossterm::event::KeyCode::Esc))
+    {
+        segs.push(Seg::Key("Esc", None));
+        let clear_search = state
+            .logs_view
+            .as_ref()
+            .is_some_and(crate::ui::logs_view::LogsViewState::escape_clears_search);
+        let clear_selection = state.logs_view.as_ref().is_some_and(|logs| {
+            logs.selection.index.is_some()
+                && logs
+                    .sources
+                    .as_ref()
+                    .is_some_and(|sources| !sources.focused)
+        });
+        segs.push(Seg::Sep(if clear_selection {
+            " clear selection  "
+        } else if clear_search {
+            " clear search  "
+        } else {
+            " sources  "
+        }));
     } else if state.active_tab == ActiveTab::Chat && state.chat_focused {
         segs.push(Seg::Key("Esc", Some(KeyAction::ChatBlur)));
         segs.push(Seg::Sep(" unfocus  "));
@@ -471,9 +504,10 @@ mod tests {
     /// the same width the same guarantees.
     const MIN_SUPPORTED_COLS: u16 = 80;
 
-    const EVERY_TAB: [ActiveTab; 5] = [
+    const EVERY_TAB: [ActiveTab; crate::ui::tabs::TAB_LABELS.len()] = [
         ActiveTab::Home,
         ActiveTab::Chat,
+        ActiveTab::Logs,
         ActiveTab::Observe,
         ActiveTab::Rocm,
         ActiveTab::Serving,

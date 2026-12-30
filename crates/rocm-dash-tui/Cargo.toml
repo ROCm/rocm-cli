@@ -22,7 +22,7 @@ rocm-dash-core = { path = "../rocm-dash-core" }
 # match Ratatui rendering so chat scroll bounds stay correct; `line_count` is
 # gated by Ratatui's unstable rendered-line-info feature.
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
-crossterm = { version = "0.29", features = ["event-stream"] }
+crossterm = { version = "0.29", features = ["event-stream", "osc52"] }
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }

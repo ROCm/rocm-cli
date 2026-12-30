@@ -5399,41 +5399,9 @@ async fn close_diagnose_screen(world: &mut E2eWorld) {
 /// console has replaced it — a marker that holds whether or not the job is
 /// still running, unlike the console's own footer, which rewords the moment
 /// `rocm logs` exits.
-const LOGS_SEARCH_FOOTER: &str = "type to search · Enter view · Esc close";
-
-/// The first thing `rocm logs` prints after its title. A dialog showing it is a
-/// dialog sitting at the start of the output; a dialog that followed its job to
-/// the newest line has scrolled it off the top.
-///
-/// Chosen over naming a planted log line because the tail of `rocm logs` is
-/// assembled from several sources whose order is the command's business, while
-/// this block is unconditionally first.
-const LOGS_OUTPUT_HEAD: &str = "File locations:";
-
-/// Pages of scrolling sent by the two scroll steps. A page is ten lines
-/// (`console_scroll_delta`), so this clears any `rocm logs` output the dialog
-/// can hold in either direction, and paging past either end is a no-op — so
-/// overshooting is safe and the steps need no assertion of their own.
+const LOGS_OUTPUT_HEAD: &str = "CLI  Activity 009";
+const LOGS_OUTPUT_TAIL: &str = "TUI  Activity 040 needle";
 const SCROLL_PAGES: usize = 15;
-
-/// Planted lines. `rocm logs` reads only the last twelve of any one command
-/// log and then pages the result, so most of these never reach the screen —
-/// the overflow the scenario needs comes from the command's own header block
-/// plus that page, not from this count. It is set well above twelve so the
-/// tail the dialog *does* show is unambiguously ours.
-const PLANTED_LOG_LINES: usize = 40;
-
-/// A line from the matching-lines block `rocm logs` prints last. On screen
-/// only once the output has arrived *and* the dialog is showing its end, which
-/// is what makes it a positive anchor rather than an absence that is also true
-/// of a console that has not printed anything yet.
-///
-/// Deliberately the entry's source prefix rather than the planted text after
-/// it: the console pans horizontally instead of wrapping, so at this width
-/// every entry is cut off long before its line number. The header block names
-/// the same file as `cli/e2e-dialog-scroll.log`, a different string, so this
-/// cannot match up there.
-const LOGS_OUTPUT_TAIL: &str = "command log e2e-dialog-scroll.log:";
 
 #[given("recorded command logs with more output than a dialog window can show")]
 async fn plant_logs_longer_than_a_dialog(world: &mut E2eWorld) {
@@ -5443,14 +5411,22 @@ async fn plant_logs_longer_than_a_dialog(world: &mut E2eWorld) {
         .isolated_root
         .as_ref()
         .expect("no isolated root for the planted logs");
-    let cli_logs = root.path().join("data").join("logs").join("cli");
-    std::fs::create_dir_all(&cli_logs).expect("failed to create the cli logs dir");
-    let mut body = String::new();
-    for i in 1..=PLANTED_LOG_LINES {
-        let _ = writeln!(body, "2026-01-01T00:00:00 planted dialog log line {i:03}");
+    let logs = root.path().join("data/logs");
+    for (source, first, last) in [("cli", 1, 20), ("tui", 21, 40)] {
+        let directory = logs.join(source);
+        std::fs::create_dir_all(&directory).expect("create fixture directory");
+        let mut body = String::new();
+        for i in first..=last {
+            let suffix = if i == 40 { " needle" } else { "" };
+            writeln!(body, "Activity {i:03}{suffix}").expect("fixture line");
+        }
+        let file_name = if source == "cli" {
+            "needle.log"
+        } else {
+            "e2e-activity.log"
+        };
+        std::fs::write(directory.join(file_name), body).expect("write logs fixture");
     }
-    std::fs::write(cli_logs.join("e2e-dialog-scroll.log"), body)
-        .expect("failed to write the planted log file");
 }
 
 #[when("the user shrinks the terminal so the dialog cannot show everything")]
@@ -5466,41 +5442,704 @@ async fn shrink_for_the_dialog(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("failed to shrink the terminal: {e}"));
 }
 
+fn managed_log_path(world: &E2eWorld) -> std::path::PathBuf {
+    world
+        .isolated_root
+        .as_ref()
+        .expect("isolated root")
+        .path()
+        .join("data/services/e2e-mock.log")
+}
+
+#[given("the managed model has a saved log line")]
+async fn seed_managed_log(world: &mut E2eWorld) {
+    std::fs::write(managed_log_path(world), "Service booted\n").expect("seed service log");
+}
+
+#[given("the managed model has enough log lines to scroll")]
+async fn seed_scrollable_managed_log(world: &mut E2eWorld) {
+    use std::fmt::Write as _;
+
+    let mut lines = String::new();
+    for n in 1..=100 {
+        writeln!(lines, "Older service line {n}").expect("write fixture line");
+    }
+    lines.push_str("Service booted\n");
+    std::fs::write(managed_log_path(world), lines).expect("seed scrollable service log");
+}
+
+fn send_logs_mouse(tui: &mut TuiSession, marker: &str, button: u8, release: bool) {
+    let screen = tui.screen_text();
+    let (row, column) = screen
+        .lines()
+        .enumerate()
+        .find_map(|(row, line)| {
+            line.find(marker)
+                .map(|byte| (row + 1, line[..byte].chars().count() + 1))
+        })
+        .unwrap_or_else(|| panic!("could not locate {marker:?} in the Logs view:\n{screen}"));
+    tui.send(&format!("\x1b[<{button};{column};{row}M"))
+        .expect("send SGR mouse event");
+    if release {
+        tui.send(&format!("\x1b[<{button};{column};{row}m"))
+            .expect("release mouse button");
+    }
+}
+
+#[when(expr = "the user clicks {string} in Logs")]
+async fn click_logs_label(world: &mut E2eWorld, marker: String) {
+    send_logs_mouse(session(world), &marker, 0, true);
+}
+
+#[when(expr = "the user scrolls up over {string} in Logs")]
+async fn scroll_up_over_logs(world: &mut E2eWorld, marker: String) {
+    send_logs_mouse(session(world), &marker, 64, false);
+}
+
+#[when(expr = "the user scrolls down over {string} in Logs")]
+async fn scroll_down_over_logs(world: &mut E2eWorld, marker: String) {
+    send_logs_mouse(session(world), &marker, 65, false);
+}
+
+#[then("the activity source is selected while the service output stays visible")]
+async fn activity_source_is_selected_without_switching_output(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "the selected activity source alongside the following service output",
+            |screen| {
+                screen.contains("▸ ROCm activity")
+                    && screen.contains("(Following)")
+                    && screen.contains("Service booted")
+            },
+            default_timeout(),
+        )
+        .await
+        .expect("source wheel changes selection");
+}
+
+#[then("the service log shows older lines and following is paused")]
+async fn service_older_lines_are_displayed(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "older service lines without the tail and a Paused header",
+            |screen| {
+                screen.contains("(Paused)")
+                    && screen.contains("Older service line")
+                    && !screen.contains("Service booted")
+            },
+            default_timeout(),
+        )
+        .await
+        .expect("paused service log");
+}
+
+const WARN_LOG_LINE: &str = "[WARN] service warning";
+const COPY_LOG_SUFFIX: &str = "off-screen suffix ;";
+
+fn error_log_line() -> String {
+    format!(
+        "[ERROR] service error {}{COPY_LOG_SUFFIX}",
+        "details ".repeat(25)
+    )
+}
+
+#[given("the managed model has log lines with severity and an off-screen suffix")]
+async fn seed_severity_logs(world: &mut E2eWorld) {
+    world.command_env.push(("TMUX_PANE", "".into()));
+    let contents = format!(
+        "[INFO] service info mentions [ERROR] in its message\n\n{WARN_LOG_LINE}\n{}\n",
+        error_log_line()
+    );
+    std::fs::write(managed_log_path(world), contents).expect("seed severity logs");
+}
+
+#[given("a CLI lifecycle warning has been saved")]
+async fn seed_cli_lifecycle_warning(world: &mut E2eWorld) {
+    let root = world.isolated_root.as_ref().expect("isolated root");
+    let directory = root.path().join("data/logs");
+    std::fs::create_dir_all(&directory).expect("lifecycle log directory");
+    std::fs::write(
+        directory.join("cli-lifecycle.log"),
+        "123 level=warn category=service action=serve_stop service_id=e2e-mock message=fixture lifecycle warning\n",
+    ).expect("seed a lifecycle event");
+}
+
+#[then("the lifecycle warning has a distinct level color in activity")]
+async fn activity_warning_label_has_color(world: &mut E2eWorld) {
+    let tui = session(world);
+    let message = "fixture lifecycle warning";
+    tui.wait_for_screen(message, default_timeout())
+        .await
+        .expect("activity warning");
+    let label = tui.foregrounds_in_rows_with(message, "[WARN]");
+    let prose = tui.foregrounds_in_rows_with(message, message);
+    assert_eq!(label.len(), 1);
+    assert_eq!(prose.len(), 1);
+    assert_ne!(label, prose);
+}
+
+#[then("only the service severity labels are colored")]
+async fn only_log_labels_are_colored(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.wait_for_screen("service error", default_timeout())
+        .await
+        .expect("severity logs");
+    let info = tui.foregrounds_in_rows_with("service info", "[INFO]");
+    let warn = tui.foregrounds_in_rows_with("service warning", "[WARN]");
+    let error = tui.foregrounds_in_rows_with("service error", "[ERROR]");
+    let prose = tui.foregrounds_in_rows_with("service info", "service info");
+    assert_eq!(info.len(), 1);
+    assert_eq!(warn.len(), 1);
+    assert_eq!(error.len(), 1);
+    assert_eq!(prose.len(), 1);
+    assert_ne!(info, warn);
+    assert_ne!(warn, error);
+    assert_ne!(info, error);
+    assert_ne!(info, prose);
+    assert_ne!(warn, prose);
+    assert_ne!(error, prose);
+    assert_eq!(
+        tui.foregrounds_in_rows_with("service info", "[ERROR]"),
+        prose
+    );
+    assert!(!tui.screen_text().contains(COPY_LOG_SUFFIX));
+}
+
+#[when("the user selects a log line with Up")]
+async fn log_select_up(world: &mut E2eWorld) {
+    session(world).send("\x1b[A").expect("select log line");
+}
+
+#[then("the service log is paused with a copy hint")]
+async fn service_log_paused_for_copy(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "paused log selection with a copy hint",
+            |screen| screen.contains("(Paused)") && screen.contains("Enter copy"),
+            default_timeout(),
+        )
+        .await
+        .expect("log selection");
+}
+
+#[when("the user presses Enter in the log output")]
+async fn log_copy_enter(world: &mut E2eWorld) {
+    session(world).send("\r").expect("copy log line");
+}
+
+async fn assert_log_clipboard(tui: &mut TuiSession, expected: &str) {
+    let deadline = Instant::now() + default_timeout();
+    while tui.copied_text() != expected.as_bytes() {
+        assert!(
+            Instant::now() < deadline,
+            "clipboard did not receive the selected line"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tui.wait_for_screen("Copy sent", default_timeout())
+        .await
+        .expect("clipboard feedback");
+}
+
+#[then("the clipboard receives the full error line")]
+async fn clipboard_receives_error_log(world: &mut E2eWorld) {
+    assert_log_clipboard(session(world), &error_log_line()).await;
+}
+
+#[then("the clipboard receives the warning line")]
+async fn clipboard_receives_warn_log(world: &mut E2eWorld) {
+    assert_log_clipboard(session(world), WARN_LOG_LINE).await;
+}
+
+#[then("the empty line leaves the clipboard unchanged")]
+async fn clipboard_skips_empty_line(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.wait_for_screen("Empty line", default_timeout())
+        .await
+        .expect("empty line feedback");
+    assert_eq!(tui.copied_text(), WARN_LOG_LINE.as_bytes());
+}
+
+#[when("the user presses End in the log output")]
+async fn log_follow_end(world: &mut E2eWorld) {
+    session(world).send("\x1b[F").expect("follow live log");
+}
+
+#[then("the service log resumes following")]
+async fn log_resumes_following(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "following without a selected log row",
+            |screen| {
+                screen.contains("(Following)")
+                    && !screen.contains("Copy sent")
+                    && !screen.contains("Esc clear selection")
+            },
+            default_timeout(),
+        )
+        .await
+        .expect("live log resumed");
+}
+
+const SERVICE_SEARCH_INITIAL: &str = "[INFO] Alpha initial match";
+const SERVICE_SEARCH_INITIAL_OTHER: &str = "[WARN] Initial unrelated line";
+const SERVICE_SEARCH_LIVE: &str = "[ERROR] New ALPHA match";
+const SERVICE_SEARCH_LIVE_OTHER: &str = "[INFO] New unrelated live line";
+const SERVICE_SEARCH_LATE: &str = "[INFO] Previously missing term arrived";
+
+#[given("the managed model has matching and nonmatching log lines")]
+async fn seed_service_search_logs(world: &mut E2eWorld) {
+    world.command_env.push(("TMUX_PANE", "".into()));
+    std::fs::write(
+        managed_log_path(world),
+        format!("{SERVICE_SEARCH_INITIAL}\n{SERVICE_SEARCH_INITIAL_OTHER}\n"),
+    )
+    .expect("seed service search lines");
+}
+
+#[then("the service search fixture lines are visible")]
+async fn service_search_fixture_visible(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "the service output and both initial lines",
+            |screen| {
+                screen.contains("(Following)")
+                    && screen.contains(SERVICE_SEARCH_INITIAL)
+                    && screen.contains(SERVICE_SEARCH_INITIAL_OTHER)
+            },
+            default_timeout(),
+        )
+        .await
+        .expect("unfiltered service log");
+}
+
+#[when(expr = "the user searches service output for {string}")]
+async fn search_service_output(world: &mut E2eWorld, query: String) {
+    let tui = session(world);
+    tui.send("/").expect("open service search");
+    tui.wait_for_screen("Search:", default_timeout())
+        .await
+        .expect("service search field");
+    tui.send(&format!("{query}\r"))
+        .expect("apply service search");
+}
+
+fn contains_only_alpha_service_lines(screen: &str) -> bool {
+    screen.contains("Filter: alpha")
+        && screen.contains(SERVICE_SEARCH_INITIAL)
+        && !screen.contains(SERVICE_SEARCH_INITIAL_OTHER)
+        && !screen.contains(SERVICE_SEARCH_LIVE_OTHER)
+}
+
+#[then("the live service log shows only matching lines")]
+async fn only_matching_service_lines(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "following service output without unrelated lines",
+            |screen| screen.contains("(Following)") && contains_only_alpha_service_lines(screen),
+            default_timeout(),
+        )
+        .await
+        .expect("service log filtered");
+}
+
+#[when("the service writes a matching and a nonmatching log line")]
+async fn append_matching_and_nonmatching(world: &mut E2eWorld) {
+    append_managed_log_lines(world, &[SERVICE_SEARCH_LIVE, SERVICE_SEARCH_LIVE_OTHER]);
+}
+
+#[then("the live service search includes the new matching line")]
+async fn live_service_search_has_new_match(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "filtered live service output including the incoming match",
+            |screen| {
+                screen.contains("(Following)")
+                    && contains_only_alpha_service_lines(screen)
+                    && screen.contains(SERVICE_SEARCH_LIVE)
+            },
+            default_timeout(),
+        )
+        .await
+        .expect("service search follows incoming matches");
+}
+
+#[then("the clipboard receives the earlier matching service line")]
+async fn clipboard_receives_earlier_service_match(world: &mut E2eWorld) {
+    assert_log_clipboard(session(world), SERVICE_SEARCH_INITIAL).await;
+}
+
+#[then("the service filter remains active after the selection clears")]
+async fn service_filter_kept_after_esc(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "filtered service output without a selected line",
+            |screen| {
+                contains_only_alpha_service_lines(screen)
+                    && screen.contains(SERVICE_SEARCH_LIVE)
+                    && !screen.contains("Copy sent")
+                    && !screen.contains("clear selection")
+            },
+            default_timeout(),
+        )
+        .await
+        .expect("Escape clears selection first");
+}
+
+#[then("clearing the service search restores all lines")]
+async fn service_search_restores_all_lines(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "service output with both unrelated lines and both matches",
+            |screen| {
+                !screen.contains("Filter: alpha")
+                    && [
+                        SERVICE_SEARCH_LIVE,
+                        SERVICE_SEARCH_INITIAL,
+                        SERVICE_SEARCH_INITIAL_OTHER,
+                        SERVICE_SEARCH_LIVE_OTHER,
+                    ]
+                    .iter()
+                    .all(|line| screen.contains(line))
+            },
+            default_timeout(),
+        )
+        .await
+        .expect("Escape restores unfiltered output");
+}
+
+#[then("the service search has no matches and is still following")]
+async fn service_search_no_match(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "the empty service search view",
+            |screen| {
+                screen.contains("Filter: missing")
+                    && screen.contains("(Following)")
+                    && screen.contains("No matching lines")
+                    && !screen.contains(SERVICE_SEARCH_INITIAL)
+                    && !screen.contains(SERVICE_SEARCH_LIVE)
+            },
+            default_timeout(),
+        )
+        .await
+        .expect("no search matches");
+}
+
+#[when("the service writes a line containing the missing term")]
+async fn append_late_service_match(world: &mut E2eWorld) {
+    append_managed_log_lines(world, &[SERVICE_SEARCH_LATE]);
+}
+
+#[then("the service search shows the new matching line")]
+async fn service_search_matches_late_line(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "the match replacing the empty search state",
+            |screen| {
+                screen.contains("Filter: missing")
+                    && screen.contains("(Following)")
+                    && screen.contains(SERVICE_SEARCH_LATE)
+                    && !screen.contains("No matching lines")
+            },
+            default_timeout(),
+        )
+        .await
+        .expect("late match");
+}
+
+#[when("the user opens the Logs tab with its number key")]
+async fn open_logs_tab_with_digit(world: &mut E2eWorld) {
+    session(world)
+        .send_until("6", "● Logs", default_timeout())
+        .await
+        .expect("Logs tab");
+}
+
+#[then("the Logs tab shows its sources")]
+async fn logs_tab_shows_sources(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "Logs is the active tab and displays both sources",
+            |screen| {
+                screen.contains("● Logs")
+                    && screen.contains("Sources")
+                    && screen.contains("ROCm activity")
+                    && screen.contains("e2e-mock")
+            },
+            default_timeout(),
+        )
+        .await
+        .expect("Logs tab sources");
+}
+
+#[when("the user opens Logs from the Serving actions")]
+async fn open_serving_logs(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.send_until("3", "● Serving", default_timeout())
+        .await
+        .expect("Serving view");
+    tui.send("gjjjj\r").expect("open the Logs action");
+    tui.wait_for_screen_where(
+        "Serving opened Logs with the managed service selected",
+        |screen| screen.contains("● Logs") && screen.contains("▸ e2e-mock"),
+        default_timeout(),
+    )
+    .await
+    .expect("Serving Logs destination");
+}
+
+#[when("the user opens the selected service log")]
+async fn open_selected_service_log(world: &mut E2eWorld) {
+    session(world)
+        .send("\x1b[C")
+        .expect("open the selected log with Right");
+}
+
+#[then("the saved service log line is displayed under a compact header")]
+async fn saved_service_log_is_displayed(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "a service header and log lines with metadata kept out of the body",
+            |screen| {
+                screen.contains("● e2e-mock ∙")
+                    && screen.contains("(Following)")
+                    && screen.contains("i open info")
+                    && screen.contains("Service booted")
+                    && !screen.contains("Service: e2e-mock")
+                    && !screen.contains("Endpoint:")
+                    && !screen.contains("Details file:")
+                    && !screen.contains("keeps running")
+            },
+            default_timeout(),
+        )
+        .await
+        .expect("compact service log view");
+}
+
+#[when("the user opens the service log info")]
+async fn open_service_log_info(world: &mut E2eWorld) {
+    session(world).send("i").expect("open service info");
+}
+
+#[then("the service info shows its metadata and log locations")]
+async fn service_info_shows_metadata(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "service details and paths in the info dialog",
+            |screen| {
+                [
+                    "Service info",
+                    "Service: e2e-mock",
+                    "Engine:",
+                    "Status:",
+                    "Endpoint:",
+                    "Log locations",
+                    "Details file:",
+                    "Log file:",
+                ]
+                .iter()
+                .all(|label| screen.contains(label))
+            },
+            default_timeout(),
+        )
+        .await
+        .expect("service metadata");
+}
+
+#[when("the user closes the service log info")]
+async fn close_service_log_info(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.send("\x1b").expect("close service info");
+    tui.wait_until_gone("Service info", default_timeout())
+        .await
+        .expect("info dismissed");
+}
+
+fn append_managed_log_lines(world: &E2eWorld, lines: &[&str]) {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(managed_log_path(world))
+        .expect("open service log");
+    for line in lines {
+        writeln!(file, "{line}").expect("append service log line");
+    }
+}
+
+#[when("the service writes another log line")]
+async fn append_service_log(world: &mut E2eWorld) {
+    append_managed_log_lines(world, &["New service line"]);
+}
+
+#[then("the new service log line appears in the dashboard")]
+async fn new_service_log_is_displayed(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen("New service line", default_timeout())
+        .await
+        .expect("live service line");
+}
+
+#[then("recent activity appears without opening a source")]
+#[then("the activity snapshot and its selected source are displayed")]
+async fn activity_loads_on_entry(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "the activity snapshot opens with CLI and TUI lines",
+            |screen| {
+                screen.contains("Recent snapshot")
+                    && screen.contains("▸ ROCm activity")
+                    && screen.contains("CLI  Activity")
+                    && screen.contains(LOGS_OUTPUT_TAIL)
+                    && !screen.contains("File locations:")
+            },
+            default_timeout(),
+        )
+        .await
+        .expect("activity snapshot");
+}
+
+#[when("the user searches recent activity for needle")]
+async fn search_recent_activity(world: &mut E2eWorld) {
+    session(world)
+        .send("/needle\r")
+        .expect("search the activity snapshot");
+}
+
+#[then("only the matching activity line is displayed")]
+async fn matching_activity_is_displayed(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "one matching line and the corresponding count",
+            |screen| {
+                screen.contains("1 match")
+                    && screen.contains(LOGS_OUTPUT_TAIL)
+                    && !screen.contains("CLI  Activity")
+            },
+            default_timeout(),
+        )
+        .await
+        .expect("filtered activity");
+}
+
+#[when("the user opens the activity log info")]
+async fn open_activity_log_info(world: &mut E2eWorld) {
+    session(world).send("i").expect("open activity info");
+}
+
+#[then("activity info shows the query, sample size, and locations")]
+async fn activity_info_shows_scope(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "activity search scope and real source paths",
+            |screen| {
+                [
+                    "Activity info",
+                    "Search: needle",
+                    "Matches: 1 of",
+                    "loaded lines",
+                    "Log locations",
+                    "cli-lifecycle.log",
+                    "logs/cli",
+                    "logs/tui",
+                ]
+                .iter()
+                .all(|label| screen.contains(label))
+            },
+            default_timeout(),
+        )
+        .await
+        .expect("activity info");
+}
+
+#[when("the user closes the activity log info and presses Escape again")]
+async fn close_activity_info_and_clear_search(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.send("\x1b").expect("close activity info");
+    tui.wait_until_gone("Activity info", default_timeout())
+        .await
+        .expect("info closed");
+    tui.send("\x1b").expect("clear filter");
+}
+
+#[then("the unfiltered activity snapshot returns")]
+async fn activity_search_is_cleared(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "activity is unfiltered and Escape now goes to sources",
+            |screen| {
+                screen.contains("Recent snapshot")
+                    && screen.contains("CLI  Activity")
+                    && screen.contains("/ search · Esc sources")
+                    && !screen.contains("Esc clear search")
+            },
+            default_timeout(),
+        )
+        .await
+        .expect("search cleared");
+}
+
+#[given("the dashboard uses colored output")]
+async fn dashboard_uses_colored_output(world: &mut E2eWorld) {
+    world.command_env.push(("NO_COLOR", "".into()));
+}
+
+#[when("the user presses Escape again and moves down a source")]
+async fn focus_activity_sources(world: &mut E2eWorld) {
+    let tui = session(world);
+    let source_border = |tui: &TuiSession| tui.foregrounds_in_rows_with("Sources", "╮Sources╭");
+    let output_border =
+        |tui: &TuiSession| tui.foregrounds_in_rows_with("Recent snapshot", "╮ROCm activity");
+    let inactive = source_border(tui);
+    let focused = output_border(tui);
+    assert_eq!(inactive.len(), 1, "Sources is a border title");
+    assert_eq!(focused.len(), 1, "activity header is a border title");
+    assert_ne!(
+        inactive, focused,
+        "output is highlighted after clearing search"
+    );
+    tui.send("\x1b").expect("focus sources");
+    tui.wait_for_terminal_where(
+        "the Sources and output borders to exchange focus colors",
+        |tui| source_border(tui) == focused && output_border(tui) == inactive,
+        default_timeout(),
+    )
+    .await
+    .expect("second Escape must move the highlight to Sources");
+    tui.send("\x1b[B").expect("move selection down");
+}
+
+#[when("the user presses Down in Sources")]
+async fn press_down_in_sources(world: &mut E2eWorld) {
+    session(world).send("\x1b[B").expect("move down in Sources");
+}
+
+#[when("the user presses Up in Sources")]
+async fn press_up_in_sources(world: &mut E2eWorld) {
+    session(world).send("\x1b[A").expect("move up in Sources");
+}
+
+#[then("the managed service is selected in Sources")]
+async fn next_log_source_is_selected(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen("▸ e2e-mock", default_timeout())
+        .await
+        .expect("service selected");
+}
+
 #[when("the user opens the logs dialog")]
 async fn open_logs_dialog(world: &mut E2eWorld) {
     let tui = session(world);
-    // `l` opens the Logs dialog, but only from the Observe tab, so the step
-    // before this one is load-bearing. Idempotent while the search box has
-    // focus — a printable key there only appends to the search term, and `l`
-    // appended twice still runs `rocm logs --search ll`, so this is sent once
-    // and waited on rather than resent.
-    tui.send("l")
-        .unwrap_or_else(|e| panic!("failed to send the logs dialog key: {e}"));
-    tui.wait_for_screen(LOGS_SEARCH_FOOTER, default_timeout())
+    tui.send("l").expect("open Logs from Observe");
+    tui.wait_for_screen("Recent snapshot", default_timeout())
         .await
-        .unwrap_or_else(|e| panic!("the logs dialog did not open: {e}"));
-    tui.send("\r")
-        .unwrap_or_else(|e| panic!("failed to run the logs search: {e}"));
-    tui.wait_until_gone(LOGS_SEARCH_FOOTER, default_timeout())
-        .await
-        .unwrap_or_else(|e| panic!("the logs console never replaced the search box: {e}"));
+        .expect("automatic activity snapshot");
 }
 
 #[then("the dialog is showing the end of the output rather than its beginning")]
 async fn dialog_shows_the_end_of_the_output(world: &mut E2eWorld) {
     let tui = session(world);
-    // Anchored on a positive marker before the negative one, because an
-    // absence is trivially true of a marker that never appeared — and there
-    // is a real window where that holds: the Logs dialog sets its `active_job`
-    // in the same tick as `StartJob`, so the console renders an empty ring
-    // before the subprocess writes a line, and "the head is not on screen" is
-    // satisfied by a console showing nothing at all. The driver's own
-    // `wait_until_gone` carries the same warning.
-    //
-    // `LOGS_OUTPUT_TAIL` is the last line `rocm logs` prints here, so it is on
-    // screen only once the output has arrived AND the view is at its end. The
-    // absence below then says the view is not *also* showing the start, which
-    // is what distinguishes a followed console from a short one.
+    // Wait for the last fixture row before checking that the first is offscreen.
     tui.wait_for_screen_where(
         "the dialog shows the last line of its job's output",
         |screen| screen.contains(LOGS_OUTPUT_TAIL),

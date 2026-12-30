@@ -886,6 +886,10 @@ rocm logs --search error timeout")]
         /// follow and leaves the server running). Use it to watch a model download.
         #[arg(long, short = 'f', requires = "service")]
         follow: bool,
+        #[arg(long = rocm_dash_core::service_logs::DASH_LOG_STREAM_OPTION, hide = true, requires = "follow")]
+        dash_stream: bool,
+        #[arg(long = rocm_dash_core::service_logs::DASH_ACTIVITY_OPTION, hide = true, conflicts_with_all = ["service", "search", "query"])]
+        dash_activity: bool,
         /// Search recent logs for one or more words.
         #[arg(long, num_args = 1.., value_name = "QUERY")]
         search: Vec<String>,

@@ -24,7 +24,8 @@ use std::io;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{EnableMouseCapture, Event as CtEvent, EventStream, KeyEvent};
+use super::Modal;
+use crossterm::event::{EnableMouseCapture, Event as CtEvent, EventStream, KeyCode, KeyEvent};
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
 use futures::StreamExt;
@@ -38,7 +39,7 @@ use crate::client::{self, ClientMsg};
 use crate::ui;
 
 use super::actions::{
-    apply_action, console_scroll_delta, handle_key, is_actionable_key, run_approved,
+    KeyAction, apply_action, console_scroll_delta, handle_key, is_actionable_key, run_approved,
 };
 use super::chat::{detect_local_chat, endpoint_answers, persist_chat_endpoint};
 use super::chat_runtime::ChatRuntime;
@@ -450,8 +451,15 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
             // Job-bridge events feed the operational-screen job model (Wave 1).
             maybe_job = job_rx.recv() => {
                 if let Some(ev) = maybe_job {
-                    let fx = state.jobs.apply(ev);
-                    crate::jobs::run_effects(fx, &job_tx);
+                    let event = if let Some(logs) = &mut state.logs_view {
+                        logs.process_job_event(ev, &mut state.jobs)
+                    } else {
+                        Some(ev)
+                    };
+                    if let Some(event) = event {
+                        let fx = state.jobs.apply(event);
+                        crate::jobs::run_effects(fx, &job_tx);
+                    }
                 }
             }
             maybe_ev = events.next() => {
@@ -573,13 +581,24 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
                         state.close_overlays();
                         state.pane_focus = PaneFocus::Actions;
                     }
+                    Some(Ok(CtEvent::Key(k)))
+                        if state.logs_view.as_ref().is_some_and(crate::ui::logs_view::LogsViewState::info_open) =>
+                    {
+                        crate::ui::logs_view::on_key(&mut state.logs_view, &mut state.jobs, k);
+                    }
+                    Some(Ok(CtEvent::Key(k))) if super::log_clipboard::claims_key(&state, k.code) => {
+                        super::log_clipboard::handle_key(&mut state, k.code).await;
+                    }
                     // While a manager is showing its job console, the navigation
                     // keys pan the log (PgUp/PgDn = page, arrows = line). Routed
                     // BEFORE the per-manager arms (which would ignore them); the
                     // console action keys (Ctrl+C/q/Esc/Enter) are NOT scroll keys
                     // so they still fall through to `on_console_key`.
                     Some(Ok(CtEvent::Key(k)))
-                        if state.has_active_console() && console_scroll_delta(k.code).is_some() =>
+                        if state.has_active_console() && state.modal == Modal::None && console_scroll_delta(k.code).is_some()
+                            && !state.logs_view.as_ref().and_then(|logs| logs.sources.as_ref())
+                                .is_some_and(|sources| sources.focused || matches!(k.code, KeyCode::Left | KeyCode::Right))
+                            && !state.logs_view.as_ref().is_some_and(crate::ui::logs_view::LogsViewState::searching) =>
                     {
                         let (dv, dh) = console_scroll_delta(k.code).unwrap_or((0, 0));
                         state.scroll_console(dv, dh);
@@ -662,12 +681,25 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
                     }
                     // The logs overlay, when open, owns all keys (read-only
                     // `rocm logs` through the job-bridge).
-                    Some(Ok(CtEvent::Key(k))) if state.logs_view.is_some() => {
+                    Some(Ok(CtEvent::Key(k)))
+                        if state.logs_view.as_ref().is_some_and(|logs|
+                            state.active_tab != ActiveTab::Logs
+                                || (state.modal == Modal::None && logs.claims_tab_key(k.code))) =>
+                    {
+                        let current_query = crate::ui::logs_view::LogsViewState::service_query;
+                        let previous_query = state.logs_view.as_ref().and_then(current_query).map(str::to_owned);
                         let fx = crate::ui::logs_view::on_key(
                             &mut state.logs_view,
                             &mut state.jobs,
                             k,
                         );
+                        let query = state.logs_view.as_ref().and_then(current_query);
+                        if query != previous_query.as_deref() {
+                            state.reset_console_view();
+                        }
+                        if state.active_tab == ActiveTab::Logs {
+                            state.ensure_logs_view();
+                        }
                         crate::jobs::run_effects(fx, &job_tx);
                     }
                     // The runtime manager, when open, owns all keys (refresh
@@ -744,7 +776,15 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
                     }
                     Some(Ok(CtEvent::Mouse(me))) => {
                         let action = resolve_mouse(me, &state);
-                        if apply_action(&mut state, action) {
+                        if action == KeyAction::Nothing
+                            && state.active_tab == ActiveTab::Logs
+                            && state.modal == Modal::None
+                            && !state.overlay_or_approval()
+                            && let Some(logs) = &mut state.logs_view
+                        {
+                            let effects = logs.on_mouse(&mut state.jobs, me);
+                            crate::jobs::run_effects(effects, &job_tx);
+                        } else if apply_action(&mut state, action) {
                             break;
                         }
                     }
@@ -771,6 +811,13 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
         // the reducer; honor it here (mirrors the `KeyAction::Quit` break).
         if state.should_quit {
             break;
+        }
+
+        if state.active_tab == ActiveTab::Logs
+            && let Some(logs) = &mut state.logs_view
+        {
+            let effects = logs.start_pending_activity(&mut state.jobs);
+            crate::jobs::run_effects(effects, &job_tx);
         }
 
         // Focused host: the launcher hosts exactly one overlay. Once the user

@@ -45,7 +45,7 @@ pub fn draw_help(f: &mut Frame, area: Rect, tab: ActiveTab, theme: &Theme) {
         key_line("Ctrl-C", "quit (cancels a running job console)", theme),
         key_line("?", "toggle this help", theme),
         key_line("Tab / Shift-Tab", "next / previous tab", theme),
-        key_line("1 .. 5", "jump to tab", theme),
+        key_line("1 .. 6", "jump to tab", theme),
         key_line("t", "open theme picker", theme),
         key_line("!", "show warnings (header ⚠ badge)", theme),
         key_line("Space", "pause / resume (replay only)", theme),
@@ -73,6 +73,15 @@ pub fn draw_help(f: &mut Frame, area: Rect, tab: ActiveTab, theme: &Theme) {
                 "w / e / d / u / i / l",
                 "serve / engines / doctor / update / install / logs",
             ),
+        ],
+        ActiveTab::Logs => &[
+            ("← / →", "switch between sources and output"),
+            ("↑ / ↓", "select a source or scroll output"),
+            ("Enter", "open the source or search ROCm activity"),
+            ("End", "jump to the latest output"),
+            ("/", "search the loaded ROCm activity"),
+            ("i", "open information about the log source"),
+            ("Tab / Shift-Tab", "switch dashboard tabs"),
         ],
         ActiveTab::Chat => &[
             ("y / Enter", "accept the detected endpoint (consent prompt)"),
@@ -201,7 +210,7 @@ pub fn draw_global_help(f: &mut Frame, area: Rect, theme: &Theme) {
             "NAVIGATE",
             &[
                 ("Tab / ⇧Tab", "next / prev tab"),
-                ("1 .. 5", "jump to tab"),
+                ("1 .. 6", "jump to tab"),
                 ("j / k", "select"),
             ],
         ),
@@ -445,7 +454,7 @@ mod tests {
             painted.join("\n")
         );
         // Eight inner rows, so eight wrapped hint rows: `q`, the two the Ctrl-C
-        // hint wraps to, `?`, Tab, `1 .. 5`, `t`, `!`. A 70% share would stop
+        // hint wraps to, `?`, Tab, `1 .. 6`, `t`, `!`. A 70% share would stop
         // five rows in, at `next / previous tab`.
         assert!(
             painted[8].contains("show warnings"),
