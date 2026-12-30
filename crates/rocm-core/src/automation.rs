@@ -82,13 +82,10 @@ impl AutomationRuntimeState {
     pub fn write(&self, paths: &AppPaths) -> Result<()> {
         paths.ensure()?;
         let path = paths.automation_state_path();
-        fs::write(
-            &path,
-            serde_json::to_vec_pretty(self)
-                .context("failed to serialize automation runtime state")?,
-        )
-        .with_context(|| format!("failed to write {}", path.display()))?;
-        Ok(())
+        let bytes = serde_json::to_vec_pretty(self)
+            .context("failed to serialize automation runtime state")?;
+        crate::atomic_write::write_file_atomically(&path, &bytes)
+            .with_context(|| format!("failed to write {}", path.display()))
     }
 
     pub fn watcher_mut(&mut self, watcher_id: &str) -> Option<&mut WatcherRuntimeSnapshot> {
@@ -454,6 +451,61 @@ mod tests {
         temp_app_paths,
     };
     use std::path::Path;
+
+    /// ROCMAI-1650: `write` must go through write-then-rename, the same as
+    /// [`crate::service_record::ManagedServiceRecord::write`], so a write that
+    /// fails (here, a read-only parent directory standing in for any publish
+    /// failure — disk full, permissions, a crash between steps) can never
+    /// truncate or corrupt an existing runtime-state file in place the way a
+    /// plain `fs::write` would. The pre-existing bytes on disk must read back
+    /// unchanged after the failed write.
+    ///
+    /// Unix only and skipped as root, where a read-only mode is not enforced
+    /// and the write would simply succeed.
+    #[cfg(unix)]
+    #[test]
+    fn write_leaves_the_existing_file_untouched_when_the_directory_is_read_only() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        if crate::openmpi::running_as_root() {
+            return Ok(());
+        }
+
+        let (root, paths) = temp_app_paths("automation-write-readonly-dir");
+        let original = AutomationRuntimeState {
+            running: true,
+            automations_enabled: true,
+            daemon_pid: 42,
+            started_at_unix_ms: 1,
+            last_tick_unix_ms: 1,
+            local_webhook_endpoint: None,
+            active_watchers: Vec::new(),
+        };
+        original.write(&paths)?;
+        let original_bytes = fs::read(paths.automation_state_path())?;
+
+        let automations_dir = paths.automations_dir();
+        fs::set_permissions(&automations_dir, std::fs::Permissions::from_mode(0o555))?;
+
+        let changed = AutomationRuntimeState {
+            daemon_pid: 999,
+            ..original
+        };
+        let result = changed.write(&paths);
+
+        // Restore write access so the file can be read back and the temp
+        // directory can be cleaned up.
+        fs::set_permissions(&automations_dir, std::fs::Permissions::from_mode(0o755))?;
+        let bytes_after = fs::read(paths.automation_state_path());
+        fs::remove_dir_all(root).ok();
+
+        result.expect_err("a read-only directory must fail the write-then-rename");
+        assert_eq!(
+            bytes_after?, original_bytes,
+            "a failed write must not have touched the existing file's bytes"
+        );
+        Ok(())
+    }
 
     #[test]
     fn append_audit_event_writes_jsonl_record() -> Result<()> {
