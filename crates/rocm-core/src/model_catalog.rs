@@ -6,10 +6,13 @@
 //! catalog JSON loading, signed external recipe indexes, and artifact
 //! cache-marker bookkeeping.
 //!
-//! Signature verification for a signed recipe index is built on
-//! [`crate::crypto`]'s generic RSA primitives.
+//! Signature verification for a signed recipe index resolves its key through
+//! [`crate::trust_key`], which is built on [`crate::crypto`]'s generic RSA
+//! primitives.
 
-use crate::crypto::verify_rsa_pkcs1_sha256_signature;
+use crate::trust_key::{
+    TrustKeyRequest, TrustKeySlots, TrustKeySource, TrustKeys, resolve_trust_keys,
+};
 use crate::{AppPaths, env_path_override, require_nonempty, runtime, sanitize_component};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -373,7 +376,7 @@ pub enum ModelRecipeRegistrySource {
     SignedIndex {
         index_path: PathBuf,
         signature_path: PathBuf,
-        public_key_path: PathBuf,
+        public_key: TrustKeySource,
     },
 }
 
@@ -452,11 +455,10 @@ pub fn load_model_recipe_registry() -> Result<ModelRecipeRegistry> {
 
     let signature_path = env_path_override("ROCM_CLI_MODEL_RECIPE_INDEX_SIGNATURE_PATH")
         .unwrap_or_else(|| model_recipe_index_signature_path(&index_path));
-    let public_key_path = env_path_override("ROCM_CLI_MODEL_RECIPE_INDEX_PUBLIC_KEY_PATH")
-        .context(
-            "signed model recipe index requires ROCM_CLI_MODEL_RECIPE_INDEX_PUBLIC_KEY_PATH",
-        )?;
-    let document = load_signed_model_recipe_index(&index_path, &signature_path, &public_key_path)?;
+    let public_key = resolve_model_recipe_index_keys(env_path_override(
+        "ROCM_CLI_MODEL_RECIPE_INDEX_PUBLIC_KEY_PATH",
+    ))?;
+    let document = load_signed_model_recipe_index(&index_path, &signature_path, &public_key)?;
     let platforms = if document.platforms.is_empty() {
         builtin_model_catalog_document().platforms.clone()
     } else {
@@ -468,9 +470,37 @@ pub fn load_model_recipe_registry() -> Result<ModelRecipeRegistry> {
         source: ModelRecipeRegistrySource::SignedIndex {
             index_path,
             signature_path,
-            public_key_path,
+            public_key: public_key.source().clone(),
         },
     })
+}
+
+/// The compiled-in slots for the model recipe index's signing key. Both stay
+/// empty until a production index key is published; once one is, `current`
+/// holds a copy of its canonical file under `docs/keys/`, as `cargo xtask
+/// verify-pinned-keys` enforces, and the index key then no longer has to be
+/// supplied through the environment. A slot with no published key behind it must
+/// stay empty, since nothing could be compared with it.
+const PINNED_MODEL_INDEX_PUBLIC_KEY_CURRENT: &str = "";
+const PINNED_MODEL_INDEX_PUBLIC_KEY_NEXT: &str = "";
+
+/// The key a configured index is verified against. A configured index is always
+/// verified, so a key is required: with no pinned key it comes only from
+/// `ROCM_CLI_MODEL_RECIPE_INDEX_PUBLIC_KEY_PATH`, which the caller reads and
+/// passes as `env_path`, and without it loading fails.
+fn resolve_model_recipe_index_keys(env_path: Option<PathBuf>) -> Result<TrustKeys> {
+    resolve_trust_keys(&TrustKeyRequest {
+        slots: TrustKeySlots {
+            current: PINNED_MODEL_INDEX_PUBLIC_KEY_CURRENT,
+            next: PINNED_MODEL_INDEX_PUBLIC_KEY_NEXT,
+        },
+        env_path,
+        env_pem: None,
+        required: true,
+        subject: "signed model recipe index",
+        env_vars: &["ROCM_CLI_MODEL_RECIPE_INDEX_PUBLIC_KEY_PATH"],
+    })?
+    .context("a required model recipe index key resolved to nothing")
 }
 
 pub fn resolve_model_recipe(model_ref: &str) -> Result<Option<ModelRecipeRecord>> {
@@ -483,9 +513,9 @@ pub fn resolve_model_recipe(model_ref: &str) -> Result<Option<ModelRecipeRecord>
 pub fn load_signed_model_recipe_index(
     index_path: &Path,
     signature_path: &Path,
-    public_key_path: &Path,
+    public_key: &TrustKeys,
 ) -> Result<ModelRecipeIndexDocument> {
-    verify_model_recipe_index_signature(index_path, signature_path, public_key_path)?;
+    verify_model_recipe_index_signature(index_path, signature_path, public_key)?;
     let document = load_model_recipe_index(index_path)?;
     document.validate()?;
     Ok(document)
@@ -514,7 +544,7 @@ pub fn model_recipe_index_signature_path(index_path: &Path) -> PathBuf {
 pub fn verify_model_recipe_index_signature(
     index_path: &Path,
     signature_path: &Path,
-    public_key_path: &Path,
+    public_key: &TrustKeys,
 ) -> Result<()> {
     if !signature_path.is_file() {
         bail!(
@@ -522,18 +552,7 @@ pub fn verify_model_recipe_index_signature(
             signature_path.display()
         );
     }
-    if !public_key_path.is_file() {
-        bail!(
-            "model recipe index public key is missing: {}",
-            public_key_path.display()
-        );
-    }
-    let public_key_pem = fs::read_to_string(public_key_path).with_context(|| {
-        format!(
-            "failed to read model recipe index public key: {}",
-            public_key_path.display()
-        )
-    })?;
+    public_key.ensure_key_files_exist("model recipe index public key is missing")?;
     let signature = fs::read(signature_path).with_context(|| {
         format!(
             "failed to read model recipe index signature: {}",
@@ -546,7 +565,7 @@ pub fn verify_model_recipe_index_signature(
             index_path.display()
         )
     })?;
-    verify_rsa_pkcs1_sha256_signature(&public_key_pem, &payload, &signature, "model recipe index")
+    public_key.verify(&payload, &signature, "model recipe index")
 }
 
 fn validate_model_device_policy(policy: &str) -> Result<()> {
@@ -1855,6 +1874,7 @@ mod tests {
         fs::write(&index_path, serde_json::to_vec_pretty(&document)?)?;
         sign_test_payload(&private_key, &index_path, &signature_path)?;
 
+        let public_key = key_from_file(&public_key);
         load_signed_model_recipe_index(&index_path, &signature_path, &public_key)?;
 
         let tampered = ModelRecipeIndexDocument {
@@ -1867,6 +1887,56 @@ mod tests {
             .to_string();
 
         assert!(error.contains("model recipe index signature verification failed"));
+        fs::remove_dir_all(root).ok();
+        Ok(())
+    }
+
+    /// The key as the registry loader resolves it from
+    /// `ROCM_CLI_MODEL_RECIPE_INDEX_PUBLIC_KEY_PATH`.
+    fn key_from_file(public_key: &Path) -> TrustKeys {
+        resolve_model_recipe_index_keys(Some(public_key.to_path_buf()))
+            .expect("a key file resolves")
+    }
+
+    #[test]
+    fn a_configured_model_recipe_index_needs_a_key() {
+        let error = resolve_model_recipe_index_keys(None)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "signed model recipe index requires ROCM_CLI_MODEL_RECIPE_INDEX_PUBLIC_KEY_PATH"
+        );
+
+        let keys = key_from_file(Path::new("/keys/recipes.pub"));
+        assert_eq!(
+            keys.source(),
+            &TrustKeySource::EnvPath(PathBuf::from("/keys/recipes.pub"))
+        );
+    }
+
+    #[test]
+    fn a_missing_public_key_file_is_reported_before_any_verification() -> Result<()> {
+        let (root, _paths) = temp_app_paths("recipe-index-missing-key");
+        fs::create_dir_all(&root)?;
+        let index_path = root.join("recipes.json");
+        let signature_path = model_recipe_index_signature_path(&index_path);
+        fs::write(&index_path, b"{}")?;
+        fs::write(&signature_path, b"signature")?;
+        let missing = root.join("absent.pub");
+
+        let error =
+            load_signed_model_recipe_index(&index_path, &signature_path, &key_from_file(&missing))
+                .unwrap_err()
+                .to_string();
+
+        assert_eq!(
+            error,
+            format!(
+                "model recipe index public key is missing: {}",
+                missing.display()
+            )
+        );
         fs::remove_dir_all(root).ok();
         Ok(())
     }

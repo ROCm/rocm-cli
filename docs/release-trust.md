@@ -185,7 +185,9 @@ ROCM_CLI_REQUIRE_METADATA_SIGNATURE
 When verification is active, a missing or invalid `.sig` sidecar fails the
 metadata fetch, as does `ROCM_CLI_REQUIRE_METADATA_SIGNATURE=1` without a public
 key, so rocm-cli never uses unsigned data. `MetadataSignaturePolicy` in
-[fetch.rs](../apps/rocm/src/therock/fetch.rs) resolves the inputs.
+[fetch.rs](../apps/rocm/src/therock/fetch.rs) resolves the inputs through
+`resolve_trust_keys` in [trust_key.rs](../crates/rocm-core/src/trust_key.rs),
+the routine every signed file's key comes from.
 
 ## Model Recipe Index Verification
 
@@ -203,7 +205,8 @@ A configured index that fails verification makes model recipe loading fail
 loudly instead of falling back to the built-in registry. Without an external
 index, rocm-cli uses the built-in offline recipe registry.
 `load_model_recipe_registry` in
-[model_catalog.rs](../crates/rocm-core/src/model_catalog.rs) owns the rest.
+[model_catalog.rs](../crates/rocm-core/src/model_catalog.rs) owns the rest, and
+resolves the key through the same routine as the metadata above.
 
 ## TheRock Source Base Overrides
 
@@ -267,24 +270,28 @@ downloads them; to check what you download, prefer the signed archives.
 Two owner-controlled inputs are still not published:
 
 - The runtime metadata signing key and the `.sig` sidecars for the metadata.
-  Until they are, `PINNED_METADATA_PUBLIC_KEY_PEM` stays `""` and metadata
-  signature verification stays opt-in through the
-  `ROCM_CLI_METADATA_PUBLIC_KEY_PATH`/`_PEM` env vars.
+  Until they are, the CLI pins no metadata key and metadata signature
+  verification stays opt-in through the `ROCM_CLI_METADATA_PUBLIC_KEY_PATH`/`_PEM`
+  env vars.
 - The model recipe index signing key, plus a hosted signed production recipe
-  index and source-policy documents. The CLI pins no key for the index and reads
-  one only from `ROCM_CLI_MODEL_RECIPE_INDEX_PUBLIC_KEY_PATH`.
+  index and source-policy documents. The index's pinned slots stay empty until
+  then, so the CLI reads a key only from
+  `ROCM_CLI_MODEL_RECIPE_INDEX_PUBLIC_KEY_PATH`.
 
 Do not generate those production keys inside CI.
 
 The trust-root slots are the `PINNED_RELEASE_PUBLIC_KEY_CURRENT`/`_NEXT` slots
 in [install.sh](../install.sh), `$PinnedReleasePublicKeyCurrent`/`Next` in
-[install.ps1](../install.ps1), and `PINNED_METADATA_PUBLIC_KEY_PEM` in
-[fetch.rs](../apps/rocm/src/therock/fetch.rs). A slot holds a pinned copy of a
-published key, and a slot whose key is not published yet (the metadata slot)
-must stay `""`. `cargo xtask verify-pinned-keys` enforces that and compares each
-pinned copy with its canonical file under `docs/keys/`. When CI supplies a
-signing public key, the same check requires it to equal the current or the next
-release key. The full rules, and what a textual check
+[install.ps1](../install.ps1), and the
+`PINNED_MODEL_INDEX_PUBLIC_KEY_CURRENT`/`_NEXT` slots in
+[model_catalog.rs](../crates/rocm-core/src/model_catalog.rs), which
+[trust_key.rs](../crates/rocm-core/src/trust_key.rs) resolves a key from, an
+environment key replacing them. A slot holds a pinned copy of a published key,
+and a slot whose key is not published yet (both index slots) must stay `""`.
+`cargo xtask verify-pinned-keys` enforces that and compares each pinned copy
+with its canonical file under `docs/keys/`. When CI supplies a signing public
+key, the same check requires it to equal the current or the next release key.
+The full rules, and what a textual check
 cannot catch, are in
 [verify_pinned_keys.rs](../xtask/src/verify_pinned_keys.rs).
 

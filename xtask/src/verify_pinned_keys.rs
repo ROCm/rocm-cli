@@ -2,9 +2,10 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Assert the release/metadata public keys pinned in the installers and
-//! `apps/rocm/src/therock/fetch.rs` match the canonical published keys under
-//! `docs/keys/`.
+//! Assert the public keys pinned in the installers (the release keys) and in
+//! `crates/rocm-core/src/model_catalog.rs` (the model recipe index keys, the
+//! slots of `rocm_core::trust_key`'s routine) match the canonical published keys
+//! under `docs/keys/`.
 //!
 //! This closes the gap where CI verifies release artifacts against the public key
 //! configured in its environment (see `cargo xtask verify-dist`) while
@@ -165,12 +166,22 @@ const PINNED_KEYS: &[PinnedKey] = &[
             },
         ],
     },
+    // The slots `rocm_core::trust_key` resolves a model recipe index's key from.
     PinnedKey {
-        name: "metadata",
-        canonical: "docs/keys/rocm-cli-metadata-public.pem",
+        name: "model-index-current",
+        canonical: "docs/keys/rocm-cli-model-index-current-public.pem",
         sources: &[Source {
-            path: "apps/rocm/src/therock/fetch.rs",
-            token: "PINNED_METADATA_PUBLIC_KEY_PEM",
+            path: "crates/rocm-core/src/model_catalog.rs",
+            token: "PINNED_MODEL_INDEX_PUBLIC_KEY_CURRENT",
+            embedding: Embedding::Rust,
+        }],
+    },
+    PinnedKey {
+        name: "model-index-next",
+        canonical: "docs/keys/rocm-cli-model-index-next-public.pem",
+        sources: &[Source {
+            path: "crates/rocm-core/src/model_catalog.rs",
+            token: "PINNED_MODEL_INDEX_PUBLIC_KEY_NEXT",
             embedding: Embedding::Rust,
         }],
     },
@@ -959,11 +970,15 @@ mod tests {
             Ok("the-next")
         );
 
-        let rust = "const PINNED_METADATA_PUBLIC_KEY_PEM: &str = \"the-meta\";\n";
+        let rust = "const PINNED_MODEL_INDEX_PUBLIC_KEY_CURRENT: &str = \"the-index\";\n";
         assert_eq!(
-            extract_constant(rust, "PINNED_METADATA_PUBLIC_KEY_PEM", Embedding::Rust)
-                .map(|c| c.value),
-            Ok("the-meta")
+            extract_constant(
+                rust,
+                "PINNED_MODEL_INDEX_PUBLIC_KEY_CURRENT",
+                Embedding::Rust
+            )
+            .map(|c| c.value),
+            Ok("the-index")
         );
 
         let ps = "$PinnedReleasePublicKeyCurrent = @\"\nthe-here\n\"@\n\
@@ -1002,19 +1017,24 @@ mod tests {
     }
 
     /// A second and third distinct key, used as the canonical next-release and
-    /// metadata keys.
+    /// model index keys.
     const NEXT_KEY: &str = "-----BEGIN PUBLIC KEY-----\n\
         MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnextnextnextnext+/\n\
         abcDEF0123456789nextnextnextnextnextnextnextnextnextnextABCD==\n\
         -----END PUBLIC KEY-----\n";
-    const META: &str = "-----BEGIN PUBLIC KEY-----\n\
-        MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmetametametameta+/\n\
-        abcDEF0123456789metametametametametametametametametametaABCD==\n\
+    const INDEX_KEY: &str = "-----BEGIN PUBLIC KEY-----\n\
+        MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAindexindexindexmeta+/\n\
+        abcDEF0123456789indexindexindexindexindexindexindexindexindexmetaABCD==\n\
         -----END PUBLIC KEY-----\n";
 
     const SH_CURRENT: &str = "PINNED_RELEASE_PUBLIC_KEY_CURRENT";
     const PS_CURRENT: &str = "$PinnedReleasePublicKeyCurrent";
-    const RS_META: &str = "PINNED_METADATA_PUBLIC_KEY_PEM";
+    const RS_CURRENT: &str = "PINNED_MODEL_INDEX_PUBLIC_KEY_CURRENT";
+    const RS_NEXT: &str = "PINNED_MODEL_INDEX_PUBLIC_KEY_NEXT";
+    /// The model index's NEXT slot, empty: a fixture that varies the CURRENT slot
+    /// and does not name the NEXT one gets it appended, so the Rust source holds
+    /// both slots the check reads.
+    const RS_DORMANT_NEXT: &str = "const PINNED_MODEL_INDEX_PUBLIC_KEY_NEXT: &str = \"\";\n";
 
     /// The file the check reads `token` from, taken from [`PINNED_KEYS`] so the
     /// tests follow the constant when it moves to another file.
@@ -1029,9 +1049,9 @@ mod tests {
             )
     }
 
-    /// The Rust file holding the metadata key.
+    /// The Rust file holding the model index keys.
     fn rs_path() -> &'static str {
-        source_path(RS_META)
+        source_path(RS_CURRENT)
     }
 
     /// The Rust file's name, as the shorter error fragments name it.
@@ -1041,7 +1061,7 @@ mod tests {
 
     /// A scratch repository with all three canonical keys published, so every
     /// slot is live rather than dormant.
-    fn scratch_repo(install_sh: &str, install_ps1: &str, therock_rs: &str) -> tempfile::TempDir {
+    fn scratch_repo(install_sh: &str, install_ps1: &str, index_rs: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::create_dir_all(root.join("docs/keys")).expect("mkdir docs/keys");
@@ -1051,13 +1071,18 @@ mod tests {
         for (file, key) in [
             ("rocm-cli-release-current-public.pem", SAMPLE),
             ("rocm-cli-release-next-public.pem", NEXT_KEY),
-            ("rocm-cli-metadata-public.pem", META),
+            ("rocm-cli-model-index-current-public.pem", INDEX_KEY),
         ] {
             std::fs::write(root.join("docs/keys").join(file), key).expect("write canonical key");
         }
         std::fs::write(root.join("install.sh"), install_sh).expect("write install.sh");
         std::fs::write(root.join("install.ps1"), install_ps1).expect("write install.ps1");
-        std::fs::write(rust, therock_rs).expect("write the Rust source");
+        let next = if index_rs.contains(RS_NEXT) {
+            ""
+        } else {
+            RS_DORMANT_NEXT
+        };
+        std::fs::write(rust, format!("{index_rs}{next}")).expect("write the Rust source");
         dir
     }
 
@@ -1097,15 +1122,15 @@ mod tests {
     }
 
     fn good_rs() -> String {
-        format!("const PINNED_METADATA_PUBLIC_KEY_PEM: &str = \"{META}\";\n")
+        format!("const {RS_CURRENT}: &str = \"{INDEX_KEY}\";\n")
     }
 
     /// Run the check over a scratch repo, require it to fail, and require the
     /// error to contain every `expected` fragment, so a test cannot pass on an
     /// unrelated failure in another slot.
     #[track_caller]
-    fn rejected(install_sh: &str, install_ps1: &str, therock_rs: &str, expected: &[&str]) {
-        let repo = scratch_repo(install_sh, install_ps1, therock_rs);
+    fn rejected(install_sh: &str, install_ps1: &str, index_rs: &str, expected: &[&str]) {
+        let repo = scratch_repo(install_sh, install_ps1, index_rs);
         let error = match check_pinned_keys(repo.path(), None) {
             Ok(messages) => panic!(
                 "the check passed, but the source trusts a different key than \
@@ -1122,8 +1147,8 @@ mod tests {
     }
 
     #[track_caller]
-    fn accepted(install_sh: &str, install_ps1: &str, therock_rs: &str) -> Vec<String> {
-        let repo = scratch_repo(install_sh, install_ps1, therock_rs);
+    fn accepted(install_sh: &str, install_ps1: &str, index_rs: &str) -> Vec<String> {
+        let repo = scratch_repo(install_sh, install_ps1, index_rs);
         check_pinned_keys(repo.path(), None).unwrap_or_else(|error| panic!("{error:#}"))
     }
 
@@ -1133,7 +1158,7 @@ mod tests {
         for expected in [
             "release-current: pinned in install.sh, install.ps1",
             "release-next: pinned in install.sh, install.ps1",
-            &format!("metadata: pinned in {}", rs_path()),
+            &format!("model-index-current: pinned in {}", rs_path()),
         ] {
             assert!(messages.iter().any(|m| m == expected), "{messages:?}");
         }
@@ -1157,18 +1182,14 @@ mod tests {
             let repo = scratch_repo(&sh, &ps, rs);
             for file in [
                 "rocm-cli-release-next-public.pem",
-                "rocm-cli-metadata-public.pem",
+                "rocm-cli-model-index-current-public.pem",
             ] {
                 std::fs::remove_file(repo.path().join("docs/keys").join(file)).expect("rm");
             }
             check_pinned_keys(repo.path(), None).map_err(|error| format!("{error:#}"))
         };
-        let messages = empty_next(
-            "",
-            "",
-            "const PINNED_METADATA_PUBLIC_KEY_PEM: &str = \"\";\n",
-        )
-        .expect("empty dormant slots pass");
+        let messages = empty_next("", "", &format!("const {RS_CURRENT}: &str = \"\";\n"))
+            .expect("empty dormant slots pass");
         assert!(
             messages.iter().any(|m| m
                 == "release-next: no canonical key yet — slots empty in install.sh, \
@@ -1176,23 +1197,15 @@ mod tests {
             "{messages:?}"
         );
 
-        let error = empty_next(
-            NEXT_KEY,
-            "",
-            "const PINNED_METADATA_PUBLIC_KEY_PEM: &str = \"\";\n",
-        )
-        .expect_err("a key pasted into a dormant shell slot must fail");
+        let error = empty_next(NEXT_KEY, "", &format!("const {RS_CURRENT}: &str = \"\";\n"))
+            .expect_err("a key pasted into a dormant shell slot must fail");
         assert!(
             error.contains("install.sh pins a key in PINNED_RELEASE_PUBLIC_KEY_NEXT on line 6")
                 && error.contains("holds no canonical key"),
             "{error}"
         );
-        let error = empty_next(
-            "",
-            NEXT_KEY,
-            "const PINNED_METADATA_PUBLIC_KEY_PEM: &str = \"\";\n",
-        )
-        .expect_err("a key pasted into a dormant PowerShell slot must fail");
+        let error = empty_next("", NEXT_KEY, &format!("const {RS_CURRENT}: &str = \"\";\n"))
+            .expect_err("a key pasted into a dormant PowerShell slot must fail");
         assert!(
             error.contains("install.ps1 pins a key in $PinnedReleasePublicKeyNext"),
             "{error}"
@@ -1200,7 +1213,54 @@ mod tests {
         let error = empty_next("", "", &good_rs())
             .expect_err("a key pasted into a dormant Rust slot must fail");
         assert!(
-            error.contains(&format!("{} pins a key in {RS_META}", rs_path())),
+            error.contains(&format!("{} pins a key in {RS_CURRENT}", rs_path())),
+            "{error}"
+        );
+    }
+
+    /// The Rust NEXT slot is compared like the others: once its canonical key is
+    /// published the slot must embed it, and until then it must stay empty.
+    #[test]
+    fn the_rust_next_slot_is_compared_with_its_canonical_key() {
+        let canonical_next = "docs/keys/rocm-cli-model-index-next-public.pem";
+        let current = format!("const {RS_CURRENT}: &str = \"{INDEX_KEY}\";\n");
+        let next = |key: &str| format!("{current}const {RS_NEXT}: &str = \"{key}\";\n");
+        let publish_next = |repo: &tempfile::TempDir| {
+            std::fs::write(repo.path().join(canonical_next), NEXT_KEY).expect("write next key");
+        };
+
+        let repo = scratch_repo(&good_sh(), &good_ps1(), &next(NEXT_KEY));
+        publish_next(&repo);
+        let messages = check_pinned_keys(repo.path(), None).unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(
+            messages
+                .iter()
+                .any(|m| m == &format!("model-index-next: pinned in {}", rs_path())),
+            "{messages:?}"
+        );
+
+        let repo = scratch_repo(&good_sh(), &good_ps1(), &next(&wrong()));
+        publish_next(&repo);
+        let error = format!(
+            "{:#}",
+            check_pinned_keys(repo.path(), None).expect_err("a wrong key in the slot must fail")
+        );
+        assert!(
+            error.contains(&format!("{} does not embed the canonical key", rs_path()))
+                && error.contains(RS_NEXT),
+            "{error}"
+        );
+
+        // With no canonical file behind it, a key in the slot is rejected.
+        let repo = scratch_repo(&good_sh(), &good_ps1(), &next(NEXT_KEY));
+        let error = format!(
+            "{:#}",
+            check_pinned_keys(repo.path(), None)
+                .expect_err("a key pasted into a dormant slot must fail")
+        );
+        assert!(
+            error.contains(&format!("{} pins a key in {RS_NEXT}", rs_path()))
+                && error.contains("holds no canonical key"),
             "{error}"
         );
     }
@@ -1239,7 +1299,7 @@ mod tests {
     #[test]
     fn rust_commented_canonical_above_a_different_const_is_rejected() {
         let rs = format!(
-            "// const {RS_META}: &str = \"{META}\";\nconst {RS_META}: &str = \"{}\";\n",
+            "// const {RS_CURRENT}: &str = \"{INDEX_KEY}\";\nconst {RS_CURRENT}: &str = \"{}\";\n",
             wrong()
         );
         rejected(
@@ -1248,7 +1308,7 @@ mod tests {
             &rs,
             &[
                 &format!("{} does not embed the canonical key", rs_path()),
-                &format!("{RS_META} (line 6)"),
+                &format!("{RS_CURRENT} (line 6)"),
             ],
         );
     }
@@ -1360,14 +1420,14 @@ mod tests {
             good_ps1()
         );
         let rs = format!(
-            "// {RS_META} stays \"empty\" until published.\n\
-             // const {RS_META}: &str = \"a retired key\";\n\
+            "// {RS_CURRENT} stays \"empty\" until published.\n\
+             // const {RS_CURRENT}: &str = \"a retired key\";\n\
              {}\
-             fn key() -> &'static str {{ {RS_META}.trim() }}\n\
-             fn empty() -> bool {{ {RS_META} == \"\" }}\n\
-             fn arm(k: &str) {{ match k {{ {RS_META} => {{}} _ => {{}} }} }}\n\
+             fn key() -> &'static str {{ {RS_CURRENT}.trim() }}\n\
+             fn empty() -> bool {{ {RS_CURRENT} == \"\" }}\n\
+             fn arm(k: &str) {{ match k {{ {RS_CURRENT} => {{}} _ => {{}} }} }}\n\
              const QUOTE: char = '\"';\n\
-             const OLD_{RS_META}: &str = \"other\";\n",
+             const OLD_{RS_CURRENT}: &str = \"other\";\n",
             good_rs()
         );
         accepted(&sh, &ps1, &rs);
@@ -1444,10 +1504,10 @@ mod tests {
         }
 
         for write in [
-            format!("fn f() {{ let {RS_META} = \"{w}\"; }}\n"),
-            format!("static {RS_META}: &str = \"{w}\";\n"),
-            format!("mod m {{ const {RS_META}: &str = \"{w}\"; }}\n"),
-            format!("/*\nconst {RS_META}: &str = \"{w}\";\n*/\n"),
+            format!("fn f() {{ let {RS_CURRENT} = \"{w}\"; }}\n"),
+            format!("static {RS_CURRENT}: &str = \"{w}\";\n"),
+            format!("mod m {{ const {RS_CURRENT}: &str = \"{w}\"; }}\n"),
+            format!("/*\nconst {RS_CURRENT}: &str = \"{w}\";\n*/\n"),
         ] {
             for rs in [
                 format!("{}{write}", good_rs()),
@@ -1457,7 +1517,7 @@ mod tests {
                     &good_sh(),
                     &good_ps1(),
                     &rs,
-                    &[rs_path(), RS_META, "2 times"],
+                    &[rs_path(), RS_CURRENT, "2 times"],
                 );
             }
         }
@@ -1477,8 +1537,8 @@ mod tests {
              $Global:PinnedReleasePublicKeyNext = \"{NEXT_KEY}\" # rotation slot\n"
         );
         for rs in [
-            format!("pub const {RS_META}: &str = \"{META}\"; // metadata trust root\n"),
-            format!("pub(crate) const {RS_META}: &str = \"{META}\";\n"),
+            format!("pub const {RS_CURRENT}: &str = \"{INDEX_KEY}\"; // index trust root\n"),
+            format!("pub(crate) const {RS_CURRENT}: &str = \"{INDEX_KEY}\";\n"),
         ] {
             accepted(&sh, &ps1, &rs);
         }
@@ -1545,8 +1605,8 @@ mod tests {
             );
         }
         for rs in [
-            format!("fn f() {{ let {RS_META}: &str = \"{META}\"; }}\n"),
-            format!("static {RS_META}: &str = \"{META}\";\n"),
+            format!("fn f() {{ let {RS_CURRENT}: &str = \"{INDEX_KEY}\"; }}\n"),
+            format!("static {RS_CURRENT}: &str = \"{INDEX_KEY}\";\n"),
         ] {
             rejected(
                 &good_sh(),
@@ -1669,12 +1729,12 @@ mod tests {
                 &good_sh(),
                 &good_ps1(),
                 &format!(
-                    "const {RS_META}: &str = \"{}\";\n",
-                    META.replace('\n', &format!("\n{indent}")).trim_end()
+                    "const {RS_CURRENT}: &str = \"{}\";\n",
+                    INDEX_KEY.replace('\n', &format!("\n{indent}")).trim_end()
                 ),
                 &[
                     &format!(
-                        "{} {RS_META} on line 1 has a key line that starts with whitespace",
+                        "{} {RS_CURRENT} on line 1 has a key line that starts with whitespace",
                         rs_file()
                     ),
                     "only install.ps1, which trims each line, may indent a pinned key",
@@ -1692,18 +1752,18 @@ mod tests {
             &good_sh(),
             &good_ps1(),
             &format!(
-                "const {RS_META}: &str = \"{}\";\n",
-                META.replace('\n', "\\n")
+                "const {RS_CURRENT}: &str = \"{}\";\n",
+                INDEX_KEY.replace('\n', "\\n")
             ),
         );
         rejected(
             &good_sh(),
             &good_ps1(),
             &format!(
-                "const {RS_META}: &str = \"{}\";\n",
-                META.replace('\n', "\\t")
+                "const {RS_CURRENT}: &str = \"{}\";\n",
+                INDEX_KEY.replace('\n', "\\t")
             ),
-            &[&format!("{} {RS_META} on line 1 holds `\\`", rs_file())],
+            &[&format!("{} {RS_CURRENT} on line 1 holds `\\`", rs_file())],
         );
     }
 
@@ -1726,10 +1786,10 @@ mod tests {
         rejected(
             &good_sh(),
             &good_ps1(),
-            &format!("const {RS_META}: &str = \"\";\n"),
+            &format!("const {RS_CURRENT}: &str = \"\";\n"),
             &[
                 &format!("{} does not embed the canonical key", rs_file()),
-                RS_META,
+                RS_CURRENT,
             ],
         );
     }
@@ -1808,9 +1868,9 @@ mod tests {
         rejected(
             &good_sh(),
             &good_ps1(),
-            &format!("const {RS_META}: &str = \"{META}\"; const X: u8 = 1;\n"),
+            &format!("const {RS_CURRENT}: &str = \"{INDEX_KEY}\"; const X: u8 = 1;\n"),
             &[&format!(
-                "{} assigns {RS_META} on line 1 to a string followed by",
+                "{} assigns {RS_CURRENT} on line 1 to a string followed by",
                 rs_file()
             )],
         );
@@ -1877,7 +1937,7 @@ mod tests {
         accepted(
             &sh(&format!("{SH_CURRENT}=\"{SAMPLE}\" # current trust root\n")),
             &ps1(&format!("{PS_CURRENT} = @\"\n{SAMPLE}\"@ # current\n")),
-            &format!("const {RS_META}: &str = \"{META}\"; // metadata trust root\n"),
+            &format!("const {RS_CURRENT}: &str = \"{INDEX_KEY}\"; // index trust root\n"),
         );
         accepted(
             &sh(&format!("{SH_CURRENT}=\"{SAMPLE}\";# current\n")),
@@ -2041,7 +2101,7 @@ mod tests {
 
     /// The real installers and Rust source pass as committed, and the check still
     /// bites on them. The copy takes every canonical key the repository
-    /// publishes, so this keeps holding once the NEXT or metadata key is added.
+    /// publishes, so this keeps holding once the NEXT or model index key is added.
     #[test]
     fn the_real_sources_pass_and_their_hardening_is_enforced() {
         let real = repo_root();
@@ -2502,7 +2562,7 @@ mod tests {
     /// A repository root holding the real canonical current release key and the
     /// given installer sources, for running [`check_pinned_keys`] — the real
     /// comparison — end to end. The other canonical keys are absent, so their
-    /// entries are dormant; the check still reads the metadata key's Rust
+    /// entries are dormant; the check still reads the model index keys' Rust
     /// source to confirm its slot is empty, so the layout holds one.
     fn release_layout(canonical: &str, sh: &str, ps1: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2515,8 +2575,11 @@ mod tests {
         let rust = dir.path().join(rs_path());
         std::fs::create_dir_all(rust.parent().expect("a parent"))
             .expect("create the Rust source dir");
-        std::fs::write(rust, "const PINNED_METADATA_PUBLIC_KEY_PEM: &str = \"\";\n")
-            .expect("write the dormant Rust source");
+        std::fs::write(
+            rust,
+            format!("const {RS_CURRENT}: &str = \"\";\n{RS_DORMANT_NEXT}"),
+        )
+        .expect("write the dormant Rust source");
         std::fs::write(dir.path().join("install.sh"), sh).expect("write install.sh");
         std::fs::write(dir.path().join("install.ps1"), ps1).expect("write install.ps1");
         dir
