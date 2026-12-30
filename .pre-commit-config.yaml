@@ -85,7 +85,7 @@ repos:
 
   # Python: lint + format every Python file in the repository.
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.7
+    rev: v0.17.8
     hooks:
       - id: ruff-check
         args: [--fix]
@@ -97,7 +97,7 @@ repos:
   # optional check; SC2310/SC2312 (set -e suppression in conditionals) are
   # excluded as they require risky restructuring of these setup scripts.
   - repo: https://github.com/shellcheck-py/shellcheck-py
-    rev: v0.11.0.1
+    rev: v0.12.0.1
     hooks:
       - id: shellcheck
         # Quote the excludes: an unquoted `--exclude=SC2310,SC2312` in a YAML
