@@ -90,9 +90,9 @@ rocm install sdk --version 10.0.0 --python-version 3.12")]
         prefix: Option<std::path::PathBuf>,
         /// TheRock package version to install; with none, the channel's newest
         /// build. A full version such as 10.1.0 installs that exact build; a
-        /// major.minor such as 10.1 installs the newest release of that line,
-        /// never a prerelease of it. An earlier ROCm 7 release such as 7.14.1
-        /// is supported, for a wheel install only.
+        /// major.minor such as 10.1 or 7.14 installs the newest release of
+        /// that line, never a prerelease of it. An earlier ROCm 7 release
+        /// such as 7.14.1 is supported, for a wheel install only.
         #[arg(long, conflicts_with = "build_date")]
         version: Option<String>,
         /// Pick the TheRock package built on this date; nightlies from before

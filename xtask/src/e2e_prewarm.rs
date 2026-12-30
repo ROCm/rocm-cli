@@ -561,6 +561,12 @@ fn slugify_like_runtime_key(pin: &str) -> String {
 
 /// Whether `runtime_key` names the exact pin the caller asked for.
 ///
+/// Unlike `rocm install sdk --version`, this tool's own `--version` (see its
+/// doc comment above in the `Prewarm` variant) only ever accepts one exact
+/// build, never a bare `major.minor` release line — so there is no line-pin
+/// shape for this match to diverge from, and nothing here needs to change if
+/// that ever does.
+///
 /// Runtime keys are slugified (`runtime_key`/`wheel_runtime_key` in
 /// `apps/rocm/src/therock.rs` both dash-join their fields), so a dotted
 /// `--version` like `7.11.0` shows up as `7-11-0` inside the key. A

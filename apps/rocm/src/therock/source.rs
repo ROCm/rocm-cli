@@ -748,6 +748,23 @@ mod tests {
         assert!(error.contains("--channel release"), "{error}");
     }
 
+    /// A release-line pin (`10.1`, no patch) names a release exactly as much
+    /// as an exact pin does, so it must hit the same nightly refusal above
+    /// rather than resolving — the routing table already asserts this pin
+    /// reaches the `Next` layout; this proves the refusal that layout itself
+    /// still fires once it gets there.
+    #[test]
+    fn rocm_10_release_line_pin_on_nightly_refuses_instead_of_resolving() {
+        let exact = family_for_test("gfx120X-all", Some("gfx1200"));
+        let pin = RuntimeVersionSelector::version("10.1").unwrap();
+
+        let error = select_source_layout(TheRockChannel::Nightly, &exact, Some(&pin))
+            .expect_err("a release-line pin names a release, which the next layout refuses")
+            .to_string();
+
+        assert!(error.contains("--channel release"), "{error}");
+    }
+
     /// A pinned nightly prerelease of a future major (e.g. a ROCm 10 alpha
     /// build) is routed by its build date, not its major: the legacy nightlies
     /// carry ROCm 10 alphas up to 2026-08-22. Gating on major alone would refuse

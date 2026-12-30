@@ -434,6 +434,12 @@ pub(super) fn parse_version_pin(value: &str) -> Option<ParsedVersionPin> {
 /// [`parse_version_for_ordering`] does, so the two do not disagree about one
 /// string. Both components must parse as numbers on their own: `10.1.0` leaves
 /// `1.0` as the minor and `10.1rc1` leaves `1rc1`, and neither is a number.
+///
+/// Stricter than `rocm_core::report`'s `major_minor` (a lenient leading-prefix
+/// read that keeps a bare major) and `rocm_core::diagnose::host`'s
+/// `release_line` (a regex match anywhere in the string): this one requires
+/// the whole pin to be exactly two numeric components, since anything looser
+/// would read an exact build like `10.1.0` as if it named the `10.1` line.
 fn pinned_release_line(value: &str) -> Option<[u64; 2]> {
     let value = value.split('+').next().unwrap_or(value).trim();
     let value = value.to_ascii_lowercase();
@@ -457,9 +463,10 @@ fn pinned_release_line(value: &str) -> Option<[u64; 2]> {
 ///   resolve to `10.1.0a20260823`. The release channel's own stable filter is
 ///   skipped once a pin is present (`select_rocm_version` in
 ///   `resolve/wheel.rs` hands a pinned install the whole listing), so this is
-///   the only place that check happens. `Post` is excluded with the
-///   prereleases, which is the same reading [`is_stable_runtime_version`] gives
-///   a post-release.
+///   the only place that check happens. `Post` is excluded alongside the
+///   prereleases, though not by an explicit check against it:
+///   [`parse_version`] never recognizes post-release syntax in the first
+///   place, so a post-release pin can only ever end up unparsed here too.
 pub(super) fn is_stable_release_in_line(version: &str, line: [u64; 2]) -> bool {
     let Some(key) = parse_version_for_ordering(version) else {
         return false;
