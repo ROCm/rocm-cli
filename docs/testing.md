@@ -140,7 +140,7 @@ holds more). Each file's module comment says what it sees and what it cannot:
 | A dash-TUI text field edits through `apply_char_key`; a new exception is a reviewed `ALLOWED` entry | [dash_text_edit_contract.rs](../xtask/src/dash_text_edit_contract.rs) | `cargo test -p xtask dash_text_edit_contract` |
 | `rocm` and `rocmd` reach an engine only through `run_engine_stdio`; no second stdio client | [engine_stdio_client_contract.rs](../xtask/src/engine_stdio_client_contract.rs), tests in [stdio_client.rs](../crates/rocm-engine-protocol/src/stdio_client.rs) | `cargo test -p xtask engine_stdio_client_contract` |
 | Every saved proptest case file belongs to a property test that reads it | [proptest_regressions_contract.rs](../xtask/src/proptest_regressions_contract.rs) | `cargo test -p xtask every_proptest_regression_file` |
-| Every `rocm`/`rocmd` command the CLI and its docs advise parses | [advised_commands.rs](../apps/rocm/src/advised_commands.rs) | `cargo test -p rocm --bin rocm advised_commands` |
+| Every `rocm`/`rocmd` command the CLI and its docs advise parses, and README and the docs advise no alias or hidden name | [advised_commands.rs](../apps/rocm/src/advised_commands.rs) | `cargo test -p rocm --bin rocm advised_commands` |
 | Each page of this guide stays within its size | [testing_guide_size.rs](../xtask/src/testing_guide_size.rs) | `cargo test -p xtask testing_guide_size` |
 
 When one of them fails, its failure message says what to change; the

@@ -12,7 +12,7 @@ yet.
 
 <!-- The sentence and synopsis block below are a deliberate copy of the README
      "ComfyUI (preview)" section; edit it and the README together. -->
-Install and manage ComfyUI for image generation (alias: `rocm comfy`):
+Install and manage ComfyUI for image generation:
 
 ```
 rocm comfyui install    [--runtime-id KEY] [--reinstall] [--dry-run] [--yes]
