@@ -12,6 +12,7 @@
 //! this feature exists to fix is a file being *left behind*, which a summary
 //! claiming success cannot reveal. No GPU, no network — mock lane.
 
+use e2e_cucumber::command_words as cmd;
 use std::path::PathBuf;
 
 use cucumber::{given, then, when};
@@ -199,7 +200,7 @@ async fn record_not_running(world: &mut E2eWorld) {
     plant_record(world, "failed");
     // Guard the premise: the default (live-only) list must NOT show it, or the
     // scenario would be exercising the running branch without saying so.
-    let listed = crate::run_rocm_ok(world, &["services", "list"]);
+    let listed = crate::run_rocm_ok(world, &[cmd::SERVICES, cmd::services::LIST]);
     assert!(
         !lists_live_server_row(&listed),
         "premise: the planted record must read as not running:\n{listed}"
@@ -212,7 +213,7 @@ async fn record_still_running(world: &mut E2eWorld) {
     // Guard the premise the other way: the default list shows only live
     // servers, so the record appearing here is the CLI's own statement that it
     // considers this server to be running.
-    let listed = crate::run_rocm_ok(world, &["services", "list"]);
+    let listed = crate::run_rocm_ok(world, &[cmd::SERVICES, cmd::services::LIST]);
     assert!(
         lists_live_server_row(&listed),
         "premise: the planted record must read as running:\n{listed}"
@@ -376,7 +377,10 @@ async fn launch_between_its_two_writes(world: &mut E2eWorld) {
 
 #[when("the user removes that local server record")]
 async fn remove_record(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["services", "remove", SERVICE_ID, "--yes"]);
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[cmd::SERVICES, cmd::services::REMOVE, SERVICE_ID, "--yes"],
+    );
     record(world, stdout, stderr, rc);
 }
 
@@ -389,7 +393,13 @@ async fn try_remove_record(world: &mut E2eWorld) {
 async fn preview_prune(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
-        &["services", "prune", "--older-than-hours", "0", "--dry-run"],
+        &[
+            cmd::SERVICES,
+            cmd::services::PRUNE,
+            "--older-than-hours",
+            "0",
+            "--dry-run",
+        ],
     );
     record(world, stdout, stderr, rc);
 }
@@ -398,7 +408,13 @@ async fn preview_prune(world: &mut E2eWorld) {
 async fn run_prune(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
-        &["services", "prune", "--older-than-hours", "0", "--yes"],
+        &[
+            cmd::SERVICES,
+            cmd::services::PRUNE,
+            "--older-than-hours",
+            "0",
+            "--yes",
+        ],
     );
     record(world, stdout, stderr, rc);
 }
@@ -407,7 +423,8 @@ async fn run_prune(world: &mut E2eWorld) {
 /// whose behaviour the README and the command's own summary describe.
 #[when("the user prunes with the default age rule")]
 async fn run_prune_default_age(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["services", "prune", "--yes"]);
+    let (stdout, stderr, rc) =
+        crate::run_rocm(world, &[cmd::SERVICES, cmd::services::PRUNE, "--yes"]);
     record(world, stdout, stderr, rc);
 }
 
@@ -434,7 +451,10 @@ async fn run_prune_any_age(world: &mut E2eWorld) {
         });
     }
     let started = std::time::Instant::now();
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["services", "prune", "--any-age", "--yes"]);
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[cmd::SERVICES, cmd::services::PRUNE, "--any-age", "--yes"],
+    );
     world.cli_elapsed = Some(started.elapsed());
     record(world, stdout, stderr, rc);
 }
@@ -512,7 +532,7 @@ async fn launch_lock_present(world: &mut E2eWorld) {
 
 #[then("the record no longer appears in the full list")]
 async fn record_not_listed(world: &mut E2eWorld) {
-    let listed = crate::run_rocm_ok(world, &["services", "list", "--all"]);
+    let listed = crate::run_rocm_ok(world, &[cmd::SERVICES, cmd::services::LIST, "--all"]);
     assert!(
         !listed.contains(SERVICE_ID),
         "the removed record must be gone from `rocm services list --all`:\n{listed}"
@@ -838,16 +858,20 @@ async fn record_with_running_process(world: &mut E2eWorld) {
 #[when("the user stops that local server while its process cannot be queried")]
 async fn stop_unqueryable(world: &mut E2eWorld) {
     script_unqueryable(world);
-    let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["services", "stop", SERVICE_ID, "--yes"]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &[cmd::SERVICES, cmd::services::STOP, SERVICE_ID, "--yes"],
+    );
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user removes that local server record while its process cannot be queried")]
 async fn remove_unqueryable(world: &mut E2eWorld) {
     script_unqueryable(world);
-    let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["services", "remove", SERVICE_ID, "--yes"]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &[cmd::SERVICES, cmd::services::REMOVE, SERVICE_ID, "--yes"],
+    );
     record(world, stdout, stderr, rc);
 }
 
@@ -856,7 +880,13 @@ async fn force_remove_unqueryable(world: &mut E2eWorld) {
     script_unqueryable(world);
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
-        &["services", "remove", SERVICE_ID, "--force", "--yes"],
+        &[
+            cmd::SERVICES,
+            cmd::services::REMOVE,
+            SERVICE_ID,
+            "--force",
+            "--yes",
+        ],
     );
     record(world, stdout, stderr, rc);
 }
@@ -864,8 +894,10 @@ async fn force_remove_unqueryable(world: &mut E2eWorld) {
 #[when("the user prunes every record whatever its age while its process cannot be queried")]
 async fn prune_unqueryable(world: &mut E2eWorld) {
     script_unqueryable(world);
-    let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["services", "prune", "--any-age", "--yes"]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &[cmd::SERVICES, cmd::services::PRUNE, "--any-age", "--yes"],
+    );
     record(world, stdout, stderr, rc);
 }
 
@@ -887,7 +919,13 @@ async fn prune_leaves_and_names_force(world: &mut E2eWorld) {
 async fn force_remove(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
-        &["services", "remove", SERVICE_ID, "--force", "--yes"],
+        &[
+            cmd::SERVICES,
+            cmd::services::REMOVE,
+            SERVICE_ID,
+            "--force",
+            "--yes",
+        ],
     );
     record(world, stdout, stderr, rc);
 }

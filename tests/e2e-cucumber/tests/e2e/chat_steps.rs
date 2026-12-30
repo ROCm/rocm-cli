@@ -6,6 +6,7 @@
 //! API and the `rocm chat` CLI.
 
 use cucumber::{given, then, when};
+use e2e_cucumber::command_words as cmd;
 use e2e_cucumber::mock_server::{
     MockServer, ServiceRecordOptions, chat_text_reply, chat_tool_call_reply,
 };
@@ -34,7 +35,7 @@ async fn setup_localhost_model(world: &mut E2eWorld) {
 
 #[when("the user checks for running services")]
 async fn user_checks_services(world: &mut E2eWorld) {
-    let (stdout, _, _) = crate::run_rocm(world, &["services", "list"]);
+    let (stdout, _, _) = crate::run_rocm(world, &[cmd::SERVICES, cmd::services::LIST]);
     world.cli_output = Some(stdout);
 }
 
@@ -77,7 +78,7 @@ async fn user_sends_oneshot_chat(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
-            "chat",
+            cmd::CHAT,
             "--provider",
             "local",
             "--model",
@@ -101,7 +102,7 @@ async fn user_pipes_oneshot_chat(world: &mut E2eWorld) {
     let model = world.model_name.clone().expect("no model name set");
     let (stdout, stderr, rc) = crate::run_rocm_with_stdin(
         world,
-        &["chat", "--provider", "local", "--model", &model],
+        &[cmd::CHAT, "--provider", "local", "--model", &model],
         PIPED_PROMPT_STDIN,
         &[],
     );
@@ -190,7 +191,7 @@ fn run_path_exists(world: &mut E2eWorld, arguments: &serde_json::Value) {
     let arguments = arguments.to_string();
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
-        &["mcp-call", "path_exists", "--arguments-json", &arguments],
+        &[cmd::MCP_CALL, "path_exists", "--arguments-json", &arguments],
     );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -325,7 +326,7 @@ async fn user_asks_which_models_run(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
-            "chat",
+            cmd::CHAT,
             "--provider",
             "local",
             "--model",
@@ -438,7 +439,7 @@ async fn user_asks_the_assistant_a_question(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
-            "chat",
+            cmd::CHAT,
             "--tools",
             "--provider",
             "local",
@@ -607,7 +608,7 @@ const LOCAL_CHAT_PROMPT: &str = "What is 17*23?";
 /// arguments in front, and keep stdout, stderr and the exit code for the `Then`
 /// steps; every scenario here expects a failure, which they check.
 fn run_local_chat_for_failure(world: &mut E2eWorld, extra: &[&str]) {
-    let mut args = vec!["chat"];
+    let mut args = vec![cmd::CHAT];
     args.extend_from_slice(extra);
     args.extend_from_slice(&["--provider", "local", "--prompt", LOCAL_CHAT_PROMPT]);
     let (stdout, stderr, rc) = crate::run_rocm(world, &args);

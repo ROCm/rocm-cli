@@ -4,6 +4,7 @@
 
 //! Steps for serving a model and listing the served model, shared across features.
 
+use e2e_cucumber::command_words as cmd;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
@@ -805,7 +806,7 @@ async fn user_serves_gpu_model_under_pty(world: &mut E2eWorld) {
     let _ = ensure_serve_port_free().await;
     // Summary mode (the interactive status line) is `stdout is a terminal` and
     // neither `--verbose` nor `--foreground`, so the PTY is the whole setup.
-    let session = TuiSession::spawn(world, &["serve", model, "--engine", engine, "--managed"])
+    let session = TuiSession::spawn(world, &[cmd::SERVE, model, "--engine", engine, "--managed"])
         .unwrap_or_else(|e| panic!("failed to spawn `rocm serve` under a pty: {e}"));
     world.tui = Some(session);
 }
@@ -845,7 +846,7 @@ async fn named_log_command_runs(world: &mut E2eWorld) {
         .unwrap_or_else(|| panic!("no service id after `rocm logs --service`:\n{screen}"));
     // Without `--follow`, which never returns. The same id and subcommand the
     // hint names, so a hint that points at nothing fails here.
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["logs", "--service", &id]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::LOGS, "--service", &id]);
     assert_eq!(
         rc, 0,
         "`rocm logs --service {id}` failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
@@ -903,7 +904,7 @@ async fn serve_with_startup_exit_stand_in(world: &mut E2eWorld) {
     let mut session = TuiSession::spawn_with_env(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             OOM_LAUNCH_MODEL,
             "--engine",
             "vllm",
@@ -1006,7 +1007,7 @@ async fn failure_names_log_command(world: &mut E2eWorld) {
 #[then("that log command shows the engine's last line")]
 async fn log_command_shows_engine_line(world: &mut E2eWorld) {
     let id = failed_launch_service_id(world);
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["logs", "--service", &id]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::LOGS, "--service", &id]);
     assert_eq!(
         rc, 0,
         "`rocm logs --service {id}` failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
@@ -1020,7 +1021,10 @@ async fn log_command_shows_engine_line(world: &mut E2eWorld) {
 #[then("the failed launch is recorded as stopped")]
 async fn failed_launch_recorded_stopped(world: &mut E2eWorld) {
     let id = failed_launch_service_id(world);
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["services", "list", "--all", "--json"]);
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[cmd::SERVICES, cmd::services::LIST, "--all", "--json"],
+    );
     assert_eq!(rc, 0, "`rocm services list --all --json` failed:\n{stderr}");
     let records: serde_json::Value = serde_json::from_str(&stdout)
         .unwrap_or_else(|e| panic!("services list --json did not parse: {e}\n{stdout}"));
@@ -1332,7 +1336,7 @@ async fn setup_lemonade_model(world: &mut E2eWorld) {
     // substring (the endpoint reports it as e.g. Qwen3-0.6B-Q4_0.gguf).
     serve_and_wait(
         world,
-        &["serve", model, "--engine", "lemonade", "--managed"],
+        &[cmd::SERVE, model, "--engine", "lemonade", "--managed"],
         model,
         "Qwen3-0.6B",
     )
@@ -1347,7 +1351,7 @@ async fn serve_lemonade_without_automations(world: &mut E2eWorld) {
     let stdout = serve_and_wait(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             "Qwen3-0.6B-GGUF",
             "--engine",
             "lemonade",
@@ -1387,7 +1391,7 @@ async fn serving_started_no_background_helper(world: &mut E2eWorld) {
         state.as_ref().is_none_or(|state| !state.running),
         "serve left a background helper recorded running: {state:?}"
     );
-    let status = crate::run_rocm_ok(world, &["daemon", "--status"]);
+    let status = crate::run_rocm_ok(world, &[cmd::DAEMON, "--status"]);
     assert!(
         status.contains("Status: not running"),
         "expected `rocm daemon --status` to report no helper, got:
@@ -1409,7 +1413,7 @@ async fn setup_lemonade_hf_checkpoint_model(world: &mut E2eWorld) {
     let model = "unsloth/Qwen3-0.6B-GGUF:Q4_0";
     serve_and_wait(
         world,
-        &["serve", model, "--engine", "lemonade", "--managed"],
+        &[cmd::SERVE, model, "--engine", "lemonade", "--managed"],
         model,
         "Qwen3-0.6B",
     )
@@ -1446,7 +1450,7 @@ async fn setup_small_assistant_by_short_name(world: &mut E2eWorld) {
     };
     let stdout = serve_and_wait(
         world,
-        &["serve", "qwen-small", "--managed"],
+        &[cmd::SERVE, "qwen-small", "--managed"],
         model,
         "Qwen2.5-1.5B",
     )
@@ -1500,7 +1504,7 @@ async fn serve_aim_canary_with_key(world: &mut E2eWorld, api_key: Option<&str>) 
     serve_and_wait_with_key(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             image,
             "--engine",
             "aim",
@@ -1620,7 +1624,7 @@ async fn serve_registered_on_its_own_port(world: &mut E2eWorld, model: &str, rea
     let (stdout, stderr, rc) = crate::run_rocm_bounded(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             model,
             "--engine",
             "lemonade",
@@ -1738,8 +1742,15 @@ fn scenario_registered_service(world: &E2eWorld) -> rocm_core::ManagedServiceRec
 #[when("the user stops the scenario's managed Lemonade service")]
 async fn stop_complex_model_service(world: &mut E2eWorld) {
     let record = scenario_registered_service(world);
-    let (stdout, stderr, rc) =
-        crate::run_rocm(world, &["services", "stop", &record.service_id, "--yes"]);
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[
+            cmd::SERVICES,
+            cmd::services::STOP,
+            &record.service_id,
+            "--yes",
+        ],
+    );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -1799,7 +1810,7 @@ async fn setup_large_gpu_model(world: &mut E2eWorld) {
         };
     serve_and_wait(
         world,
-        &["serve", model, "--engine", engine, "--managed"],
+        &[cmd::SERVE, model, "--engine", engine, "--managed"],
         model,
         ready_substr,
     )
@@ -1945,8 +1956,8 @@ const SERVICES_LIST_HELP_HEADER: &str = "==== rocm services list --help ====";
 
 #[when("the user reads the help of the serve and services list commands")]
 async fn read_serve_and_services_list_help(world: &mut E2eWorld) {
-    let serve = crate::run_rocm_ok(world, &["serve", "--help"]);
-    let list = crate::run_rocm_ok(world, &["services", "list", "--help"]);
+    let serve = crate::run_rocm_ok(world, &[cmd::SERVE, "--help"]);
+    let list = crate::run_rocm_ok(world, &[cmd::SERVICES, cmd::services::LIST, "--help"]);
     world.cli_output = Some(format!(
         "{SERVE_HELP_HEADER}\n{serve}\n{SERVICES_LIST_HELP_HEADER}\n{list}"
     ));
@@ -1993,7 +2004,7 @@ async fn assert_helps_name_the_runtime_list(world: &mut E2eWorld) {
 async fn assert_runtime_list_runs_and_names_the_active_runtime(world: &mut E2eWorld) {
     // On a host with no runtime the line still has to be there, saying none is
     // active: the listing that marks a runtime active is runtime-lifecycle-27's.
-    let out = crate::run_rocm_ok(world, &["runtimes", "list"]);
+    let out = crate::run_rocm_ok(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
     assert!(
         out.contains("active_runtime_key:"),
         "`rocm runtimes list` does not say which runtime is active:\n{out}"
@@ -2002,7 +2013,7 @@ async fn assert_runtime_list_runs_and_names_the_active_runtime(world: &mut E2eWo
 
 #[given("the served model has been detected")]
 async fn setup_model_detected(world: &mut E2eWorld) {
-    let (stdout, _, _) = crate::run_rocm(world, &["services", "list"]);
+    let (stdout, _, _) = crate::run_rocm(world, &[cmd::SERVICES, cmd::services::LIST]);
     let model = world.model_name.as_deref().unwrap_or("");
     assert!(
         stdout.contains(model),
@@ -2034,7 +2045,7 @@ const SHORT_NAME_UNDER_TEST: &str = "qwen2.5";
 fn serve_short_name(world: &E2eWorld, engine: &str) -> ServeRun {
     let (stdout, stderr, rc) = crate::run_rocm_bounded(
         world,
-        &["serve", SHORT_NAME_UNDER_TEST, "--engine", engine],
+        &[cmd::SERVE, SHORT_NAME_UNDER_TEST, "--engine", engine],
         e2e_cucumber::serve_log::serve_cli_budget(serve_timeout_for(world)),
     );
     ServeRun {
@@ -2066,13 +2077,13 @@ async fn user_serves_multiple_engines(world: &mut E2eWorld) {
 
 #[when("the user lists running services")]
 async fn user_lists_services(world: &mut E2eWorld) {
-    let (stdout, _, _) = crate::run_rocm(world, &["services", "list"]);
+    let (stdout, _, _) = crate::run_rocm(world, &[cmd::SERVICES, cmd::services::LIST]);
     world.cli_output = Some(stdout);
 }
 
 #[when("the user lists recommended models")]
 async fn user_lists_recommended_models(world: &mut E2eWorld) {
-    let stdout = crate::run_rocm_ok(world, &["model"]);
+    let stdout = crate::run_rocm_ok(world, &[cmd::MODEL]);
     world.cli_output = Some(stdout);
 }
 
@@ -2087,7 +2098,7 @@ async fn user_serves_default_engine(world: &mut E2eWorld) {
     let device_state = ensure_serve_port_free().await;
     let (stdout, stderr, rc) = crate::run_rocm_bounded(
         world,
-        &["serve", model, "--managed"],
+        &[cmd::SERVE, model, "--managed"],
         e2e_cucumber::serve_log::serve_cli_budget(serve_timeout_for(world)),
     );
     // The model the CLI resolved (what actually gets served) can differ from the
@@ -2150,7 +2161,7 @@ async fn user_serves_vllm_capable_default(world: &mut E2eWorld) {
     ensure_serve_port_free().await;
     let (stdout, stderr, rc) = crate::run_rocm_bounded(
         world,
-        &["serve", "Qwen/Qwen2.5-0.5B-Instruct", "--managed"],
+        &[cmd::SERVE, "Qwen/Qwen2.5-0.5B-Instruct", "--managed"],
         e2e_cucumber::serve_log::serve_cli_budget(serve_timeout_for(world)),
     );
     world.cli_output = Some(stdout);
@@ -2177,7 +2188,7 @@ async fn user_serves_with_failing_lemonade_preparation(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             "Qwen3-0.6B-GGUF",
             "--engine",
             "lemonade",
@@ -2194,7 +2205,7 @@ async fn user_serves_with_failing_lemonade_preparation(world: &mut E2eWorld) {
 async fn user_serves_with_automatic_port(world: &mut E2eWorld) {
     let (model, engine, _) = host_serve_target();
     let (stdout, stderr, rc) =
-        crate::run_rocm(world, &["serve", model, "--engine", engine, "--managed"]);
+        crate::run_rocm(world, &[cmd::SERVE, model, "--engine", engine, "--managed"]);
     world.automatic_port_guard.take();
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -2247,7 +2258,7 @@ async fn user_serves_hf_repo_without_variant(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             HF_REPO_WITHOUT_VARIANT,
             "--engine",
             "lemonade",
@@ -2311,7 +2322,7 @@ async fn user_previews_vllm_low_vram_serve_plan(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             "Qwen/Qwen2.5-0.5B-Instruct",
             "--engine",
             "vllm",
@@ -2355,7 +2366,7 @@ async fn assert_serve_plan_low_vram_warning(world: &mut E2eWorld) {
         "{}\n{}",
         e2e_cucumber::cli_failure_report(
             &[
-                "serve",
+                cmd::SERVE,
                 "<vllm model>",
                 "--engine",
                 "vllm",
@@ -2408,7 +2419,7 @@ async fn assert_serve_plan_names_memory_knob(world: &mut E2eWorld) {
 #[when("the user serves a model under the GPU-required default")]
 async fn user_serves_gpu_required(world: &mut E2eWorld) {
     let (model, engine, _) = host_serve_target();
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["serve", model, "--engine", engine]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::SERVE, model, "--engine", engine]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -2422,7 +2433,7 @@ async fn user_serves_gpu_required(world: &mut E2eWorld) {
 async fn user_serves_negative_temperature(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
-        &["serve", "sampling-check-model", "--temperature", "-1"],
+        &[cmd::SERVE, "sampling-check-model", "--temperature", "-1"],
     );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -2576,7 +2587,7 @@ async fn host_with_a_kfd_less_gfx90c(world: &mut E2eWorld) {
 #[when("the user is told to serve on Lemonade because this GPU has no ROCm build")]
 async fn user_follows_the_lemonade_advice(world: &mut E2eWorld) {
     let (install_stdout, install_stderr, install_rc) =
-        crate::run_rocm_with_scenario_env(world, &["install", "sdk", "--dry-run"]);
+        crate::run_rocm_with_scenario_env(world, &[cmd::INSTALL, cmd::install::SDK, "--dry-run"]);
     let refusal = format!("{install_stdout}\n{install_stderr}");
     assert_ne!(
         install_rc, 0,
@@ -2591,7 +2602,14 @@ async fn user_follows_the_lemonade_advice(world: &mut E2eWorld) {
     use_planted_host_root(world);
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
-        &["serve", "some-model", "--engine", "lemonade", "--gpu", "99"],
+        &[
+            cmd::SERVE,
+            "some-model",
+            "--engine",
+            "lemonade",
+            "--gpu",
+            "99",
+        ],
     );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -2616,7 +2634,7 @@ async fn assert_serve_accepted_the_drm_only_gpu(world: &mut E2eWorld) {
 }
 
 fn run_serve_aim(world: &mut E2eWorld, args: &[&str]) {
-    let mut full = vec!["serve"];
+    let mut full = vec![cmd::SERVE];
     full.extend_from_slice(args);
     full.extend_from_slice(&["--engine", "aim"]);
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &full);
@@ -2659,7 +2677,7 @@ async fn user_serves_with_masked_gpus(world: &mut E2eWorld) {
     let (model, engine, _) = host_serve_target();
     let (stdout, stderr, rc) = crate::run_rocm_with_env(
         world,
-        &["serve", model, "--engine", engine],
+        &[cmd::SERVE, model, "--engine", engine],
         &[("HIP_VISIBLE_DEVICES", "")],
     );
     world.cli_output = Some(stdout);
@@ -2672,8 +2690,10 @@ async fn user_serves_with_masked_gpus(world: &mut E2eWorld) {
 #[when("the user serves a model pinned to a GPU index that does not exist")]
 async fn user_serves_absent_gpu_index(world: &mut E2eWorld) {
     let (model, engine, _) = host_serve_target();
-    let (stdout, stderr, rc) =
-        crate::run_rocm(world, &["serve", model, "--engine", engine, "--gpu", "99"]);
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[cmd::SERVE, model, "--engine", engine, "--gpu", "99"],
+    );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -2686,7 +2706,7 @@ async fn user_serves_absent_gpu_index(world: &mut E2eWorld) {
 #[when("the user serves a model bound to a public interface without allowing public binding")]
 async fn user_serves_public_bind_no_optin(world: &mut E2eWorld) {
     let (stdout, stderr, rc) =
-        crate::run_rocm(world, &["serve", "some-model", "--host", "0.0.0.0"]);
+        crate::run_rocm(world, &[cmd::SERVE, "some-model", "--host", "0.0.0.0"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -2700,7 +2720,7 @@ async fn user_serves_public_bind_no_optin(world: &mut E2eWorld) {
 #[when("the user serves a model bound to a non-canonical host without an explicit port")]
 async fn user_serves_non_canonical_host_no_port(world: &mut E2eWorld) {
     let (stdout, stderr, rc) =
-        crate::run_rocm(world, &["serve", "some-model", "--host", "localhost"]);
+        crate::run_rocm(world, &[cmd::SERVE, "some-model", "--host", "localhost"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -2710,7 +2730,7 @@ async fn user_serves_non_canonical_host_no_port(world: &mut E2eWorld) {
 /// which also covers 65536 and non-numeric values via the same message.
 #[when("the user serves a model with an out-of-range port")]
 async fn user_serves_invalid_port(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["serve", "some-model", "--port", "0"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::SERVE, "some-model", "--port", "0"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -2724,7 +2744,7 @@ fn run_automatic_serve_in_window(world: &E2eWorld, window: &str) -> (String, Str
     // carried on, this must fail the scenario, not stall the lane.
     crate::run_rocm_bounded_with_env(
         world,
-        &["serve", model, "--engine", engine, "--managed"],
+        &[cmd::SERVE, model, "--engine", engine, "--managed"],
         &[(e2e_cucumber::port_block::SERVE_PORT_RANGE_ENV, window)],
         e2e_cucumber::serve_log::serve_cli_budget(serve_timeout_for(world)),
     )
@@ -2780,7 +2800,7 @@ async fn user_serves_explicit_reserved_port(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             model,
             "--engine",
             engine,
@@ -2805,7 +2825,7 @@ async fn user_serves_explicit_occupied_port(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             model,
             "--engine",
             engine,
@@ -2827,7 +2847,7 @@ async fn user_serves_runtime_and_env(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             "some-model",
             "--runtime-id",
             "therock-release:gfx942",
@@ -2853,7 +2873,7 @@ async fn user_serves_masked_gpu_index(world: &mut E2eWorld) {
     let (model, engine, _) = host_serve_target();
     let (stdout, stderr, rc) = crate::run_rocm_with_env(
         world,
-        &["serve", model, "--engine", engine, "--gpu", "1"],
+        &[cmd::SERVE, model, "--engine", engine, "--gpu", "1"],
         &[("HIP_VISIBLE_DEVICES", "0")],
     );
     world.cli_output = Some(stdout);
@@ -2877,7 +2897,7 @@ async fn user_serves_rocr_reindexed_gpu_index(world: &mut E2eWorld) {
     let (model, engine, _) = host_serve_target();
     let (stdout, stderr, rc) = crate::run_rocm_with_env(
         world,
-        &["serve", model, "--engine", engine, "--gpu", "1"],
+        &[cmd::SERVE, model, "--engine", engine, "--gpu", "1"],
         &[("ROCR_VISIBLE_DEVICES", "1")],
     );
     world.cli_output = Some(stdout);
@@ -2895,7 +2915,7 @@ async fn user_serves_with_rocr_hiding_hip_named_gpus(world: &mut E2eWorld) {
     let (model, engine, _) = host_serve_target();
     let (stdout, stderr, rc) = crate::run_rocm_with_env(
         world,
-        &["serve", model, "--engine", engine],
+        &[cmd::SERVE, model, "--engine", engine],
         &[("ROCR_VISIBLE_DEVICES", ""), ("HIP_VISIBLE_DEVICES", "0")],
     );
     world.cli_output = Some(stdout);
@@ -3036,7 +3056,7 @@ async fn attach_to_the_running_serve(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             LIVE_REUSE_MODEL,
             "--engine",
             "vllm",
@@ -3219,7 +3239,7 @@ async fn assert_no_runtime_manifest_written(world: &mut E2eWorld) {
 async fn user_serves_other_model_with_unrelated_service_live(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
-        &["serve", LEMONADE_SERVE_TARGET, "--engine", "lemonade"],
+        &[cmd::SERVE, LEMONADE_SERVE_TARGET, "--engine", "lemonade"],
     );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -3236,7 +3256,7 @@ async fn open_reuse_serve_summary(world: &mut E2eWorld) {
     let mut session = TuiSession::spawn(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             LIVE_REUSE_MODEL,
             "--engine",
             "vllm",
@@ -3268,7 +3288,7 @@ async fn user_serves_live_model_requiring_a_key(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             LIVE_REUSE_MODEL,
             "--engine",
             "vllm",
@@ -3311,7 +3331,7 @@ async fn user_serves_live_model_with_a_tool_call_parser(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             LIVE_REUSE_MODEL,
             "--engine",
             "vllm",
@@ -3349,7 +3369,14 @@ async fn user_serves_live_model_with_a_tool_call_parser(world: &mut E2eWorld) {
 async fn user_serves_live_model_on_absent_gpu_index(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
-        &["serve", LIVE_REUSE_MODEL, "--engine", "vllm", "--gpu", "99"],
+        &[
+            cmd::SERVE,
+            LIVE_REUSE_MODEL,
+            "--engine",
+            "vllm",
+            "--gpu",
+            "99",
+        ],
     );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -3364,7 +3391,7 @@ async fn user_serves_live_model_on_absent_gpu_index(world: &mut E2eWorld) {
 async fn user_serves_with_vllm(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
-        &["serve", "nonexistent-model-xyz", "--engine", "vllm"],
+        &[cmd::SERVE, "nonexistent-model-xyz", "--engine", "vllm"],
     );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -3375,8 +3402,10 @@ async fn user_serves_with_vllm(world: &mut E2eWorld) {
 /// the recording `uv` of serve-35 is the one an unrefused install would reach.
 #[when("the user installs the vLLM engine")]
 async fn user_installs_vllm(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["engines", "install", "vllm", "--yes"]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &[cmd::ENGINES, cmd::engines::INSTALL, "vllm", "--yes"],
+    );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -3446,7 +3475,7 @@ async fn assert_no_service_recorded(world: &mut E2eWorld) {
         records.is_empty(),
         "a refused serve must not record a service, found: {records:?}"
     );
-    let listed = crate::run_rocm_ok(world, &["services", "list", "--all"]);
+    let listed = crate::run_rocm_ok(world, &[cmd::SERVICES, cmd::services::LIST, "--all"]);
     assert!(
         !listed.contains("vllm-"),
         "a refused serve must not appear in `services list --all`:\n{listed}"
@@ -3562,7 +3591,7 @@ const SERVICES_LISTING_WAIT: Duration = Duration::from_secs(30);
 async fn list_services_until(world: &mut E2eWorld, done: impl Fn(&str) -> bool) -> bool {
     let deadline = Instant::now() + SERVICES_LISTING_WAIT;
     loop {
-        let (stdout, _, _) = crate::run_rocm(world, &["services", "list"]);
+        let (stdout, _, _) = crate::run_rocm(world, &[cmd::SERVICES, cmd::services::LIST]);
         let accepted = done(&stdout);
         world.cli_output = Some(stdout);
         if accepted {
@@ -3675,7 +3704,7 @@ fn anthropic_endpoint_row(listing: &str) -> Option<String> {
 /// costs nothing a failing step cannot afford.
 fn missing_anthropic_endpoint_evidence(world: &mut E2eWorld) -> String {
     let listing = world.cli_output.clone().unwrap_or_default();
-    let (records, _, _) = crate::run_rocm(world, &["services", "list", "--json"]);
+    let (records, _, _) = crate::run_rocm(world, &[cmd::SERVICES, cmd::services::LIST, "--json"]);
     let states = serde_json::from_str::<serde_json::Value>(&records)
         .ok()
         .and_then(|records| records.as_array().cloned())
@@ -4332,7 +4361,7 @@ async fn open_oom_launch_summary(world: &mut E2eWorld) {
     let mut session = TuiSession::spawn(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             OOM_LAUNCH_MODEL,
             "--engine",
             "vllm",
@@ -4570,7 +4599,7 @@ async fn serve_wait_on_gpu_fault_stand_in(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             OOM_LAUNCH_MODEL,
             "--engine",
             "vllm",
@@ -4695,7 +4724,7 @@ async fn serve_wait_on_the_running_server(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             LIVE_REUSE_MODEL,
             "--engine",
             "vllm",
@@ -4801,7 +4830,7 @@ async fn user_serves_the_failing_extension_launch(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             OOM_LAUNCH_MODEL,
             "--engine",
             "vllm",
@@ -4858,7 +4887,7 @@ async fn assert_extension_load_diagnose_command(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
         &[
-            "diagnose",
+            cmd::DIAGNOSE,
             "--symptom",
             rocm_core::VLLM_EXTENSION_LOAD_CANONICAL_SYMPTOM,
             "--json",
@@ -4918,7 +4947,7 @@ async fn open_summary_against_failing_engine(world: &mut E2eWorld) {
     let mut session = TuiSession::spawn(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             OOM_LAUNCH_MODEL,
             "--engine",
             "vllm",
@@ -4964,7 +4993,7 @@ async fn open_summary_against_answering_engine(world: &mut E2eWorld, extra: &[&s
         .port()
         .to_string();
     let mut args = vec![
-        "serve",
+        cmd::SERVE,
         OOM_LAUNCH_MODEL,
         "--engine",
         "vllm",
@@ -5007,7 +5036,7 @@ async fn serve_piped_against_answering_engine(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             OOM_LAUNCH_MODEL,
             "--engine",
             "vllm",
@@ -5028,7 +5057,7 @@ async fn serve_attached_on_vllm_with_scripted_engine(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             OOM_LAUNCH_MODEL,
             "--engine",
             "vllm",
@@ -5410,7 +5439,7 @@ async fn assert_short_name_expansion_per_engine(world: &mut E2eWorld) {
 
 #[then("the service appears with the correct model name and connection details")]
 async fn assert_service_in_list(world: &mut E2eWorld) {
-    let (stdout, _, _) = crate::run_rocm(world, &["services", "list"]);
+    let (stdout, _, _) = crate::run_rocm(world, &[cmd::SERVICES, cmd::services::LIST]);
     let model = world.model_name.as_deref().unwrap_or("");
     assert!(
         stdout.to_lowercase().contains(&model.to_lowercase()),
@@ -5521,7 +5550,7 @@ async fn assert_services_list_reports_device(world: &mut E2eWorld) {
     // whole listing (which is the evidence for the service having gone missing).
     let mut last_seen;
     let device = loop {
-        let (stdout, _, _) = crate::run_rocm(world, &["services", "list"]);
+        let (stdout, _, _) = crate::run_rocm(world, &[cmd::SERVICES, cmd::services::LIST]);
         match stdout
             .split("\n- ")
             .find(|block| block.to_lowercase().contains(&model.to_lowercase()))
@@ -5711,7 +5740,7 @@ async fn assert_past_attempts_reported(world: &mut E2eWorld) {
 async fn assert_endpoint_port(world: &mut E2eWorld) {
     let mock = world.mock.as_ref().expect("no mock server running");
     let port = mock.port();
-    let (stdout, _, _) = crate::run_rocm(world, &["services", "list"]);
+    let (stdout, _, _) = crate::run_rocm(world, &[cmd::SERVICES, cmd::services::LIST]);
     assert!(
         stdout.contains(&port.to_string()),
         "port {port} not found in services list:\n{stdout}"
@@ -5727,7 +5756,7 @@ async fn assert_next_automatic_port(world: &mut E2eWorld) {
         rc == 0,
         "{}",
         e2e_cucumber::cli_failure_report(
-            &["serve", "<model>", "--engine", "<engine>", "--managed"],
+            &[cmd::SERVE, "<model>", "--engine", "<engine>", "--managed"],
             rc,
             stdout,
             stderr,
@@ -5795,7 +5824,7 @@ async fn assert_vllm_default(world: &mut E2eWorld) {
         rc == 0,
         "{}",
         e2e_cucumber::cli_failure_report(
-            &["serve", "<default engine>", "--managed"],
+            &[cmd::SERVE, "<default engine>", "--managed"],
             rc,
             output,
             world.cli_stderr.as_deref().unwrap_or(""),
@@ -5964,7 +5993,7 @@ async fn user_serves_requiring_api_key(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             REUSE_REFUSAL_MODEL,
             "--engine",
             REUSE_REFUSAL_ENGINE,
@@ -5983,7 +6012,7 @@ async fn user_serves_other_explicit_port(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             REUSE_REFUSAL_MODEL,
             "--engine",
             REUSE_REFUSAL_ENGINE,
@@ -6060,8 +6089,15 @@ async fn plant_stopped_service_on_default_port(world: &mut E2eWorld) {
 
 #[when("the user restarts the stopped service")]
 async fn user_restarts_stopped_service(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) =
-        crate::run_rocm(world, &["services", "restart", "e2e-stopped", "--yes"]);
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[
+            cmd::SERVICES,
+            cmd::services::RESTART,
+            "e2e-stopped",
+            "--yes",
+        ],
+    );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -6117,7 +6153,12 @@ async fn assert_refused_with_stop_hint(world: &mut E2eWorld) {
 async fn assert_stop_hint_clears_the_service(world: &mut E2eWorld) {
     let stdout = crate::run_rocm_ok(
         world,
-        &["services", "stop", REUSE_REFUSAL_SERVICE_ID, "--yes"],
+        &[
+            cmd::SERVICES,
+            cmd::services::STOP,
+            REUSE_REFUSAL_SERVICE_ID,
+            "--yes",
+        ],
     );
     assert!(
         stdout.contains("stopped"),
@@ -6144,7 +6185,7 @@ async fn assert_stop_hint_clears_the_service(world: &mut E2eWorld) {
 
 #[when("the user serves a model with both --wait and --verbose")]
 async fn serve_wait_and_verbose(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["serve", "qwen", "--wait", "--verbose"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::SERVE, "qwen", "--wait", "--verbose"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -6387,7 +6428,7 @@ async fn user_serves_model_requiring_api_key(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_bounded(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             model,
             "--engine",
             engine,
@@ -6546,7 +6587,7 @@ async fn user_serves_expecting_scripted_crash(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             SCRIPTED_ENGINE_MODEL,
             "--engine",
             SCRIPTED_ENGINE,
@@ -6726,7 +6767,7 @@ async fn user_attaches_scripted_serve_in_background(world: &mut E2eWorld) {
     let port = scripted_engine_free_port();
     let mut cmd = Command::new(crate::rocm_binary());
     cmd.args([
-        "serve",
+        cmd::SERVE,
         SCRIPTED_ENGINE_MODEL,
         "--engine",
         SCRIPTED_ENGINE,
@@ -6812,7 +6853,10 @@ async fn another_shell_stops_scripted_service(world: &mut E2eWorld) {
         .scripted_service_id
         .clone()
         .expect("no scripted service_id captured while waiting for the attach to come up");
-    let stdout = crate::run_rocm_ok(world, &["services", "stop", &service_id, "--yes"]);
+    let stdout = crate::run_rocm_ok(
+        world,
+        &[cmd::SERVICES, cmd::services::STOP, &service_id, "--yes"],
+    );
     assert!(
         stdout.contains("stopped"),
         "the stop must report success:\n{stdout}"
@@ -6872,7 +6916,7 @@ async fn assert_scripted_stop_not_marked_failed(world: &mut E2eWorld) {
 
 #[when("the user serves a model under each device policy the command offers")]
 async fn user_serves_under_each_device_policy(world: &mut E2eWorld) {
-    let (help, _, _) = crate::run_rocm(world, &["serve", "--help"]);
+    let (help, _, _) = crate::run_rocm(world, &[cmd::SERVE, "--help"]);
     let policies = e2e_cucumber::help_text::advertised_values(&help, "device");
     // A harness guard, not the contract: `serve --help` has always advertised
     // some device policy, so an empty list means this step could not read the
@@ -6893,7 +6937,7 @@ async fn user_serves_under_each_device_policy(world: &mut E2eWorld) {
     for policy in &policies {
         let (stdout, stderr, rc) = crate::run_rocm(
             world,
-            &["serve", model, "--engine", engine, "--device", policy],
+            &[cmd::SERVE, model, "--engine", engine, "--device", policy],
         );
         transcript.push(format!("{policy}\t{rc}\t{stdout}{stderr}"));
     }
@@ -7075,7 +7119,7 @@ async fn refusal_names_a_fix_the_cli_explains(world: &mut E2eWorld) {
     // Run exactly what the user was told to run. An id the catalog does not
     // have exits 2 with "unknown fix id", so this is what proves the line is
     // live rather than well-formed.
-    let plan = crate::run_rocm_ok(world, &["fix", &fix_id]);
+    let plan = crate::run_rocm_ok(world, &[cmd::FIX, &fix_id]);
     assert!(
         plan.contains(&fix_id),
         "`rocm fix {fix_id}` does not answer for the id it was given:\n{plan}"

@@ -20,6 +20,7 @@
 //! `skill-08` reads one of the skill's eval replays (`evals/fixtures/`), the
 //! recorded `rocm fix` output an agent is graded against, as its expected value.
 
+use e2e_cucumber::command_words as cmd;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -584,7 +585,7 @@ async fn user_reports_unmatched_failure(world: &mut E2eWorld) {
 
 #[when("an agent asks the CLI which remediations it knows")]
 async fn agent_lists_remediations(world: &mut E2eWorld) {
-    let (stdout, _, rc) = crate::run_rocm(world, &["fix"]);
+    let (stdout, _, rc) = crate::run_rocm(world, &[cmd::FIX]);
     world.cli_output = Some(stdout);
     world.cli_rc = Some(rc);
 }
@@ -592,14 +593,14 @@ async fn agent_lists_remediations(world: &mut E2eWorld) {
 #[when("an agent asks the CLI to diagnose that report for tooling")]
 async fn agent_diagnoses_for_tooling(world: &mut E2eWorld) {
     let symptom = world.skill_symptom.clone().expect("no symptom set");
-    let (stdout, _, rc) = crate::run_rocm(world, &["diagnose", "--symptom", &symptom, "--json"]);
+    let (stdout, _, rc) = crate::run_rocm(world, &[cmd::DIAGNOSE, "--symptom", &symptom, "--json"]);
     world.cli_output = Some(stdout);
     world.cli_rc = Some(rc);
 }
 
 #[when("an agent inspects the machine for tooling")]
 async fn agent_examines_for_tooling(world: &mut E2eWorld) {
-    let (stdout, _, rc) = crate::run_rocm(world, &["examine", "--json"]);
+    let (stdout, _, rc) = crate::run_rocm(world, &[cmd::EXAMINE, "--json"]);
     world.cli_output = Some(stdout);
     world.cli_rc = Some(rc);
 }
@@ -1035,8 +1036,8 @@ async fn agent_previews_then_applies_without_agreement(world: &mut E2eWorld) {
         let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, args);
         Printed { stdout, stderr, rc }
     };
-    let dry_run = run(&["fix", &fix_id, "--dry-run"]);
-    let bare = run(&["fix", &fix_id]);
+    let dry_run = run(&[cmd::FIX, &fix_id, "--dry-run"]);
+    let bare = run(&[cmd::FIX, &fix_id]);
     let apply = world.skill_apply.as_mut().expect("no replay loaded");
     apply.dry_run = Some(dry_run);
     apply.bare = Some(bare);

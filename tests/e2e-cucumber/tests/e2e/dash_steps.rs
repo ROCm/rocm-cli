@@ -8,6 +8,7 @@
 //! screen, and clean exit — which the piped-`Command` steps structurally cannot.
 
 use cucumber::{given, then, when};
+use e2e_cucumber::command_words as cmd;
 use e2e_cucumber::mock_server::{MetricsMode, MockServer, ServiceRecordOptions, chat_message_text};
 use e2e_cucumber::polled_deadline::replay_entries_outlasting_cap;
 use std::time::{Duration, Instant};
@@ -795,7 +796,7 @@ async fn replay_missing_recording(world: &mut E2eWorld) {
     let _ = std::fs::remove_file(&missing);
     let path = missing.to_string_lossy().to_string();
     disable_lemonade_discovery_by_default(world);
-    let session = TuiSession::spawn(world, &["dash", "--replay", &path])
+    let session = TuiSession::spawn(world, &[cmd::DASH, "--replay", &path])
         .unwrap_or_else(|e| panic!("failed to spawn dash under a pty: {e}"));
     world.tui = Some(session);
 }
@@ -805,7 +806,7 @@ async fn open_dashboard_demo(world: &mut E2eWorld) {
     // `--demo` replays a deterministic synthetic session, so the dashboard
     // populates with no GPU and no daemon — a stable, mock-tier target.
     disable_lemonade_discovery_by_default(world);
-    let session = TuiSession::spawn(world, &["dash", "--demo"])
+    let session = TuiSession::spawn(world, &[cmd::DASH, "--demo"])
         .unwrap_or_else(|e| panic!("failed to open the dashboard: {e}"));
     world.tui = Some(session);
 }
@@ -1003,7 +1004,7 @@ fn replay_recorded_snapshots_with_host(
         .unwrap_or_else(|e| panic!("failed to write {}: {e}", recording.display()));
     let path = recording.to_string_lossy().to_string();
     disable_lemonade_discovery_by_default(world);
-    let session = TuiSession::spawn(world, &["dash", "--replay", &path])
+    let session = TuiSession::spawn(world, &[cmd::DASH, "--replay", &path])
         .unwrap_or_else(|e| panic!("failed to open the dashboard replaying a recording: {e}"));
     world.tui = Some(session);
 }
@@ -1116,7 +1117,7 @@ async fn open_dashboard_in_scenario_folder(world: &mut E2eWorld) {
         )
     });
     disable_lemonade_discovery_by_default(world);
-    let session = TuiSession::spawn_in(world, &["dash", "--demo"], &root)
+    let session = TuiSession::spawn_in(world, &[cmd::DASH, "--demo"], &root)
         .unwrap_or_else(|e| panic!("failed to open the dashboard in {}: {e}", root.display()));
     world.tui = Some(session);
 }
@@ -1161,7 +1162,7 @@ async fn open_dashboard_in_whitespace_named_folder(world: &mut E2eWorld) {
         )
     });
     disable_lemonade_discovery_by_default(world);
-    let session = TuiSession::spawn_in(world, &["dash", "--demo"], &cwd)
+    let session = TuiSession::spawn_in(world, &[cmd::DASH, "--demo"], &cwd)
         .unwrap_or_else(|e| panic!("failed to open the dashboard in {}: {e}", cwd.display()));
     world.tui = Some(session);
 }
@@ -1180,7 +1181,7 @@ async fn open_chat_naming_a_provider(world: &mut E2eWorld) {
 /// `rocm chat`, with `--chat-mock` when the scenario asked for the offline
 /// assistant, then `flags`, under a pseudo-terminal.
 fn open_chat_with_flags(world: &mut E2eWorld, flags: &[&str]) {
-    let mut args = vec!["chat"];
+    let mut args = vec![cmd::CHAT];
     if world.chat_use_mock {
         args.push("--chat-mock");
     }
@@ -1213,7 +1214,7 @@ async fn machine_with_no_gpu(world: &mut E2eWorld) {
 #[when("the user opens the dashboard")]
 async fn open_dashboard(world: &mut E2eWorld) {
     disable_lemonade_discovery_by_default(world);
-    let tui = TuiSession::spawn(world, &["dash"])
+    let tui = TuiSession::spawn(world, &[cmd::DASH])
         .unwrap_or_else(|e| panic!("failed to open the dashboard: {e}"));
     world.tui = Some(tui);
 }
@@ -2311,7 +2312,7 @@ async fn dashboard_connected(world: &mut E2eWorld) {
 /// second dashboard finds the first one's daemon there.
 #[when("the user opens a second dashboard")]
 async fn open_second_dashboard(world: &mut E2eWorld) {
-    let tui = TuiSession::spawn(world, &["dash"])
+    let tui = TuiSession::spawn(world, &[cmd::DASH])
         .unwrap_or_else(|e| panic!("failed to open a second dashboard: {e}"));
     world.second_tui = Some(tui);
 }
@@ -2910,7 +2911,7 @@ async fn decline_quit_prompt(world: &mut E2eWorld) {
 /// pass even if the service had actually stopped and merely left its record
 /// behind.
 fn managed_model_is_listed_as_running(world: &E2eWorld) -> (bool, String) {
-    let (stdout, _, _) = crate::run_rocm(world, &["services", "list", "--json"]);
+    let (stdout, _, _) = crate::run_rocm(world, &[cmd::SERVICES, cmd::services::LIST, "--json"]);
     let model = world
         .model_name
         .as_deref()
@@ -2956,7 +2957,10 @@ async fn managed_model_still_listed_as_running(world: &mut E2eWorld) {
 /// `"service_id": "e2e-mock"` — `mock_server.rs`'s `write_service_record_with`).
 #[when("the user runs the quit prompt's stop command")]
 async fn run_quit_prompt_stop_command(world: &mut E2eWorld) {
-    crate::run_rocm_ok(world, &["services", "stop", "e2e-mock", "--yes"]);
+    crate::run_rocm_ok(
+        world,
+        &[cmd::SERVICES, cmd::services::STOP, "e2e-mock", "--yes"],
+    );
 }
 
 /// The negation of `managed_model_still_listed_as_running`: proves the stop

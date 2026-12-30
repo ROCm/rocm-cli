@@ -6,6 +6,7 @@
 //! pasted error handed over on standard input or in a file instead of as a
 //! shell argument.
 
+use e2e_cucumber::command_words as cmd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -31,11 +32,11 @@ const HOSTILE_PASTE: &str = "-v \"HSA_STATUS_ERROR_INVALID_ISA\" isn't it? \
      $(echo ran > shell-ran-the-paste) & echo ran > shell-ran-the-paste";
 
 /// The args every piped run hands `rocm`, for the coverage report.
-const PIPED_ARGS: [&str; 4] = ["diagnose", "--symptom-file", "-", "--json"];
+const PIPED_ARGS: [&str; 4] = [cmd::DIAGNOSE, "--symptom-file", "-", "--json"];
 
 /// The terminal scenario's command, with the default `--top`, so the cause the
 /// paste scores is listed even where causes found on the host outrank it.
-const TERMINAL_ARGS: [&str; 3] = ["diagnose", "--symptom-file", "-"];
+const TERMINAL_ARGS: [&str; 3] = [cmd::DIAGNOSE, "--symptom-file", "-"];
 
 /// Rows of the terminal the paste is typed into: enough for the hint, the
 /// echoed paste and a whole report at the default `--top`, because these steps
@@ -134,7 +135,7 @@ fn platform_pipelines(rocm: &str, paste: &Path) -> Vec<(&'static str, Command)> 
 /// between: the reference every other route must agree with.
 fn diagnose_as_argument(world: &E2eWorld, paste: &str) -> serde_json::Value {
     let flag = format!("--symptom={paste}");
-    let stdout = crate::run_rocm_ok(world, &["diagnose", &flag, "--json"]);
+    let stdout = crate::run_rocm_ok(world, &[cmd::DIAGNOSE, &flag, "--json"]);
     let report: serde_json::Value = serde_json::from_str(&stdout)
         .unwrap_or_else(|e| panic!("diagnose --json did not emit JSON ({e}):\n{stdout}"));
     assert_eq!(
@@ -260,7 +261,7 @@ async fn diagnose_each_file(world: &mut E2eWorld) {
             .display()
             .to_string();
         let (stdout, stderr, rc) =
-            crate::run_rocm(world, &["diagnose", "--symptom-file", &path, "--json"]);
+            crate::run_rocm(world, &[cmd::DIAGNOSE, "--symptom-file", &path, "--json"]);
         run.rc = rc;
         run.stdout = stdout;
         run.stderr = stderr;
@@ -331,12 +332,12 @@ async fn terminal_paste_matches_argument(world: &mut E2eWorld) {
     // Establishes that the paste is recognised at all.
     diagnose_as_argument(world, &paste);
     let flag = format!("--symptom={paste}");
-    let reference = crate::run_rocm_ok(world, &["diagnose", &flag]);
+    let reference = crate::run_rocm_ok(world, &[cmd::DIAGNOSE, &flag]);
     // The comparison below shows the paste was used only if the paste changes
     // the report. Where causes found on the host alone would print the same
     // report, it could not tell a paste that was read from one that was
     // dropped, so that is a failure rather than a pass.
-    let without = crate::run_rocm_ok(world, &["diagnose"]);
+    let without = crate::run_rocm_ok(world, &[cmd::DIAGNOSE]);
     assert_ne!(
         squeeze(&reference),
         squeeze(&without),

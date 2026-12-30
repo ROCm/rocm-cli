@@ -40,6 +40,7 @@
 //! the pinned route, runtime-50) and a catalog address nothing listens on
 //! (runtime-49), with assertions on the sentence naming the step that failed.
 
+use e2e_cucumber::command_words as cmd;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
@@ -626,7 +627,7 @@ fn plant_older_wheel_runtime(world: &mut E2eWorld, family: &str) {
 
 #[when("the user checks for updates against the pip index")]
 async fn check_updates_against_pip_index(world: &mut E2eWorld) {
-    preview_ok(world, &["update"]).await;
+    preview_ok(world, &[cmd::UPDATE]).await;
 }
 
 #[when("the user previews applying the update to that wheel runtime")]
@@ -634,7 +635,7 @@ async fn preview_apply_update_to_older_wheel_runtime(world: &mut E2eWorld) {
     preview_ok(
         world,
         &[
-            "update",
+            cmd::UPDATE,
             "--apply",
             "--dry-run",
             "--runtime",
@@ -707,8 +708,8 @@ async fn install_pinned_wheel_without_confirming(world: &mut E2eWorld) {
     preview(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -775,7 +776,7 @@ async fn preview_apply_pending_update(world: &mut E2eWorld) {
     preview_ok(
         world,
         &[
-            "update",
+            cmd::UPDATE,
             "--apply",
             "--dry-run",
             "--runtime",
@@ -946,8 +947,8 @@ async fn install_tarball_sdk_under_pty(world: &mut E2eWorld) {
     let session = TuiSession::spawn(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -1110,8 +1111,8 @@ async fn preview_unpinned_wheel_install(world: &mut E2eWorld) {
     preview_ok(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -1131,8 +1132,8 @@ async fn preview_unpinned_wheel_install_asking_for_details(world: &mut E2eWorld)
     preview_ok(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -1167,8 +1168,8 @@ async fn preview_earlier_release_wheel_install(world: &mut E2eWorld) {
     preview_plan(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -1207,8 +1208,8 @@ async fn preview_pinned_wheel_install(world: &mut E2eWorld) {
     preview_ok(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -1230,8 +1231,8 @@ async fn preview_pinned_wheel_install_on_python_312(world: &mut E2eWorld) {
     preview_ok(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -1255,8 +1256,8 @@ async fn try_preview_earlier_release_wheel_install_on_python_313(world: &mut E2e
     preview(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -1310,8 +1311,8 @@ async fn preview_pinned_wheel_install_with_devel(world: &mut E2eWorld) {
     preview_ok(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -1356,8 +1357,8 @@ async fn preview_pinned_wheel_install_latest_next_version(world: &mut E2eWorld) 
     preview_ok(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -1377,8 +1378,8 @@ async fn try_preview_unpinned_wheel_install_with_group_family(world: &mut E2eWor
     preview(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -1402,8 +1403,8 @@ async fn preview_earlier_release_wheel_install_with_group_family(world: &mut E2e
     preview_plan(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -1426,8 +1427,8 @@ async fn try_preview_earlier_release_wheel_install_with_group_family(world: &mut
     preview(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -1482,8 +1483,8 @@ async fn preview_pinned_wheel_install_with_group_family(world: &mut E2eWorld) {
     preview(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -1503,8 +1504,8 @@ async fn preview_newer_pinned_wheel_install(world: &mut E2eWorld) {
     preview_ok(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -1524,8 +1525,8 @@ async fn try_preview_pinned_wheel_install(world: &mut E2eWorld) {
     preview(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -1545,8 +1546,8 @@ async fn preview_unpinned_tarball_install_for_arch(world: &mut E2eWorld) {
     preview_ok(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -1569,8 +1570,8 @@ async fn try_preview_earlier_release_tarball_install(world: &mut E2eWorld) {
     preview(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -1602,8 +1603,8 @@ async fn failure_points_to_a_wheel_install(world: &mut E2eWorld) {
     preview_plan(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -1628,8 +1629,8 @@ async fn preview_pinned_tarball_install(world: &mut E2eWorld) {
     preview_ok(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -1649,8 +1650,8 @@ async fn preview_pinned_tarball_install_with_group_family(world: &mut E2eWorld) 
     preview(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -1697,8 +1698,8 @@ async fn preview_unpinned_wheel_install_into(world: &mut E2eWorld, folder_name: 
     preview_ok(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -1803,7 +1804,7 @@ async fn list_runtimes_with_startup_update_check_on(world: &mut E2eWorld) {
         "ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK is set in the environment running the suite, \
          which would switch off the check this scenario is about; unset it"
     );
-    preview_ok(world, &["runtimes", "list"]).await;
+    preview_ok(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]).await;
 }
 
 #[then("the command succeeds and lists the runtime")]
@@ -2023,8 +2024,8 @@ async fn try_preview_earlier_release_wheel_install(world: &mut E2eWorld) {
     preview(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -2598,8 +2599,8 @@ async fn user_installs_sdk_from_next_source_auto_detected(world: &mut E2eWorld) 
     // falls back to `detect_host_gfx_target()` when nothing overrides it, so
     // the runner's real GPU is what picks the exact arch the next layout needs.
     let args = [
-        "install",
-        "sdk",
+        cmd::INSTALL,
+        cmd::install::SDK,
         "--channel",
         "release",
         "--format",
@@ -2635,7 +2636,7 @@ async fn assert_install_used_next_source(world: &mut E2eWorld) {
 
 #[then("the install requested the device extras for this host's detected GPU")]
 async fn assert_install_used_detected_device_target(world: &mut E2eWorld) {
-    let (examine_stdout, _, _) = crate::run_rocm(world, &["examine", "--verbose"]);
+    let (examine_stdout, _, _) = crate::run_rocm(world, &[cmd::EXAMINE, "--verbose"]);
     let detected = examine_stdout
         .lines()
         .find_map(|line| line.trim().strip_prefix("detected_gfx_target: "))
@@ -2719,7 +2720,13 @@ async fn user_reinstalls_vllm(world: &mut E2eWorld) {
     // `--reinstall` so the adapter's ROCm 10.x discovery route (dry-run
     // resolve, then reinstall pinned to what that reported) runs even though
     // the SDK install above may already have installed vLLM once.
-    let args = ["engines", "install", "vllm", "--reinstall", "--yes"];
+    let args = [
+        cmd::ENGINES,
+        cmd::engines::INSTALL,
+        "vllm",
+        "--reinstall",
+        "--yes",
+    ];
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(world, &args).await;
     assert!(
         rc == 0,
@@ -2772,8 +2779,8 @@ async fn preview_unpinned_tarball_install(world: &mut E2eWorld) {
     preview_ok(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -2894,8 +2901,8 @@ async fn try_preview_earlier_nightly_tarball_install(world: &mut E2eWorld) {
     preview(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "nightly",
             "--format",
@@ -2942,8 +2949,8 @@ async fn failure_points_to_a_wheel_install_for_the_earlier_nightly(world: &mut E
 
 fn nightly_wheel_preview_args<'a>(pin: &[&'a str]) -> Vec<&'a str> {
     let mut args = vec![
-        "install",
-        "sdk",
+        cmd::INSTALL,
+        cmd::install::SDK,
         "--channel",
         "nightly",
         "--format",
@@ -3188,8 +3195,8 @@ async fn network_re_signs_https(world: &mut E2eWorld) {
 }
 
 const ROCM_10_PREVIEW: [&str; 11] = [
-    "install",
-    "sdk",
+    cmd::INSTALL,
+    cmd::install::SDK,
     "--channel",
     "release",
     "--format",
@@ -3290,8 +3297,8 @@ async fn uv_resolved_on_the_second_try(world: &mut E2eWorld) {
 }
 
 const EARLIER_RELEASE_PREVIEW: [&str; 11] = [
-    "install",
-    "sdk",
+    cmd::INSTALL,
+    cmd::install::SDK,
     "--channel",
     "release",
     "--format",
@@ -3464,8 +3471,8 @@ async fn try_preview_unpinned_wheel_install_for_arch(world: &mut E2eWorld) {
     preview(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",
@@ -3483,8 +3490,8 @@ async fn try_preview_unpinned_tarball_install_for_arch(world: &mut E2eWorld) {
     preview(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",

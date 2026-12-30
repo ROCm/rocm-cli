@@ -18,6 +18,7 @@
 //! fails before the scenario's own stop. A `rocm comfyui stop` that did its
 //! job leaves nothing for teardown to do.
 
+use e2e_cucumber::command_words as cmd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -158,12 +159,17 @@ async fn install_output_reports_the_gpu(world: &mut E2eWorld) {
 /// The ComfyUI folder as `rocm comfyui status` names it, which is where the
 /// checkpoint goes.
 fn comfyui_folder(world: &E2eWorld) -> PathBuf {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["comfyui", "status"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::COMFYUI, cmd::comfyui::STATUS]);
     assert_eq!(
         rc,
         0,
         "{}",
-        e2e_cucumber::cli_failure_report(&["comfyui", "status"], rc, &stdout, &stderr)
+        e2e_cucumber::cli_failure_report(
+            &[cmd::COMFYUI, cmd::comfyui::STATUS],
+            rc,
+            &stdout,
+            &stderr
+        )
     );
     comfyui_gpu::folder_from_status(&stdout).unwrap_or_else(|| {
         panic!("could not find the ComfyUI folder from `rocm comfyui status`:\n{stdout}")
@@ -316,12 +322,17 @@ async fn endpoint_reports_the_gpu(world: &mut E2eWorld) {
 
 #[then("ComfyUI status says it is running at that address")]
 async fn status_says_running(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["comfyui", "status"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::COMFYUI, cmd::comfyui::STATUS]);
     assert_eq!(
         rc,
         0,
         "{}",
-        e2e_cucumber::cli_failure_report(&["comfyui", "status"], rc, &stdout, &stderr)
+        e2e_cucumber::cli_failure_report(
+            &[cmd::COMFYUI, cmd::comfyui::STATUS],
+            rc,
+            &stdout,
+            &stderr
+        )
     );
     if let Err(why) = comfyui_gpu::check_status_output(&stdout, HOST, started_port(world)) {
         panic!("{why}");
@@ -330,7 +341,7 @@ async fn status_says_running(world: &mut E2eWorld) {
 
 #[then("ComfyUI's logs show a saved app log")]
 async fn logs_show_a_saved_log(world: &mut E2eWorld) {
-    let args = ["comfyui", "logs", "--lines", "80"];
+    let args = [cmd::COMFYUI, cmd::comfyui::LOGS, "--lines", "80"];
     let (stdout, stderr, rc) = crate::run_rocm(world, &args);
     assert_eq!(
         rc,

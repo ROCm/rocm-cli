@@ -11,6 +11,7 @@
 //! network — mock lane.
 
 use cucumber::{then, when};
+use e2e_cucumber::command_words as cmd;
 
 use crate::E2eWorld;
 
@@ -57,7 +58,7 @@ async fn says_not_found(world: &mut E2eWorld, service_id: String) {
 /// really has no row for the id.
 #[then(expr = "the full list really has no local server named {string}")]
 async fn full_list_lacks(world: &mut E2eWorld, service_id: String) {
-    let listed = crate::run_rocm_ok(world, &["services", "list", "--all"]);
+    let listed = crate::run_rocm_ok(world, &[cmd::SERVICES, cmd::services::LIST, "--all"]);
     assert!(
         !listed.contains(&service_id),
         "the list the error points at names `{service_id}`:\n{listed}"

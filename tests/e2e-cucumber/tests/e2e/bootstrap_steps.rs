@@ -7,6 +7,7 @@
 //! needs no PTY.
 
 use cucumber::{then, when};
+use e2e_cucumber::command_words as cmd;
 
 use crate::E2eWorld;
 
@@ -14,7 +15,7 @@ use crate::E2eWorld;
 async fn run_bootstrap_setup_no_tty(world: &mut E2eWorld) {
     // `run_rocm` pipes the child's stdio, so `interactive_terminal()` sees no
     // TTY — the same shape every CI runner or script invocation has.
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["bootstrap", "setup"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::BOOTSTRAP, cmd::bootstrap::SETUP]);
     assert_eq!(
         rc, 0,
         "bootstrap setup without a terminal must not fail:\nstdout:\n{stdout}\nstderr:\n{stderr}"

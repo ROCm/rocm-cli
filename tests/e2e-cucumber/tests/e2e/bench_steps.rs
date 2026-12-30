@@ -10,6 +10,7 @@
 //! route was only invisible because the failures were swallowed.
 
 use cucumber::{given, then, when};
+use e2e_cucumber::command_words as cmd;
 use e2e_cucumber::mock_server::MockServer;
 
 use crate::E2eWorld;
@@ -105,8 +106,8 @@ fn run_bench(world: &mut E2eWorld, endpoint: &str, out: Option<&std::path::Path>
     // default; the explicit model avoids depending on the endpoint's
     // model-listing route, which the rejecting server deliberately fails.
     let mut args = vec![
-        "bench",
-        "load",
+        cmd::BENCH,
+        cmd::bench::LOAD,
         "--endpoint",
         endpoint,
         "--model",

@@ -12,6 +12,7 @@
 //! exercisable on the mock lane. Contracts verified against the running Linux
 //! binary (EAI-8072). Related EAI-7404.
 
+use e2e_cucumber::command_words as cmd;
 use std::path::{Path, PathBuf};
 
 use cucumber::{given, then, when};
@@ -473,8 +474,8 @@ async fn two_runtimes_second_active(world: &mut E2eWorld) {
     plant_runtime(world, SECOND_KEY, SECOND_FAMILY, PLANTED_VERSION);
     // Activate first, then second, so `previous_runtime_key` records the first —
     // the state rollback must return to.
-    crate::run_rocm_ok(world, &["runtimes", "activate", FIRST_KEY]);
-    crate::run_rocm_ok(world, &["runtimes", "activate", SECOND_KEY]);
+    crate::run_rocm_ok(world, &[cmd::RUNTIMES, cmd::runtimes::ACTIVATE, FIRST_KEY]);
+    crate::run_rocm_ok(world, &[cmd::RUNTIMES, cmd::runtimes::ACTIVATE, SECOND_KEY]);
 }
 
 /// Nothing to plant: each scenario starts from an empty isolated root. Asserted
@@ -627,7 +628,7 @@ async fn marker_cannot_be_written(world: &mut E2eWorld) {
 
 #[given("the first runtime is active")]
 async fn first_runtime_active(world: &mut E2eWorld) {
-    crate::run_rocm_ok(world, &["runtimes", "activate", FIRST_KEY]);
+    crate::run_rocm_ok(world, &[cmd::RUNTIMES, cmd::runtimes::ACTIVATE, FIRST_KEY]);
 }
 
 /// Make `load_managed_services` fail, by planting a DIRECTORY where it expects a
@@ -766,8 +767,10 @@ async fn slow_and_good_sdk_runtimes(world: &mut E2eWorld) {
 #[when("the user activates the ROCm SDK 10.2.0 runtime")]
 async fn activate_slow_sdk(world: &mut E2eWorld) {
     push_simulated_host_root(world);
-    let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["runtimes", "activate", SLOW_SDK_KEY]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &[cmd::RUNTIMES, cmd::runtimes::ACTIVATE, SLOW_SDK_KEY],
+    );
     record(world, stdout, stderr, rc);
 }
 
@@ -776,8 +779,10 @@ async fn activate_slow_sdk(world: &mut E2eWorld) {
 #[when("the user activates the ROCm SDK 10.1.0 runtime")]
 async fn activate_good_sdk(world: &mut E2eWorld) {
     push_simulated_host_root(world);
-    let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["runtimes", "activate", GOOD_SDK_KEY]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &[cmd::RUNTIMES, cmd::runtimes::ACTIVATE, GOOD_SDK_KEY],
+    );
     record(world, stdout, stderr, rc);
 }
 
@@ -813,14 +818,21 @@ async fn good_sdk_is_active(world: &mut E2eWorld) {
 /// follows is about the host.
 #[given("the ROCm SDK 10.1.0 runtime is active after the ROCm SDK 10.2.0 runtime")]
 async fn good_sdk_active_after_slow_sdk(world: &mut E2eWorld) {
-    crate::run_rocm_ok(world, &["runtimes", "activate", SLOW_SDK_KEY]);
-    crate::run_rocm_ok(world, &["runtimes", "activate", GOOD_SDK_KEY]);
+    crate::run_rocm_ok(
+        world,
+        &[cmd::RUNTIMES, cmd::runtimes::ACTIVATE, SLOW_SDK_KEY],
+    );
+    crate::run_rocm_ok(
+        world,
+        &[cmd::RUNTIMES, cmd::runtimes::ACTIVATE, GOOD_SDK_KEY],
+    );
 }
 
 #[when("the user rolls back on that host")]
 async fn rollback_on_simulated_host(world: &mut E2eWorld) {
     push_simulated_host_root(world);
-    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["runtimes", "rollback"]);
+    let (stdout, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &[cmd::RUNTIMES, cmd::runtimes::ROLLBACK]);
     record(world, stdout, stderr, rc);
 }
 
@@ -852,7 +864,10 @@ async fn slow_sdk_is_active(world: &mut E2eWorld) {
 
 #[given("the ROCm SDK 10.2.0 runtime is active")]
 async fn slow_sdk_is_made_active(world: &mut E2eWorld) {
-    crate::run_rocm_ok(world, &["runtimes", "activate", SLOW_SDK_KEY]);
+    crate::run_rocm_ok(
+        world,
+        &[cmd::RUNTIMES, cmd::runtimes::ACTIVATE, SLOW_SDK_KEY],
+    );
 }
 
 /// `serving_steps.rs`'s "the user serves a model with Lemonade", on the simulated
@@ -863,7 +878,7 @@ async fn serve_with_lemonade_on_simulated_host(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             "Qwen3-0.6B-GGUF",
             "--engine",
             "lemonade",
@@ -925,19 +940,22 @@ async fn activation_has_no_slow_sdk_warning(world: &mut E2eWorld) {
 
 #[when("the user activates the first runtime")]
 async fn activate_first(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["runtimes", "activate", FIRST_KEY]);
+    let (stdout, stderr, rc) =
+        crate::run_rocm(world, &[cmd::RUNTIMES, cmd::runtimes::ACTIVATE, FIRST_KEY]);
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user activates the second runtime")]
 async fn activate_second(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["runtimes", "activate", SECOND_KEY]);
+    let (stdout, stderr, rc) =
+        crate::run_rocm(world, &[cmd::RUNTIMES, cmd::runtimes::ACTIVATE, SECOND_KEY]);
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user activates the second runtime again")]
 async fn activate_second_again(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["runtimes", "activate", SECOND_KEY]);
+    let (stdout, stderr, rc) =
+        crate::run_rocm(world, &[cmd::RUNTIMES, cmd::runtimes::ACTIVATE, SECOND_KEY]);
     record(world, stdout, stderr, rc);
 }
 
@@ -957,8 +975,10 @@ const ESCAPED_RUNTIME_NAME_SHOWN: &str = "release-tarball-gfx942-copy";
 
 #[when("the user tries to activate a runtime whose name carries terminal escape sequences")]
 async fn activate_escaped_name(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) =
-        crate::run_rocm(world, &["runtimes", "activate", ESCAPED_RUNTIME_NAME]);
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[cmd::RUNTIMES, cmd::runtimes::ACTIVATE, ESCAPED_RUNTIME_NAME],
+    );
     record(world, stdout, stderr, rc);
 }
 
@@ -966,7 +986,12 @@ async fn activate_escaped_name(world: &mut E2eWorld) {
 async fn activate_restart_services_without_yes(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
-        &["runtimes", "activate", FIRST_KEY, "--restart-services"],
+        &[
+            cmd::RUNTIMES,
+            cmd::runtimes::ACTIVATE,
+            FIRST_KEY,
+            "--restart-services",
+        ],
     );
     record(world, stdout, stderr, rc);
 }
@@ -976,7 +1001,13 @@ async fn activate_current_restart_services(world: &mut E2eWorld) {
     let key = active_runtime_key(world);
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
-        &["runtimes", "activate", &key, "--restart-services", "--yes"],
+        &[
+            cmd::RUNTIMES,
+            cmd::runtimes::ACTIVATE,
+            &key,
+            "--restart-services",
+            "--yes",
+        ],
     );
     // A restart that fails on the port its server just released leaves the
     // reason in the CLI's output but not what held the port: read that now, for
@@ -998,8 +1029,8 @@ async fn activate_second_restart_services(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
-            "runtimes",
-            "activate",
+            cmd::RUNTIMES,
+            cmd::runtimes::ACTIVATE,
             SECOND_KEY,
             "--restart-services",
             "--yes",
@@ -1012,14 +1043,17 @@ async fn activate_second_restart_services(world: &mut E2eWorld) {
 /// refuses it at parse time (`requires = "restart_services"`).
 #[when("the user tries to activate the first runtime with only --yes")]
 async fn activate_first_with_only_yes(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) =
-        crate::run_rocm(world, &["runtimes", "activate", FIRST_KEY, "--yes"]);
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[cmd::RUNTIMES, cmd::runtimes::ACTIVATE, FIRST_KEY, "--yes"],
+    );
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user tries to roll back with only --yes")]
 async fn rollback_with_only_yes(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["runtimes", "rollback", "--yes"]);
+    let (stdout, stderr, rc) =
+        crate::run_rocm(world, &[cmd::RUNTIMES, cmd::runtimes::ROLLBACK, "--yes"]);
     record(world, stdout, stderr, rc);
 }
 
@@ -1043,39 +1077,47 @@ async fn rollback_with_only_yes(world: &mut E2eWorld) {
 #[when("the user re-activates that runtime")]
 async fn reactivate_current_runtime(world: &mut E2eWorld) {
     let key = active_runtime_key(world);
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["runtimes", "activate", &key]);
+    let (stdout, stderr, rc) =
+        crate::run_rocm(world, &[cmd::RUNTIMES, cmd::runtimes::ACTIVATE, &key]);
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user tries to roll back restarting services without confirming")]
 async fn rollback_restart_services_without_yes(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) =
-        crate::run_rocm(world, &["runtimes", "rollback", "--restart-services"]);
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[cmd::RUNTIMES, cmd::runtimes::ROLLBACK, "--restart-services"],
+    );
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user rolls back")]
 async fn rollback(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["runtimes", "rollback"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::RUNTIMES, cmd::runtimes::ROLLBACK]);
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user activates a runtime with a selector that matches both only by letter case")]
 async fn activate_by_case_only_selector(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) =
-        crate::run_rocm(world, &["runtimes", "activate", CASE_ONLY_SELECTOR]);
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[cmd::RUNTIMES, cmd::runtimes::ACTIVATE, CASE_ONLY_SELECTOR],
+    );
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user activates one of them by its exact key")]
 async fn activate_upper_twin_exactly(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["runtimes", "activate", UPPER_TWIN_KEY]);
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[cmd::RUNTIMES, cmd::runtimes::ACTIVATE, UPPER_TWIN_KEY],
+    );
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user lists the registered runtimes")]
 async fn list_runtimes(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["runtimes", "list"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
     record(world, stdout, stderr, rc);
 }
 
@@ -1088,7 +1130,10 @@ fn first_runtime_id_in_other_case() -> String {
 #[when("the user sets the default runtime to the first runtime's id in other letter case")]
 async fn set_default_runtime_in_other_case(world: &mut E2eWorld) {
     let runtime_id = first_runtime_id_in_other_case();
-    crate::run_rocm_ok(world, &["config", "set-default-runtime", &runtime_id]);
+    crate::run_rocm_ok(
+        world,
+        &[cmd::CONFIG, cmd::config::SET_DEFAULT_RUNTIME, &runtime_id],
+    );
 }
 
 /// Runs with the scenario's command environment (none unless a Given step set
@@ -1096,20 +1141,23 @@ async fn set_default_runtime_in_other_case(world: &mut E2eWorld) {
 #[when("the user lists the registered runtimes as JSON")]
 async fn list_runtimes_json(world: &mut E2eWorld) {
     let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["runtimes", "list", "--json"]);
+        crate::run_rocm_with_scenario_env(world, &[cmd::RUNTIMES, cmd::runtimes::LIST, "--json"]);
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user uninstalls that runtime")]
 async fn uninstall(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) =
-        crate::run_rocm(world, &["runtimes", "uninstall", FIRST_KEY, "--yes"]);
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[cmd::RUNTIMES, cmd::runtimes::UNINSTALL, FIRST_KEY, "--yes"],
+    );
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user tries to uninstall that runtime without confirming")]
 async fn uninstall_without_yes(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["runtimes", "uninstall", FIRST_KEY]);
+    let (stdout, stderr, rc) =
+        crate::run_rocm(world, &[cmd::RUNTIMES, cmd::runtimes::UNINSTALL, FIRST_KEY]);
     record(world, stdout, stderr, rc);
 }
 
@@ -1119,8 +1167,9 @@ async fn uninstall_without_yes(world: &mut E2eWorld) {
 #[when("the user is asked to confirm uninstalling that runtime on a real terminal and types no")]
 async fn uninstall_declined_at_a_terminal(world: &mut E2eWorld) {
     use crate::e2e::tui_driver::{TuiSession, default_timeout};
-    let mut session = TuiSession::spawn(world, &["runtimes", "uninstall", FIRST_KEY])
-        .unwrap_or_else(|e| panic!("failed to run runtimes uninstall at a terminal: {e}"));
+    let mut session =
+        TuiSession::spawn(world, &[cmd::RUNTIMES, cmd::runtimes::UNINSTALL, FIRST_KEY])
+            .unwrap_or_else(|e| panic!("failed to run runtimes uninstall at a terminal: {e}"));
     session
         .wait_for_screen("Proceed with uninstall? [y/N]:", default_timeout())
         .await
@@ -1139,29 +1188,41 @@ async fn uninstall_declined_at_a_terminal(world: &mut E2eWorld) {
 
 #[when("the user dry-runs an uninstall of that runtime")]
 async fn uninstall_dry_run(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) =
-        crate::run_rocm(world, &["runtimes", "uninstall", FIRST_KEY, "--dry-run"]);
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[
+            cmd::RUNTIMES,
+            cmd::runtimes::UNINSTALL,
+            FIRST_KEY,
+            "--dry-run",
+        ],
+    );
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user imports the runtime")]
 async fn import(world: &mut E2eWorld) {
     let path = world.model_name.clone().expect("no import manifest path");
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["runtimes", "import", &path]);
+    let (stdout, stderr, rc) =
+        crate::run_rocm(world, &[cmd::RUNTIMES, cmd::runtimes::IMPORT, &path]);
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user imports the same runtime again")]
 async fn import_again(world: &mut E2eWorld) {
     let path = world.model_name.clone().expect("no import manifest path");
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["runtimes", "import", &path]);
+    let (stdout, stderr, rc) =
+        crate::run_rocm(world, &[cmd::RUNTIMES, cmd::runtimes::IMPORT, &path]);
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user imports it again allowing replacement")]
 async fn import_replace(world: &mut E2eWorld) {
     let path = world.model_name.clone().expect("no import manifest path");
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["runtimes", "import", &path, "--replace"]);
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[cmd::RUNTIMES, cmd::runtimes::IMPORT, &path, "--replace"],
+    );
     record(world, stdout, stderr, rc);
 }
 
@@ -1261,7 +1322,7 @@ async fn report_says_runtime_unchanged(world: &mut E2eWorld) {
 
 #[then("the second runtime is still the one in use")]
 async fn second_still_active(world: &mut E2eWorld) {
-    let listing = crate::run_rocm_ok(world, &["runtimes", "list"]);
+    let listing = crate::run_rocm_ok(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
     assert!(
         listing.contains(&format!("* {SECOND_KEY}")),
         "expected {SECOND_KEY} to still be the runtime in use, got:\n{listing}"
@@ -1270,7 +1331,7 @@ async fn second_still_active(world: &mut E2eWorld) {
 
 #[then("the first runtime is still the rollback target")]
 async fn first_still_rollback_target(world: &mut E2eWorld) {
-    let listing = crate::run_rocm_ok(world, &["runtimes", "list"]);
+    let listing = crate::run_rocm_ok(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
     assert!(
         listing.contains(&format!("- {FIRST_KEY}")),
         "re-selecting the runtime already in use is a no-op for the user, so it must not \
@@ -1403,7 +1464,7 @@ async fn refuses_naming_both_twins(world: &mut E2eWorld) {
 /// a partial activation would still read as a refusal.
 #[then("no runtime is active")]
 async fn no_runtime_active(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["runtimes", "list"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
     assert_eq!(rc, 0, "runtimes list failed:\n{stdout}\n{stderr}");
     assert!(
         !stdout
@@ -1418,7 +1479,7 @@ async fn no_runtime_active(world: &mut E2eWorld) {
 #[then("that exact runtime becomes active")]
 async fn exact_twin_active(world: &mut E2eWorld) {
     let _ = ok_output(world);
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["runtimes", "list"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
     assert_eq!(rc, 0, "runtimes list failed:\n{stdout}\n{stderr}");
     assert!(
         stdout.contains(&format!("* {UPPER_TWIN_KEY}")),
@@ -1602,7 +1663,7 @@ async fn json_marks_active_and_rollback(world: &mut E2eWorld) {
     assert_eq!(listing["previous_runtime_key"], FIRST_KEY, "{listing:#}");
     // A healthy state reports no problem, in either form.
     assert_null_field(&listing, "active_problem");
-    let text = crate::run_rocm_ok(world, &["runtimes", "list"]);
+    let text = crate::run_rocm_ok(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
     assert!(
         !text.contains("active_status:"),
         "a healthy listing must print no active_status line:\n{text}"
@@ -1644,7 +1705,7 @@ async fn json_lists_nothing(world: &mut E2eWorld) {
 #[then("the text listing marks the same runtimes as the JSON")]
 async fn text_marks_match_json(world: &mut E2eWorld) {
     let listing = listing_json(world);
-    let text = crate::run_rocm_ok(world, &["runtimes", "list"]);
+    let text = crate::run_rocm_ok(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
     let active = listed_keys_with(&listing, "active");
     // Two empty lists agree too; this step is only evidence where something is
     // active.
@@ -1698,7 +1759,7 @@ async fn json_marks_only_second_active(world: &mut E2eWorld) {
 /// for the active runtime, which comes from the resolver the commands use.
 fn examined_active_runtime_root(world: &E2eWorld) -> PathBuf {
     let (stdout, stderr, rc) =
-        crate::run_rocm(world, &["examine", "--framework", "skip", "--json"]);
+        crate::run_rocm(world, &[cmd::EXAMINE, "--framework", "skip", "--json"]);
     assert_eq!(rc, 0, "examine failed:\n{stdout}\n{stderr}");
     let examined: serde_json::Value = serde_json::from_str(&stdout)
         .unwrap_or_else(|error| panic!("examine --json is not JSON ({error}):\n{stdout}"));
@@ -1727,7 +1788,7 @@ async fn examine_reports_second_active(world: &mut E2eWorld) {
 #[then("the text listing says the active runtime key has no registered runtime")]
 async fn text_reports_missing_active_key(world: &mut E2eWorld) {
     let key = config_active_runtime_key(world).expect("the config names an active runtime key");
-    let text = crate::run_rocm_ok(world, &["runtimes", "list"]);
+    let text = crate::run_rocm_ok(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
     let status: Vec<&str> = text
         .lines()
         .map(str::trim_start)
@@ -1744,7 +1805,7 @@ async fn text_reports_missing_active_key(world: &mut E2eWorld) {
 
 #[then("the text listing marks the first runtime active with no active_status line")]
 async fn text_marks_first_active_without_status(world: &mut E2eWorld) {
-    let text = crate::run_rocm_ok(world, &["runtimes", "list"]);
+    let text = crate::run_rocm_ok(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
     assert_eq!(text_rows_marked(&text, "*"), [FIRST_KEY], "{text}");
     assert!(
         !text.contains("active_status:"),
@@ -2009,7 +2070,7 @@ async fn model_endpoint_responds_after_restart(world: &mut E2eWorld) {
         crate::e2e::serving_steps::serve_timeout_for(world),
     )
     .await;
-    let (services, _, _) = crate::run_rocm(world, &["services", "list"]);
+    let (services, _, _) = crate::run_rocm(world, &[cmd::SERVICES, cmd::services::LIST]);
     assert!(
         ready,
         "{models_url} never served {model} after the restart moved it onto the \
@@ -2528,7 +2589,8 @@ async fn text_provenance_matches_json(world: &mut E2eWorld) {
     let listing = listing_json(world);
     // The listing run consumed the scenario's setting; this run sets it again.
     disable_startup_update_check(world);
-    let (text, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["runtimes", "list"]);
+    let (text, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
     assert_eq!(rc, 0, "the text listing failed:\n{text}\n{stderr}");
     let runtimes = listing["runtimes"]
         .as_array()
@@ -2578,8 +2640,8 @@ async fn user_previews_sdk_install_from_an_unknown_channel(world: &mut E2eWorld)
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             UNKNOWN_CHANNEL,
             "--family",
@@ -2605,8 +2667,8 @@ async fn user_adopts_an_interpreter_into_an_unknown_channel(world: &mut E2eWorld
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
-            "runtimes",
-            "adopt",
+            cmd::RUNTIMES,
+            cmd::runtimes::ADOPT,
             "--python",
             &python,
             "--channel",

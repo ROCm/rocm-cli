@@ -16,6 +16,7 @@
 //! and where from. It never prints the process environment, which may hold an
 //! endpoint key.
 
+use e2e_cucumber::command_words as cmd;
 use std::path::Path;
 
 use cucumber::then;
@@ -35,7 +36,8 @@ fn served_runtime(world: &E2eWorld) -> RecordedRuntime {
         !model.is_empty(),
         "no model was served by an earlier step, so there is no service to inspect"
     );
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["services", "list", "--json"]);
+    let (stdout, stderr, rc) =
+        crate::run_rocm(world, &[cmd::SERVICES, cmd::services::LIST, "--json"]);
     assert_eq!(rc, 0, "`rocm services list --json` failed:\n{stderr}");
     let records: Value = serde_json::from_str(&stdout)
         .unwrap_or_else(|e| panic!("services list --json did not parse: {e}\n{stdout}"));

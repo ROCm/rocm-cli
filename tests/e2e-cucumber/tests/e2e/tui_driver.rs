@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+use e2e_cucumber::command_words as cmd;
 use e2e_cucumber::paced_download::is_intermediate_download_progress_frame;
 use e2e_cucumber::panic_capture::panic_message;
 use e2e_cucumber::pty_parent_env::apply_terminal_env;
@@ -431,7 +432,7 @@ impl TuiSession {
             master: pair.master,
             finished: false,
             recorded: false,
-            is_chat: args.first() == Some(&"chat"),
+            is_chat: args.first() == Some(&cmd::CHAT),
             scenario: world.current_scenario.clone(),
             argv: args.iter().map(|s| (*s).to_string()).collect(),
             observed_exit_code: None,

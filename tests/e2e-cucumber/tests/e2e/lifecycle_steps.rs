@@ -14,6 +14,7 @@
 //! them. The Windows user PATH, which `install.ps1`'s default install mutates, is
 //! captured and restored by [`LifecycleState`]'s `Drop`, even when a step fails.
 
+use e2e_cucumber::command_words as cmd;
 use std::fmt::Write as _;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
@@ -1310,7 +1311,7 @@ fn run_installed(world: &mut E2eWorld, binary: &str, args: &[&str]) {
 #[when("the installed rocm opens interactive chat through a pseudo-terminal")]
 async fn when_installed_chat_pty(world: &mut E2eWorld) {
     let rocm = installed_binary(&state(world).install_dir, "rocm");
-    let session = TuiSession::spawn_binary(world, &rocm, &["chat", "--chat-mock"])
+    let session = TuiSession::spawn_binary(world, &rocm, &[cmd::CHAT, "--chat-mock"])
         .unwrap_or_else(|e| panic!("failed to open installed interactive chat: {e}"));
     world.tui = Some(session);
 }
@@ -1319,7 +1320,7 @@ async fn when_installed_chat_pty(world: &mut E2eWorld) {
 async fn when_set_engine_installed(world: &mut E2eWorld) {
     let rocm = installed_binary(&state(world).install_dir, "rocm");
     let mut cmd = Command::new(&rocm);
-    cmd.args(["config", "set-default-engine", "vllm"]);
+    cmd.args([cmd::CONFIG, cmd::config::SET_DEFAULT_ENGINE, "vllm"]);
     // Use the same isolated config dir the PTY chat inherits, so setting the
     // engine here and reading it back after the session exercises one config.
     for (key, value) in world.isolate_env() {
@@ -1368,17 +1369,17 @@ async fn when_quit_installed_chat(world: &mut E2eWorld) {
 
 #[when("the installed rocm version runs")]
 async fn when_installed_version(world: &mut E2eWorld) {
-    run_installed(world, "rocm", &["version"]);
+    run_installed(world, "rocm", &[cmd::VERSION]);
 }
 
 #[when("the installed rocm engines list runs")]
 async fn when_installed_engines_list(world: &mut E2eWorld) {
-    run_installed(world, "rocm", &["engines", "list"]);
+    run_installed(world, "rocm", &[cmd::ENGINES, cmd::engines::LIST]);
 }
 
 #[when("the installed rocmd status runs")]
 async fn when_installed_rocmd_status(world: &mut E2eWorld) {
-    run_installed(world, "rocmd", &["status"]);
+    run_installed(world, "rocmd", &[cmd::rocmd::STATUS]);
 }
 
 #[when("the installed rocm examine runs with the isolated environment")]
@@ -1386,7 +1387,7 @@ async fn when_examine_isolated(world: &mut E2eWorld) {
     let st = state(world);
     let rocm = installed_binary(&st.install_dir, "rocm");
     let mut cmd = Command::new(&rocm);
-    cmd.args(["examine", "--verbose"]);
+    cmd.args([cmd::EXAMINE, "--verbose"]);
     if let Some(dir) = &st.smoke_config {
         cmd.env("ROCM_CLI_CONFIG_DIR", dir);
     }
@@ -1426,7 +1427,7 @@ fn run_uninstall(world: &mut E2eWorld, extra_args: &[&str]) {
     let st = state(world);
     let rocm = installed_binary(&st.install_dir, "rocm");
     let mut cmd = Command::new(&rocm);
-    cmd.args(["uninstall", "--yes"]).args(extra_args);
+    cmd.args([cmd::UNINSTALL, "--yes"]).args(extra_args);
     // Uninstall undoes the installer's shell-profile change, so it must see the
     // scenario's HOME, never the runner's real one. It must find a profile the
     // installer was pointed at from the installer's record alone.
@@ -1607,7 +1608,7 @@ async fn then_installer_does_not_ask_for_new_terminal(world: &mut E2eWorld) {
 async fn then_installed_rocm_runs_by_path(world: &mut E2eWorld) {
     let rocm = installed_binary(&state(world).install_dir, "rocm");
     let output = Command::new(&rocm)
-        .arg("version")
+        .arg(cmd::VERSION)
         .env("HOME", &state(world).home_dir)
         .output()
         .expect("failed to run the installed rocm");
@@ -1934,7 +1935,7 @@ async fn when_examine_default_folders(world: &mut E2eWorld) {
     let st = state(world);
     let rocm = installed_binary(&st.install_dir, "rocm");
     let output = Command::new(&rocm)
-        .args(["examine", "--verbose"])
+        .args([cmd::EXAMINE, "--verbose"])
         .env("HOME", &st.home_dir)
         .env("USERPROFILE", &st.home_dir)
         .env_remove("ROCM_CLI_CONFIG_DIR")

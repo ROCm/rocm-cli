@@ -52,6 +52,7 @@ tests/e2e-cucumber/
 └── src/                          # shared test infrastructure
     ├── lib.rs
     ├── capability.rs             # host capability probe (OS / GPU / effective engine)
+    ├── command_words.rs          # the command and subcommand names step files type after `rocm`
     ├── expectation.rs            # tag parsing + pass/xfail/skip resolution
     └── mock_server.rs            # axum mock OpenAI server (fixed stub, or a scripted reply per chat request)
 ```
@@ -371,6 +372,11 @@ The `.feature` file is both the spec and the test input — cucumber reads it at
 1. Write the Gherkin scenario in the appropriate `.feature` file (or create a new one for a new feature area).
 2. Create a `_steps.rs` file if the feature area is new.
 3. Implement step functions: Given = setup, When = action, Then = assertion.
+   Build a command's arguments from [`src/command_words.rs`](src/command_words.rs)
+   (`use e2e_cucumber::command_words as cmd;`, then `&[cmd::SERVICES,
+   cmd::services::LIST]`), not from string literals, and add a constant there
+   for a command it does not have yet; [`tests/command_words.rs`](tests/command_words.rs)
+   fails on a step file that spells one out.
 4. Register the module in `tests/e2e.rs` with `pub mod <name>_steps;`.
 5. Run to verify.
 6. If a step needs to fake a subprocess the CLI shells out to (`uv`, a runtime's

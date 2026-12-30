@@ -13,6 +13,8 @@
 //! (see "Tool calling" in docs/vllm.md). The host's model, `Qwen/Qwen3.5-0.8B`,
 //! has no catalog recipe, so the scenarios that send tools pass the flag.
 
+use crate::command_words::SERVE;
+
 /// The vLLM tool-call parser the tool-sending scenarios serve with.
 ///
 /// `hermes` is the parser docs/vllm.md gives as its example for a model with no
@@ -31,7 +33,7 @@ pub const TOOL_CALL_PARSER: &str = "hermes";
 /// it there would add that note to a serve that needs no flag.
 #[must_use]
 pub fn managed_serve_args<'a>(model: &'a str, engine: &'a str, tool_calling: bool) -> Vec<&'a str> {
-    let mut args = vec!["serve", model, "--engine", engine, "--managed"];
+    let mut args = vec![SERVE, model, "--engine", engine, "--managed"];
     if tool_calling && engine.eq_ignore_ascii_case("vllm") {
         args.extend(["--tool-call-parser", TOOL_CALL_PARSER]);
     }
@@ -40,14 +42,14 @@ pub fn managed_serve_args<'a>(model: &'a str, engine: &'a str, tool_calling: boo
 
 #[cfg(test)]
 mod tests {
-    use super::{TOOL_CALL_PARSER, managed_serve_args};
+    use super::{SERVE, TOOL_CALL_PARSER, managed_serve_args};
 
     #[test]
     fn a_vllm_launch_that_must_accept_tools_names_the_parser() {
         assert_eq!(
             managed_serve_args("Qwen/Qwen3.5-0.8B", "vllm", true),
             [
-                "serve",
+                SERVE,
                 "Qwen/Qwen3.5-0.8B",
                 "--engine",
                 "vllm",
@@ -64,13 +66,7 @@ mod tests {
         // had before the parser was added.
         assert_eq!(
             managed_serve_args("Qwen/Qwen3.5-0.8B", "vllm", false),
-            [
-                "serve",
-                "Qwen/Qwen3.5-0.8B",
-                "--engine",
-                "vllm",
-                "--managed"
-            ]
+            [SERVE, "Qwen/Qwen3.5-0.8B", "--engine", "vllm", "--managed"]
         );
     }
 
@@ -79,7 +75,7 @@ mod tests {
         assert_eq!(
             managed_serve_args("Qwen3-0.6B-GGUF", "lemonade", true),
             [
-                "serve",
+                SERVE,
                 "Qwen3-0.6B-GGUF",
                 "--engine",
                 "lemonade",

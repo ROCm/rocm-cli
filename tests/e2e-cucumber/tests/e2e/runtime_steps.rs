@@ -5,6 +5,7 @@
 //! Steps for `runtime_setup.feature`.
 
 use cucumber::{given, then, when};
+use e2e_cucumber::command_words as cmd;
 
 use crate::E2eWorld;
 use e2e_cucumber::torch_alignment_outcome::{
@@ -13,7 +14,7 @@ use e2e_cucumber::torch_alignment_outcome::{
 
 #[given("a machine with no CLI-managed runtimes")]
 async fn setup_no_runtimes(world: &mut E2eWorld) {
-    let (stdout, _, _) = crate::run_rocm(world, &["runtimes", "list"]);
+    let (stdout, _, _) = crate::run_rocm(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
     assert!(
         stdout.contains("installed: none") || stdout.contains("managed_runtimes: 0"),
         "expected no managed runtimes:\n{stdout}"
@@ -71,7 +72,13 @@ async fn user_previews_sdk_install(world: &mut E2eWorld) {
     // this to a plan: no venv, no multi-GiB download.
     let stdout = crate::run_rocm_ok(
         world,
-        &["install", "sdk", "--family", "gfx1100", "--dry-run"],
+        &[
+            cmd::INSTALL,
+            cmd::install::SDK,
+            "--family",
+            "gfx1100",
+            "--dry-run",
+        ],
     );
     world.cli_output = Some(stdout);
 }
@@ -143,9 +150,9 @@ async fn setup_active_runtime(world: &mut E2eWorld) {
     // (the per-scenario install count is what blew the GPU time cap). No-op unless
     // E2E_SHARED_RUNTIMES_DIR is set (CI on a persistent runner).
     world.use_shared_runtimes();
-    let (stdout, _, _) = crate::run_rocm(world, &["runtimes", "list"]);
+    let (stdout, _, _) = crate::run_rocm(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
     if stdout.contains("installed: none") {
-        crate::run_rocm_ok(world, &["install", "sdk", "--yes"]);
+        crate::run_rocm_ok(world, &[cmd::INSTALL, cmd::install::SDK, "--yes"]);
     } else {
         activate_shared_runtime_if_unset(world, &stdout);
     }
@@ -155,7 +162,7 @@ async fn setup_active_runtime(world: &mut E2eWorld) {
     // `E2eWorld::activate_shared_runtime`). Without this the step still passes —
     // a runtime IS present — and the serve that follows fails instead.
     world.activate_shared_runtime();
-    let (stdout, _, _) = crate::run_rocm(world, &["runtimes", "list"]);
+    let (stdout, _, _) = crate::run_rocm(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
     assert!(
         !stdout.contains("active_runtime_key: <unset>"),
         "no managed runtime is active:\n{stdout}"
@@ -169,7 +176,7 @@ async fn setup_runtime_with_engine(world: &mut E2eWorld) {
     // reuse it. `install sdk` auto-installs the family's preferred engine, so one
     // install satisfies both halves of this precondition.
     world.use_shared_runtimes();
-    let (stdout, _, _) = crate::run_rocm(world, &["runtimes", "list"]);
+    let (stdout, _, _) = crate::run_rocm(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
     if stdout.contains("installed: none") {
         // `--yes` for the same reason the sibling `a managed runtime is active`
         // passes it: the harness spawns `rocm` with null stdin, so anything the
@@ -178,7 +185,7 @@ async fn setup_runtime_with_engine(world: &mut E2eWorld) {
         // on its own — the gate now keys on the config's active default, and a
         // shared tree can carry one from a scenario that ran earlier — so the
         // flag is load-bearing here, not just defensive.
-        crate::run_rocm_ok(world, &["install", "sdk", "--yes"]);
+        crate::run_rocm_ok(world, &[cmd::INSTALL, cmd::install::SDK, "--yes"]);
     } else {
         activate_shared_runtime_if_unset(world, &stdout);
     }
@@ -220,7 +227,7 @@ fn activate_shared_runtime_if_unset(world: &mut E2eWorld, runtimes: &str) {
     // Not `run_rocm_ok`: the CLI's line for a runtime it will not activate (its
     // interpreter "missing") does not say what state the runtimes folder was in.
     // The report adds that, and a `runtimes list` taken after the failure.
-    let args = ["runtimes", "activate", runtime_key.as_str()];
+    let args = [cmd::RUNTIMES, cmd::runtimes::ACTIVATE, runtime_key.as_str()];
     let (stdout, stderr, rc) = crate::run_rocm(world, &args);
     assert!(
         rc == 0,
@@ -252,7 +259,7 @@ async fn user_installs_sdk(world: &mut E2eWorld) {
     // reading output that was never produced. `--yes` keeps the install
     // non-interactive-safe: the e2e harness runs with null stdin, so the consent
     // prompt would otherwise refuse rather than proceed.
-    let args = ["install", "sdk", "--yes"];
+    let args = [cmd::INSTALL, cmd::install::SDK, "--yes"];
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &args);
     assert!(
         rc == 0,
@@ -264,7 +271,7 @@ async fn user_installs_sdk(world: &mut E2eWorld) {
 
 #[when("the user reinstalls the SDK without confirming")]
 async fn user_reinstalls_sdk_without_yes(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["install", "sdk"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::INSTALL, cmd::install::SDK]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -272,13 +279,16 @@ async fn user_reinstalls_sdk_without_yes(world: &mut E2eWorld) {
 
 #[when("the user reinstalls the SDK with --yes")]
 async fn user_reinstalls_sdk_with_yes(world: &mut E2eWorld) {
-    let stdout = crate::run_rocm_ok(world, &["install", "sdk", "--yes"]);
+    let stdout = crate::run_rocm_ok(world, &[cmd::INSTALL, cmd::install::SDK, "--yes"]);
     world.cli_output = Some(stdout);
 }
 
 #[when("the user reinstalls the SDK with --yes and asks for its details")]
 async fn user_reinstalls_sdk_with_yes_and_details(world: &mut E2eWorld) {
-    let stdout = crate::run_rocm_ok(world, &["install", "sdk", "--yes", "--verbose"]);
+    let stdout = crate::run_rocm_ok(
+        world,
+        &[cmd::INSTALL, cmd::install::SDK, "--yes", "--verbose"],
+    );
     world.cli_output = Some(stdout);
 }
 
@@ -313,7 +323,7 @@ async fn assert_install_ends_with_the_summary(world: &mut E2eWorld) {
 
     let key = active_runtime_key(world)
         .unwrap_or_else(|| panic!("the install said it is active, but none is:\n{output}"));
-    let (runtimes, _, _) = crate::run_rocm(world, &["runtimes", "list"]);
+    let (runtimes, _, _) = crate::run_rocm(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
     let row = runtimes
         .lines()
         .find(|line| line.contains(&format!("{key} runtime_id=")))
@@ -393,7 +403,7 @@ async fn user_installs_other_family_without_yes(world: &mut E2eWorld) {
     // Matching is against the whole `runtimes list` text, which prints a
     // case-preserving `family=` column — the runtime key alone would not do,
     // since it is lowercase-slugified and would never match `gfx110X-all`.
-    let (runtimes, _, _) = crate::run_rocm(world, &["runtimes", "list"]);
+    let (runtimes, _, _) = crate::run_rocm(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
     let (arch, _) = OTHER_FAMILY_CANDIDATES
         .iter()
         .find(|(_, family)| !runtimes.contains(*family))
@@ -414,7 +424,14 @@ async fn user_installs_other_family_without_yes(world: &mut E2eWorld) {
     // `active_default_runtime_relation` shared by both formats — with a family
     // the host has genuinely never held. The refusal still costs only the
     // catalog listing: it bails before the multi-GiB archive is fetched.
-    let args = ["install", "sdk", "--format", "tarball", "--family", arch];
+    let args = [
+        cmd::INSTALL,
+        cmd::install::SDK,
+        "--format",
+        "tarball",
+        "--family",
+        arch,
+    ];
     let (stdout, stderr, rc) = crate::run_rocm(world, &args);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -769,7 +786,12 @@ async fn setup_lemonade_backend_alignment_opt_out(world: &mut E2eWorld) {
 /// can read the opt-out's own explanation of why it skipped.
 #[when("the user reinstalls the lemonade engine")]
 async fn user_reinstalls_lemonade_engine(world: &mut E2eWorld) {
-    let args = ["engines", "install", "lemonade", "--reinstall"];
+    let args = [
+        cmd::ENGINES,
+        cmd::engines::INSTALL,
+        "lemonade",
+        "--reinstall",
+    ];
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &args);
     assert!(
         rc == 0,
@@ -984,7 +1006,7 @@ impl SelectedLemonadeBackend {
 /// plain install, so the later `--reinstall` is what has to repair it).
 #[given("the lemonade engine is installed")]
 async fn setup_lemonade_engine_installed(world: &mut E2eWorld) {
-    crate::run_rocm_ok(world, &["engines", "install", "lemonade"]);
+    crate::run_rocm_ok(world, &[cmd::ENGINES, cmd::engines::INSTALL, "lemonade"]);
 }
 
 /// Damage the install the way the advice is for: delete the selected backend's
@@ -1050,7 +1072,7 @@ async fn assert_lemonade_backend_alignment_opted_out(world: &mut E2eWorld) {
 /// itself could produce (there is no `ROCm SDK:` line in `rocm version` on this
 /// branch -- that surface is a different, later change).
 fn active_runtime_version(world: &E2eWorld) -> String {
-    let (stdout, _, _) = crate::run_rocm(world, &["runtimes", "list"]);
+    let (stdout, _, _) = crate::run_rocm(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
     stdout
         .lines()
         .find(|line| line.trim_start().starts_with('*'))
@@ -1191,7 +1213,7 @@ fn packaged_backend_pin(output: &str, section: &str, key: &str) -> Option<String
 /// the runtime how many GPUs it can actually open rather than whether it looks
 /// installed.
 fn assert_engine_ready(world: &mut E2eWorld) {
-    let (stdout, _, _) = crate::run_rocm(world, &["engines", "list"]);
+    let (stdout, _, _) = crate::run_rocm(world, &[cmd::ENGINES, cmd::engines::LIST]);
     assert!(
         stdout.contains("runtime: ready"),
         "no engine runtime is ready:\n{stdout}"
@@ -1205,8 +1227,8 @@ async fn user_dry_runs_nightly_sdk(world: &mut E2eWorld) {
     let stdout = crate::run_rocm_ok(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "nightly",
             "--family",
@@ -1230,8 +1252,8 @@ async fn user_dry_runs_earlier_nightly_sdk(world: &mut E2eWorld) {
     let stdout = crate::run_rocm_sdk_plan(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "nightly",
             "--family",
@@ -1339,7 +1361,13 @@ async fn user_dry_runs_release_sdk(world: &mut E2eWorld) {
     // `--dry-run` keeps it to a plan — no venv, no download.
     let stdout = crate::run_rocm_ok(
         world,
-        &["install", "sdk", "--channel", "release", "--dry-run"],
+        &[
+            cmd::INSTALL,
+            cmd::install::SDK,
+            "--channel",
+            "release",
+            "--dry-run",
+        ],
     );
     world.cli_output = Some(stdout);
 }
@@ -1351,8 +1379,8 @@ async fn user_dry_runs_earlier_release_sdk(world: &mut E2eWorld) {
     let stdout = crate::run_rocm_ok(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--version",
@@ -1434,7 +1462,7 @@ async fn assert_release_device_payload(world: &mut E2eWorld) {
     // Read the chip from the CLI's own detection surface rather than from this
     // harness's host probe. That makes this a claim about two commands agreeing
     // on which GPU is present, instead of a restatement of the plan.
-    let examine = crate::run_rocm_ok(world, &["examine", "--verbose"]);
+    let examine = crate::run_rocm_ok(world, &[cmd::EXAMINE, "--verbose"]);
     // `examine` always prints the line, using `<unknown>` when it found nothing,
     // so the placeholder has to be rejected explicitly — otherwise a host that
     // reached here without a detectable GPU fails on the comparison below and
@@ -1489,8 +1517,8 @@ async fn user_tries_adopt(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
-            "runtimes",
-            "adopt",
+            cmd::RUNTIMES,
+            cmd::runtimes::ADOPT,
             "--python",
             "/usr/bin/python3",
             "--root",
@@ -1504,7 +1532,7 @@ async fn user_tries_adopt(world: &mut E2eWorld) {
 
 #[then("a runtime is registered")]
 async fn assert_runtime_registered(world: &mut E2eWorld) {
-    let (stdout, _, _) = crate::run_rocm(world, &["runtimes", "list"]);
+    let (stdout, _, _) = crate::run_rocm(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
     assert!(
         !stdout.contains("installed: none"),
         "no runtime registered after install:\n{stdout}"
@@ -1513,7 +1541,7 @@ async fn assert_runtime_registered(world: &mut E2eWorld) {
 
 #[then("the runtime is set as active")]
 async fn assert_runtime_active(world: &mut E2eWorld) {
-    let (stdout, _, _) = crate::run_rocm(world, &["runtimes", "list"]);
+    let (stdout, _, _) = crate::run_rocm(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
     let active = stdout
         .lines()
         .find(|l| l.contains("active_runtime_key:"))
@@ -1544,7 +1572,7 @@ async fn assert_install_reported_yes_approval(world: &mut E2eWorld) {
 
 #[then("the runtime includes an inference engine")]
 async fn assert_runtime_has_stack(world: &mut E2eWorld) {
-    let (stdout, _, _) = crate::run_rocm(world, &["examine", "--verbose"]);
+    let (stdout, _, _) = crate::run_rocm(world, &[cmd::EXAMINE, "--verbose"]);
     assert!(
         stdout.contains("torch") || stdout.contains("vllm"),
         "no inference stack found in runtime:\n{stdout}"
@@ -1723,7 +1751,7 @@ async fn assert_runtime_excludes_devel(world: &mut E2eWorld) {
 /// about it is indistinguishable, from the outside, from one that does not.
 #[then("the inspection reports the active runtime has no compiler toolchain")]
 async fn assert_examine_reports_no_toolchain(world: &mut E2eWorld) {
-    let examine = crate::run_rocm_ok(world, &["examine", "--verbose"]);
+    let examine = crate::run_rocm_ok(world, &[cmd::EXAMINE, "--verbose"]);
     let reported = super::examine_steps::field_value(&examine, "active_runtime_toolchain")
         .unwrap_or_else(|| {
             panic!("`rocm examine` reported no toolchain state for the active runtime:\n{examine}")
@@ -1751,7 +1779,7 @@ async fn user_checks_for_updates(world: &mut E2eWorld) {
     // mutates the runtime tree, so this is safe to run against the shared runtime
     // the other scenarios serve from.
     world.use_shared_runtimes();
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["update"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::UPDATE]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -1759,7 +1787,7 @@ async fn user_checks_for_updates(world: &mut E2eWorld) {
 
 /// The runtime key `runtimes list` reports as active, if any.
 fn active_runtime_key(world: &E2eWorld) -> Option<String> {
-    let (stdout, _, _) = crate::run_rocm(world, &["runtimes", "list"]);
+    let (stdout, _, _) = crate::run_rocm(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
     let key = stdout
         .lines()
         .find_map(|line| line.trim().strip_prefix("active_runtime_key:"))?
@@ -1916,7 +1944,7 @@ async fn assert_error_names_active_default(world: &mut E2eWorld) {
 
 #[when("the user asks for rollback help")]
 async fn ask_rollback_help(world: &mut E2eWorld) {
-    let stdout = crate::run_rocm_ok(world, &["runtimes", "rollback", "--help"]);
+    let stdout = crate::run_rocm_ok(world, &[cmd::RUNTIMES, cmd::runtimes::ROLLBACK, "--help"]);
     world.cli_output = Some(stdout);
 }
 
@@ -1934,7 +1962,7 @@ async fn rollback_help_states_limit(world: &mut E2eWorld) {
 
 #[when("the user asks for SDK install help")]
 async fn ask_install_sdk_help(world: &mut E2eWorld) {
-    let stdout = crate::run_rocm_ok(world, &["install", "sdk", "--help"]);
+    let stdout = crate::run_rocm_ok(world, &[cmd::INSTALL, cmd::install::SDK, "--help"]);
     world.cli_output = Some(stdout);
 }
 
@@ -2092,7 +2120,13 @@ async fn assert_freeform_execution_discloses_consent(world: &mut E2eWorld) {
 async fn user_dry_runs_unsupported_family(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
-        &["install", "sdk", "--family", "gfx90c", "--dry-run"],
+        &[
+            cmd::INSTALL,
+            cmd::install::SDK,
+            "--family",
+            "gfx90c",
+            "--dry-run",
+        ],
     );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -2253,7 +2287,10 @@ async fn user_adopts_interpreter_without_root(world: &mut E2eWorld) {
     let python = interpreter_outside_a_venv(world)
         .to_string_lossy()
         .into_owned();
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["runtimes", "adopt", "--python", &python]);
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[cmd::RUNTIMES, cmd::runtimes::ADOPT, "--python", &python],
+    );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -2273,7 +2310,7 @@ async fn assert_adopt_refusal_asks_for_root(world: &mut E2eWorld) {
 
 #[then("no runtime is registered")]
 async fn assert_no_runtime_registered(world: &mut E2eWorld) {
-    let (stdout, _, _) = crate::run_rocm(world, &["runtimes", "list"]);
+    let (stdout, _, _) = crate::run_rocm(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
     assert!(
         stdout.contains("installed: none") || stdout.contains("managed_runtimes: 0"),
         "the refused adoption left a runtime registered:\n{stdout}"
@@ -2365,7 +2402,7 @@ async fn assert_no_gpu_refusal_explains_pinned_install(world: &mut E2eWorld) {
 #[then("running `rocm diagnose` identifies the amdgpu blacklist on that host")]
 async fn assert_diagnose_identifies_blacklisted_driver(world: &mut E2eWorld) {
     push_no_gpu_host_root(world);
-    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["diagnose", "--json"]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &[cmd::DIAGNOSE, "--json"]);
     assert_eq!(rc, 0, "`rocm diagnose --json` failed:\n{stdout}\n{stderr}");
     let report: serde_json::Value = serde_json::from_str(&stdout)
         .unwrap_or_else(|e| panic!("invalid diagnose JSON ({e}):\n{stdout}"));
@@ -2432,7 +2469,7 @@ async fn simulated_host_with_amdgpu_blacklisted(world: &mut E2eWorld) {
 #[when("the user installs the SDK without naming a package family on that host")]
 async fn user_installs_sdk_without_family_on_the_simulated_host(world: &mut E2eWorld) {
     let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["install", "sdk", "--dry-run"]);
+        crate::run_rocm_with_scenario_env(world, &[cmd::INSTALL, cmd::install::SDK, "--dry-run"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -2449,7 +2486,7 @@ async fn assert_refusal_quotes_the_top_finding(world: &mut E2eWorld) {
     let output = unsupported_family_attempt(world);
     push_no_gpu_host_root(world);
     let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["diagnose", "--json", "--top", "1"]);
+        crate::run_rocm_with_scenario_env(world, &[cmd::DIAGNOSE, "--json", "--top", "1"]);
     assert_eq!(rc, 0, "`rocm diagnose --json` failed:\n{stdout}\n{stderr}");
     let report: serde_json::Value = serde_json::from_str(&stdout)
         .unwrap_or_else(|e| panic!("`rocm diagnose --json` is not JSON ({e}):\n{stdout}"));
