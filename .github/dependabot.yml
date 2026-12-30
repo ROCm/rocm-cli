@@ -13,6 +13,7 @@ updates:
     directories:
       - /
       - /.github/actions/classify-changes
+      - /.github/actions/package-dist
     schedule:
       interval: weekly
     # Wait out the window in which a compromised release is typically found and

@@ -672,16 +672,36 @@ mod tests {
                     "{workflow} does not set {name} for the workflow"
                 );
             }
-            // Set on the packaging steps: Linux and Windows, one step each.
-            let on_steps = text
+            // Each workflow's two signing jobs, Linux and Windows, run the packaging
+            // action with `signed: "true"`, which is what makes the action set
+            // `REQUIRE_SIGNATURE_ENV` (checked below).
+            let signed_runs = text
                 .lines()
-                .filter(|line| line.trim() == format!("{REQUIRE_SIGNATURE_ENV}: \"1\""))
+                .filter(|line| line.trim() == "signed: \"true\"")
                 .count();
-            assert!(
-                on_steps >= 2,
-                "{workflow} sets {REQUIRE_SIGNATURE_ENV} on {on_steps} step(s), expected the two packaging steps"
+            assert_eq!(
+                signed_runs, 2,
+                "{workflow} runs the packaging action signed {signed_runs} time(s), expected \
+                 the two signing jobs"
             );
         }
+        // The action sets it on its packaging step, Linux and Windows, one step each,
+        // and only when it is asked to sign.
+        let action = fs::read_to_string(root.join(".github/actions/package-dist/action.yml"))
+            .expect("read package-dist/action.yml");
+        let on_steps = action
+            .lines()
+            .filter(|line| {
+                line.trim()
+                    == format!(
+                        "{REQUIRE_SIGNATURE_ENV}: ${{{{ inputs.signed == 'true' && '1' || '' }}}}"
+                    )
+            })
+            .count();
+        assert_eq!(
+            on_steps, 2,
+            "package-dist sets {REQUIRE_SIGNATURE_ENV} on {on_steps} step(s), expected the two packaging steps"
+        );
 
         let installer = fs::read_to_string(root.join("install.sh")).expect("read install.sh");
         for name in [SIGNING_PUBLIC_KEY_PATH_ENV, SIGNING_PUBLIC_KEY_ENV] {

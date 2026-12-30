@@ -887,9 +887,10 @@ trigger-a-workflow#triggering-a-workflow-from-a-workflow"
 
     #[test]
     fn shipped_release_builds_pin_the_vendored_aws_lc_opt_out() {
-        // The Linux and the Windows bundle build of each workflow. release.yml
-        // and nightly.yml add the packaging-tool build of their two signing jobs.
-        for (workflow, expected_steps) in [("release.yml", 4), ("nightly.yml", 4), ("ci.yml", 2)] {
+        // The Linux and the Windows bundle build of each workflow. The
+        // packaging-tool build of the signing jobs is in the `package-dist`
+        // action, which this scan does not read: it ships nothing.
+        for (workflow, expected_steps) in [("release.yml", 2), ("nightly.yml", 2), ("ci.yml", 2)] {
             let violations =
                 aws_lc_opt_out_violations(workflow, &read_workflow(workflow), expected_steps);
             assert!(violations.is_empty(), "{}", violations.join("\n\n"));
@@ -1167,14 +1168,106 @@ jobs:
         (".github/workflows/release.yml", "release-signing"),
     ];
 
+    /// The directory of every local action a job runs, from its `uses:` lines.
+    fn local_actions_used(block_lines: &[String]) -> Vec<String> {
+        block_lines
+            .iter()
+            .filter_map(|line| {
+                let reference = line.trim().trim_start_matches("- ").strip_prefix("uses:")?;
+                let dir = reference.trim().strip_prefix("./.github/actions/")?;
+                Some(dir.trim_end_matches('/').to_owned())
+            })
+            .collect()
+    }
+
+    /// What a local action run by a key-holding job gets wrong, as messages.
+    ///
+    /// The job hands the key to the action as an input, so the job's own lines
+    /// say nothing of what the action does with it: the action is held to the
+    /// same duties as the job (no build of the shipped binaries, no release write
+    /// access, no `gh release`), and each step that reads the input a job fills
+    /// from the key packages and nothing else, so no build runs with the key in
+    /// its environment. `key_inputs` are the names of those inputs.
+    fn signing_action_violations(
+        job_path: &str,
+        job: &str,
+        action_path: &str,
+        text: &str,
+        key_inputs: &[String],
+    ) -> Vec<String> {
+        let code: Vec<String> = without_comments(text)
+            .lines()
+            .map(|line| strip_comment(line).to_owned())
+            .collect();
+        let mut violations = Vec::new();
+        for (needle, why) in [
+            (
+                "contents: write",
+                "release write access belongs to a job that never holds the key",
+            ),
+            (
+                "gh release",
+                "creating or editing releases belongs to a job that never holds the key",
+            ),
+            (
+                "-p rocm",
+                "building the shipped binaries belongs to a job that never holds the key",
+            ),
+        ] {
+            if code.iter().any(|line| line.contains(needle)) {
+                violations.push(format!(
+                    "{job_path}: job `{job}` holds the signing key and runs {action_path}, \
+                     which contains `{needle}`: {why}"
+                ));
+            }
+        }
+        // A step starts at a `- ` item of the action's `steps:` list.
+        let mut steps: Vec<Vec<&String>> = Vec::new();
+        for line in &code {
+            if indent_of(line) == 4 && line.trim_start().starts_with("- ") {
+                steps.push(Vec::new());
+            }
+            if let Some(step) = steps.last_mut() {
+                step.push(line);
+            }
+        }
+        for step in steps {
+            let reads_key = key_inputs.iter().any(|input| {
+                step.iter()
+                    .any(|line| line.contains(&format!("inputs.{input}")))
+            });
+            if !reads_key {
+                continue;
+            }
+            for needle in ["cargo build", "cargo run", "cargo test"] {
+                if step.iter().any(|line| line.contains(needle)) {
+                    violations.push(format!(
+                        "{job_path}: {action_path} reads the signing key input in a step that \
+                         also runs `{needle}`; code built in a step the key reaches could \
+                         read it"
+                    ));
+                }
+            }
+            if !step.iter().any(|line| line.contains("cargo xtask package")) {
+                violations.push(format!(
+                    "{job_path}: {action_path} reads the signing key input in a step that does \
+                     not run `cargo xtask package`, the one command that needs it"
+                ));
+            }
+        }
+        violations
+    }
+
     /// What the key-holding jobs of one file get wrong, as messages.
     ///
     /// `files` are `(path, text)` pairs of every workflow and local action. A
     /// file may name the signing key only within jobs that run in the
-    /// environment listed for it (in practice the `env:` of a signing step; the
-    /// scan checks the job, not the key's position inside it), and those jobs
-    /// must have no other duties: no build of the shipped binaries, no release
-    /// write access, no `gh release`.
+    /// environment listed for it (in practice the `env:` of a signing step, or
+    /// the `with:` of a step that runs a local action; the scan checks the job,
+    /// not the key's position inside it), and those jobs must have no other
+    /// duties: no build of the shipped binaries, no release write access, no
+    /// `gh release`. A local action such a job runs is held to the same duties
+    /// (`signing_action_violations`).
     /// Nothing may pass secrets on wholesale: `secrets: inherit` and
     /// `toJSON(secrets)` hand the key to a job that never names it.
     fn signing_key_violations(files: &[(String, String)]) -> Vec<String> {
@@ -1252,6 +1345,32 @@ jobs:
                              `{needle}`: {why}"
                         ));
                     }
+                }
+                // The name each of the job's lines that read the key gives it as an
+                // input of a local action: `signing-key: ${{ secrets.… }}`.
+                let key_inputs: Vec<String> = block_lines
+                    .iter()
+                    .filter(|line| line.contains(KEY))
+                    .filter_map(|line| line.trim().split_once(':'))
+                    .map(|(name, _)| name.trim().to_owned())
+                    .collect();
+                for dir in local_actions_used(&block_lines) {
+                    let action_path = format!(".github/actions/{dir}/action.yml");
+                    let Some((_, action)) = files.iter().find(|(name, _)| *name == action_path)
+                    else {
+                        violations.push(format!(
+                            "{path}: job `{job}` holds the signing key and runs {action_path}, \
+                             which is not among the scanned files"
+                        ));
+                        continue;
+                    };
+                    violations.extend(signing_action_violations(
+                        path,
+                        &job,
+                        &action_path,
+                        action,
+                        &key_inputs,
+                    ));
                 }
             }
             if in_jobs != total {
@@ -1384,6 +1503,74 @@ jobs:
         let inherit =
             format!("{ok}  reuse:\n    uses: ./.github/workflows/x.yml\n    secrets: inherit\n");
         assert_eq!(signing_key_violations(&file(&inherit)).len(), 1);
+
+        // A signing job may hand the key to a local action as an input, and the action
+        // is then held to the job's duties.
+        let workflow = "\
+jobs:
+  sign:
+    environment: nightly-signing
+    steps:
+      - uses: ./.github/actions/pkg
+        with:
+          signing-key: ${{ secrets.ROCM_CLI_SIGNING_PRIVATE_KEY_PEM }}
+";
+        let action = "\
+runs:
+  using: composite
+  steps:
+    - name: Build the packaging tool
+      shell: bash
+      run: cargo build --release -p xtask
+    - name: Package
+      shell: bash
+      env:
+        ROCM_CLI_SIGNING_PRIVATE_KEY_PEM: ${{ inputs.signing-key }}
+      run: cargo xtask package x
+";
+        let with_action = |action: &str| {
+            vec![
+                (
+                    ".github/workflows/nightly.yml".to_owned(),
+                    workflow.to_owned(),
+                ),
+                (
+                    ".github/actions/pkg/action.yml".to_owned(),
+                    action.to_owned(),
+                ),
+            ]
+        };
+        assert!(signing_key_violations(&with_action(action)).is_empty());
+
+        let builds_shipped = action.replace("-p xtask", "-p rocm");
+        assert_eq!(
+            signing_key_violations(&with_action(&builds_shipped)).len(),
+            1
+        );
+
+        let builds_with_key = action.replace(
+            "run: cargo xtask package x",
+            "run: |\n        cargo build --release -p xtask\n        cargo xtask package x",
+        );
+        assert_eq!(
+            signing_key_violations(&with_action(&builds_with_key)).len(),
+            1
+        );
+
+        let reads_key_elsewhere = action.replace("cargo xtask package x", "echo hello");
+        assert_eq!(
+            signing_key_violations(&with_action(&reads_key_elsewhere)).len(),
+            1
+        );
+
+        let releases = format!("{action}    - run: gh release create x\n");
+        assert_eq!(signing_key_violations(&with_action(&releases)).len(), 1);
+
+        let missing = vec![(
+            ".github/workflows/nightly.yml".to_owned(),
+            workflow.to_owned(),
+        )];
+        assert_eq!(signing_key_violations(&missing).len(), 1);
 
         let other_file = vec![(".github/workflows/ci.yml".to_owned(), ok.to_owned())];
         assert_eq!(signing_key_violations(&other_file).len(), 1);
@@ -11145,7 +11332,7 @@ exit "$rc"
             (
                 "windows-release",
                 "Package PR bundle",
-                &["cargo xtask package rocm-cli-pr-windows-amd64"],
+                &["./.github/actions/package-dist", "version: pr"],
                 &[],
                 BUNDLE,
             ),
@@ -13595,28 +13782,12 @@ permissions:
 
     /// pwsh steps allowed to run a native command whose status is unread,
     /// keyed by `(workflow, step name)`, each with the reason it is safe.
-    const PWSH_UNCHECKED_NATIVE_ALLOWED: [(&str, &str, &str); 3] = [
-        (
-            "ci.yml",
-            "Probe sccache cache backend",
-            "the probe decides for itself and ends in `exit 0`; the one unread \
+    const PWSH_UNCHECKED_NATIVE_ALLOWED: [(&str, &str, &str); 1] = [(
+        "ci.yml",
+        "Probe sccache cache backend",
+        "the probe decides for itself and ends in `exit 0`; the one unread \
              status is a best-effort `sccache --stop-server` cleanup",
-        ),
-        (
-            "nightly.yml",
-            "Package Windows bundle",
-            "a failed `cargo xtask package` leaves no zip or signature, so the \
-             `Copy-Item`/`throw` on its outputs stops the step under the runner's \
-             `$ErrorActionPreference = 'stop'`",
-        ),
-        (
-            "release.yml",
-            "Package Windows bundle",
-            "a failed `cargo xtask package` leaves no zip or signature, so the \
-             `Copy-Item`/`throw` on its outputs stops the step under the runner's \
-             `$ErrorActionPreference = 'stop'`",
-        ),
-    ];
+    )];
 
     /// GitHub runs a `shell: pwsh` body with `$ErrorActionPreference = 'stop'`
     /// and then `exit $LASTEXITCODE`. A failing *cmdlet* stops the step, but a
@@ -13652,12 +13823,17 @@ permissions:
             })
             .collect();
         workflows.sort();
+        // The local actions hold pwsh steps too, which a workflow job runs as its own.
+        let sources: Vec<(String, String)> = workflows
+            .iter()
+            .map(|workflow| (workflow.clone(), read_workflow(workflow)))
+            .chain(all_local_actions())
+            .collect();
 
         let mut offenders = Vec::new();
         let mut allowed_seen = Vec::new();
-        for workflow in &workflows {
-            let text = read_workflow(workflow);
-            for (name, step) in pwsh_steps(&text) {
+        for (workflow, text) in &sources {
+            for (name, step) in pwsh_steps(text) {
                 let unchecked = unchecked_native_commands_in_step(&step);
                 if unchecked.is_empty() {
                     continue;

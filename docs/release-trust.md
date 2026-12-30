@@ -42,6 +42,14 @@ workflow artifacts. The jobs that build, stage and publish never see it, and a
 contract test in [workflow_contract.rs](../xtask/src/workflow_contract.rs) fails
 if the key appears anywhere else.
 
+Those four jobs, and the pull-request bundles (unsigned), run one definition of
+that sequence: the [package-dist](../.github/actions/package-dist/action.yml)
+action. It takes the artifact name, the version, the binaries and the key as
+inputs, hands the key only to its packaging step, and passes the binaries to
+`cargo xtask package` and `cargo xtask verify-dist` as `--binary` and the artifact
+name to `verify-dist` as `--artifact-name`. The contract test holds the action to
+the same duties as the job that runs it.
+
 `--require-signatures` requires signatures that *verify*, not merely exist, and
 it never falls back to checking that a `.sig` file is present: a sidecar made
 with the wrong key, truncated or corrupted would pass that check. A run that

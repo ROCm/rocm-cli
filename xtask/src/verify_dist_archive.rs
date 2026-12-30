@@ -77,26 +77,37 @@ use flate2::read::MultiGzDecoder;
 use zip::read::ZipFile;
 use zip::{ExtraField, ZipArchive};
 
-/// Files every Linux bundle must carry. First-party engines are built into
-/// `rocm`, so no `rocm-engine-*` binary is part of the shipped bundle.
-const LINUX_REQUIRED: &[&str] = &[
-    "bin/rocm",
-    "bin/rocmd",
-    "README.md",
-    "LICENSE.TXT",
-    "install.sh",
-];
-/// Files every Windows bundle must carry.
-const WINDOWS_REQUIRED: &[&str] = &[
-    "bin/rocm.exe",
-    "bin/rocmd.exe",
-    "README.md",
-    "LICENSE.TXT",
-    "install.ps1",
-];
-/// The Linux files that must have an execute bit. A zip entry's mode is not
-/// checked.
-const LINUX_EXECUTABLES: &[&str] = &["bin/rocm", "bin/rocmd", "install.sh"];
+/// Files every Linux bundle must carry besides its binaries. First-party engines
+/// are built into `rocm`, so no `rocm-engine-*` binary is part of the shipped
+/// bundle.
+const LINUX_SHARED: &[&str] = &["README.md", "LICENSE.TXT", "install.sh"];
+/// Files every Windows bundle must carry besides its binaries.
+const WINDOWS_SHARED: &[&str] = &["README.md", "LICENSE.TXT", "install.ps1"];
+
+/// The files a bundle must carry: `bin/<binary>` (with `.exe` for Windows) for each
+/// of `binaries`, then the shared files of the platform.
+pub(crate) fn required_files(windows: bool, binaries: &[String]) -> Vec<String> {
+    let (extension, shared) = if windows {
+        (".exe", WINDOWS_SHARED)
+    } else {
+        ("", LINUX_SHARED)
+    };
+    binaries
+        .iter()
+        .map(|binary| format!("bin/{binary}{extension}"))
+        .chain(shared.iter().map(|file| (*file).to_owned()))
+        .collect()
+}
+
+/// The Linux files that must have an execute bit: the binaries and the installer. A
+/// zip entry's mode is not checked.
+pub(crate) fn linux_executables(binaries: &[String]) -> Vec<String> {
+    binaries
+        .iter()
+        .map(|binary| format!("bin/{binary}"))
+        .chain(["install.sh".to_owned()])
+        .collect()
+}
 
 /// What kind of entry an archive member is, reduced to what the checks need.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,11 +233,11 @@ fn is_zip_name(name: &str) -> bool {
 }
 
 /// The required and executable files for an archive, by its extension.
-fn required_for_archive(name: &str) -> Result<(&'static [&'static str], &'static [&'static str])> {
+fn required_for_archive(name: &str, binaries: &[String]) -> Result<(Vec<String>, Vec<String>)> {
     if is_zip_name(name) {
-        Ok((WINDOWS_REQUIRED, &[]))
+        Ok((required_files(true, binaries), Vec::new()))
     } else if name.to_lowercase().ends_with(".tar.gz") {
-        Ok((LINUX_REQUIRED, LINUX_EXECUTABLES))
+        Ok((required_files(false, binaries), linux_executables(binaries)))
     } else {
         bail!("unsupported archive extension: {name}")
     }
@@ -543,11 +554,11 @@ fn bundle_files(members: &[Member], archive_name: &str) -> Result<BTreeMap<Strin
 fn check_required(
     bundle: &BTreeMap<String, FileFacts>,
     archive_name: &str,
-    required: &[&str],
-    executables: &[&str],
+    required: &[String],
+    executables: &[String],
 ) -> Result<()> {
     for required_file in required {
-        let Some(facts) = bundle.get(*required_file) else {
+        let Some(facts) = bundle.get(required_file) else {
             bail!("{archive_name} is missing {required_file}");
         };
         if facts.size == 0 {
@@ -555,7 +566,7 @@ fn check_required(
         }
     }
     for executable in executables {
-        let Some(facts) = bundle.get(*executable) else {
+        let Some(facts) = bundle.get(executable) else {
             continue;
         };
         if facts.mode & 0o111 == 0 {
@@ -565,19 +576,19 @@ fn check_required(
     Ok(())
 }
 
-fn validate_tar(archive: &Path) -> Result<Vec<String>> {
+fn validate_tar(archive: &Path, binaries: &[String]) -> Result<Vec<String>> {
     let name = archive_file_name(archive);
-    let (required, executables) = required_for_archive(&name)?;
+    let (required, executables) = required_for_archive(&name, binaries)?;
     let members = read_tar_members(archive)
         .map_err(|error| anyhow!("failed to read tar archive {name}: {error}"))?;
     let bundle = bundle_files(&members, &name)?;
-    check_required(&bundle, &name, required, executables)?;
+    check_required(&bundle, &name, &required, &executables)?;
     Ok(vec![format!("bundle contents ok: {name}")])
 }
 
-fn validate_zip(archive: &Path) -> Result<Vec<String>> {
+fn validate_zip(archive: &Path, binaries: &[String]) -> Result<Vec<String>> {
     let name = archive_file_name(archive);
-    let (required, _) = required_for_archive(&name)?;
+    let (required, _) = required_for_archive(&name, binaries)?;
     let read = read_zip_members(archive)
         .map_err(|error| anyhow!("failed to read zip archive {name}: {error}"))?;
     if read.repeats_a_name {
@@ -586,17 +597,20 @@ fn validate_zip(archive: &Path) -> Result<Vec<String>> {
         );
     }
     let bundle = bundle_files(&read.members, &name)?;
-    check_required(&bundle, &name, required, &[])?;
+    check_required(&bundle, &name, &required, &[])?;
     Ok(vec![format!("bundle contents ok: {name}")])
 }
 
-/// Check what is inside `archive`, by its extension.
-pub(crate) fn validate_archive_contents(archive: &Path) -> Result<Vec<String>> {
+/// Check what is inside `archive`, by its extension: a bundle holding `binaries`.
+pub(crate) fn validate_archive_contents(
+    archive: &Path,
+    binaries: &[String],
+) -> Result<Vec<String>> {
     let name = archive_file_name(archive);
     if name.to_lowercase().ends_with(".tar.gz") {
-        validate_tar(archive)
+        validate_tar(archive, binaries)
     } else if is_zip_name(&name) {
-        validate_zip(archive)
+        validate_zip(archive, binaries)
     } else {
         bail!(
             "unsupported archive extension: {}",
@@ -619,7 +633,23 @@ pub(crate) mod fixtures {
     use zip::ZipWriter;
     use zip::write::SimpleFileOptions;
 
-    use super::{LINUX_EXECUTABLES, LINUX_REQUIRED, WINDOWS_REQUIRED};
+    use super::{linux_executables, required_files};
+    use crate::package::default_binaries;
+
+    /// The files a Linux bundle of the default binaries must carry.
+    pub(crate) fn linux_required() -> Vec<String> {
+        required_files(false, &default_binaries())
+    }
+
+    /// The files a Windows bundle of the default binaries must carry.
+    pub(crate) fn windows_required() -> Vec<String> {
+        required_files(true, &default_binaries())
+    }
+
+    /// The Linux files of a default bundle that must have an execute bit.
+    pub(crate) fn default_linux_executables() -> Vec<String> {
+        linux_executables(&default_binaries())
+    }
 
     pub(crate) type TarBuilder = Builder<GzEncoder<File>>;
 
@@ -728,15 +758,16 @@ pub(crate) mod fixtures {
 
     /// A Linux bundle: the directory entry and every required file.
     pub(crate) fn create_test_tar(path: &Path, root: &str) {
+        create_test_tar_for(path, root, &default_binaries());
+    }
+
+    /// A Linux bundle of `binaries`: the directory entry and every required file.
+    pub(crate) fn create_test_tar_for(path: &Path, root: &str, binaries: &[String]) {
+        let executables = linux_executables(binaries);
         let mut builder = new_tar(path);
         add_tar_directory(&mut builder, root);
-        for required in LINUX_REQUIRED {
-            add_tar_file(
-                &mut builder,
-                root,
-                required,
-                LINUX_EXECUTABLES.contains(required),
-            );
+        for required in &required_files(false, binaries) {
+            add_tar_file(&mut builder, root, required, executables.contains(required));
         }
         finish_tar(builder);
     }
@@ -754,11 +785,16 @@ pub(crate) mod fixtures {
 
     /// A Windows bundle: the directory entry and every required file.
     pub(crate) fn create_test_zip(path: &Path, root: &str) {
+        create_test_zip_for(path, root, &default_binaries());
+    }
+
+    /// A Windows bundle of `binaries`: the directory entry and every required file.
+    pub(crate) fn create_test_zip_for(path: &Path, root: &str, binaries: &[String]) {
         let mut writer = new_zip(path);
         writer
             .add_directory(format!("{root}/"), SimpleFileOptions::default())
             .expect("add directory");
-        for required in WINDOWS_REQUIRED {
+        for required in &required_files(true, binaries) {
             add_zip_file(
                 &mut writer,
                 &format!("{root}/{required}"),
@@ -922,11 +958,13 @@ mod tests {
 
     use super::fixtures::{
         RawZipRecord, add_tar_data, add_tar_directory, add_tar_file, add_tar_garbage_block,
-        add_tar_raw_name, add_tar_special, add_zip_file, create_test_tar, create_test_zip,
-        entry_bytes, finish_tar, new_tar, new_zip, plain_block, raw_zip, raw_zip_records,
+        add_tar_raw_name, add_tar_special, add_zip_file, create_test_tar, create_test_tar_for,
+        create_test_zip, create_test_zip_for, default_linux_executables, entry_bytes, finish_tar,
+        linux_required, new_tar, new_zip, plain_block, raw_zip, raw_zip_records, windows_required,
         with_checksum, write_tar_gz,
     };
     use super::*;
+    use crate::package::default_binaries;
 
     /// The names exactly as the archive's headers hold them, before any
     /// normalisation.
@@ -949,7 +987,8 @@ mod tests {
     fn message(archive: &Path) -> String {
         format!(
             "{:#}",
-            validate_archive_contents(archive).expect_err("the archive is rejected")
+            validate_archive_contents(archive, &default_binaries())
+                .expect_err("the archive is rejected")
         )
     }
 
@@ -1009,11 +1048,11 @@ mod tests {
         create_test_tar(&linux, "rocm-cli-test-linux-amd64");
         create_test_zip(&windows, "rocm-cli-test-windows-amd64");
         assert_eq!(
-            validate_archive_contents(&linux).unwrap(),
+            validate_archive_contents(&linux, &default_binaries()).unwrap(),
             ["bundle contents ok: rocm-cli-test-linux-amd64.tar.gz"]
         );
         assert_eq!(
-            validate_archive_contents(&windows).unwrap(),
+            validate_archive_contents(&windows, &default_binaries()).unwrap(),
             ["bundle contents ok: rocm-cli-test-windows-amd64.zip"]
         );
     }
@@ -1046,12 +1085,72 @@ mod tests {
         assert!(message(&linux).contains("exactly one top-level directory"));
     }
 
+    /// The binaries a bundle must hold are an input, not a fixed pair: a bundle of
+    /// one other binary passes for that list on both platforms, and is refused for
+    /// the default list for want of `bin/rocm`.
+    #[test]
+    fn the_binaries_a_bundle_must_hold_are_an_input() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let dash = vec!["rocm-dash".to_owned()];
+        let both = vec!["rocm-dash".to_owned(), "rocm".to_owned()];
+
+        let linux = dir.path().join("rocm-dash-test-linux-amd64.tar.gz");
+        create_test_tar_for(&linux, "rocm-dash-test-linux-amd64", &dash);
+        assert_eq!(
+            validate_archive_contents(&linux, &dash).unwrap(),
+            ["bundle contents ok: rocm-dash-test-linux-amd64.tar.gz"]
+        );
+        let windows = dir.path().join("rocm-dash-test-windows-amd64.zip");
+        create_test_zip_for(&windows, "rocm-dash-test-windows-amd64", &dash);
+        assert_eq!(
+            validate_archive_contents(&windows, &dash).unwrap(),
+            ["bundle contents ok: rocm-dash-test-windows-amd64.zip"]
+        );
+
+        // Asked for the default pair, the same bundles lack `bin/rocm`.
+        assert!(message(&linux).contains("is missing bin/rocm"));
+        assert!(message(&windows).contains("is missing bin/rocm.exe"));
+        // And asked for a binary they do not hold, they are refused.
+        for archive in [&linux, &windows] {
+            let text = format!(
+                "{:#}",
+                validate_archive_contents(archive, &both).expect_err("rocm is missing")
+            );
+            assert!(text.contains("is missing bin/rocm"), "{text}");
+        }
+    }
+
+    /// A binary of the list that has no execute bit in a Linux bundle is refused, as
+    /// `rocm` and `rocmd` are.
+    #[test]
+    fn a_listed_binary_without_an_execute_bit_is_rejected() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let dash = vec!["rocm-dash".to_owned()];
+        let archive = tar_in(dir.path(), |builder| {
+            add_tar_directory(builder, "root");
+            for required in &required_files(false, &dash) {
+                add_tar_file(builder, "root", required, required != "bin/rocm-dash");
+            }
+        });
+        let text = format!(
+            "{:#}",
+            validate_archive_contents(&archive, &dash).expect_err("not executable")
+        );
+        assert!(
+            text.contains("required executable is not executable: bin/rocm-dash"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn a_missing_or_empty_required_file_is_rejected() {
         let dir = tempfile::tempdir().expect("scratch");
         let missing = tar_in(dir.path(), |builder| {
             add_tar_directory(builder, "root");
-            for required in LINUX_REQUIRED.iter().filter(|name| **name != "LICENSE.TXT") {
+            for required in linux_required()
+                .iter()
+                .filter(|name| **name != "LICENSE.TXT")
+            {
                 add_tar_file(builder, "root", required, true);
             }
         });
@@ -1059,7 +1158,7 @@ mod tests {
 
         let empty = tar_in(dir.path(), |builder| {
             add_tar_directory(builder, "root");
-            for required in LINUX_REQUIRED {
+            for required in &linux_required() {
                 if *required == "README.md" {
                     add_tar_data(builder, "root/README.md", b"", false);
                 } else {
@@ -1071,7 +1170,7 @@ mod tests {
 
         let windows = dir.path().join("rocm-cli-test-windows-amd64.zip");
         let mut writer = new_zip(&windows);
-        for required in WINDOWS_REQUIRED
+        for required in windows_required()
             .iter()
             .filter(|name| **name != "install.ps1")
         {
@@ -1085,10 +1184,10 @@ mod tests {
     #[test]
     fn a_linux_executable_without_an_execute_bit_is_rejected() {
         let dir = tempfile::tempdir().expect("scratch");
-        for victim in LINUX_EXECUTABLES {
+        for victim in &default_linux_executables() {
             let archive = tar_in(dir.path(), |builder| {
                 add_tar_directory(builder, "root");
-                for required in LINUX_REQUIRED {
+                for required in &linux_required() {
                     add_tar_file(builder, "root", required, required != victim);
                 }
             });
@@ -1179,7 +1278,7 @@ mod tests {
     }
 
     fn windows_names() -> Vec<String> {
-        WINDOWS_REQUIRED
+        windows_required()
             .iter()
             .map(|required| format!("root/{required}"))
             .collect()
@@ -1203,7 +1302,7 @@ mod tests {
         let path = dir.path().join("rocm-cli-test-windows-amd64.zip");
         let names = windows_names();
         fs::write(&path, raw_zip(&windows_records(&names, &[]))).expect("write");
-        validate_archive_contents(&path).expect("the control bundle passes");
+        validate_archive_contents(&path, &default_binaries()).expect("the control bundle passes");
         for (name, needle) in [
             ("root/../../escape", "unsafe path entry"),
             ("../escape", "unsafe path entry"),
@@ -1224,7 +1323,7 @@ mod tests {
         // The control: the same records without the repeat are a valid bundle, so
         // what fails below is the repeated name and nothing else.
         fs::write(&path, raw_zip(&windows_records(&names, &[]))).expect("write");
-        validate_archive_contents(&path).expect("the control bundle passes");
+        validate_archive_contents(&path, &default_binaries()).expect("the control bundle passes");
 
         // `ZipWriter` refuses to write this, so the bytes are written by hand:
         // two central-directory records whose names are byte-identical.
@@ -1300,33 +1399,34 @@ mod tests {
         // member left README.md, LICENSE.TXT and install.sh out of the archive.
         let split_bundle = tar_in(dir.path(), |builder| {
             add_tar_directory(builder, "root");
-            for required in LINUX_REQUIRED {
+            for required in &linux_required() {
                 add_tar_file(
                     builder,
                     "root",
                     required,
-                    LINUX_EXECUTABLES.contains(required),
+                    default_linux_executables().contains(required),
                 );
             }
         });
         split_into_two_gzip_members(&split_bundle, 3);
-        validate_archive_contents(&split_bundle).expect("both members are read");
+        validate_archive_contents(&split_bundle, &default_binaries())
+            .expect("both members are read");
 
         // A complete bundle in the first member and an unsafe entry in the second.
         // Reading only the first member passed it.
         let hidden_entry = tar_in(dir.path(), |builder| {
             add_tar_directory(builder, "root");
-            for required in LINUX_REQUIRED {
+            for required in &linux_required() {
                 add_tar_file(
                     builder,
                     "root",
                     required,
-                    LINUX_EXECUTABLES.contains(required),
+                    default_linux_executables().contains(required),
                 );
             }
             add_tar_raw_name(builder, "/etc/evil");
         });
-        split_into_two_gzip_members(&hidden_entry, 1 + LINUX_REQUIRED.len());
+        split_into_two_gzip_members(&hidden_entry, 1 + linux_required().len());
         let text = message(&hidden_entry);
         assert!(
             text.contains("archive contains an absolute path entry: \"/etc/evil\""),
@@ -1340,7 +1440,7 @@ mod tests {
 
     /// The Windows bundle's required files that `keep` accepts, under `root`.
     fn windows_entries(root: &[u8], keep: impl Fn(&str) -> bool) -> Vec<ZipEntry> {
-        WINDOWS_REQUIRED
+        windows_required()
             .iter()
             .filter(|relative| keep(relative))
             .map(|relative| ([root, b"/", relative.as_bytes()].concat(), 0, Vec::new()))
@@ -1486,7 +1586,7 @@ mod tests {
             let path = zip_of(dir.path(), &entries);
             match expected {
                 None => {
-                    validate_archive_contents(&path)
+                    validate_archive_contents(&path, &default_binaries())
                         .unwrap_or_else(|error| panic!("{label}: {error:#}"));
                 }
                 Some(needle) => {
@@ -1531,8 +1631,8 @@ mod tests {
             change(&mut dir_block);
         }
         let mut parts = vec![entry_bytes(&dir_block, b"")];
-        for relative in LINUX_REQUIRED {
-            let mode = if LINUX_EXECUTABLES.contains(relative) {
+        for relative in &linux_required() {
+            let mode = if default_linux_executables().contains(relative) {
                 0o100_755
             } else {
                 0o100_644
@@ -1708,7 +1808,7 @@ mod tests {
             write_tar_gz(&path, &bundle_parts(b"root", replace, &edits, refix));
             let text = format!(
                 "{:#}",
-                validate_archive_contents(&path)
+                validate_archive_contents(&path, &default_binaries())
                     .expect_err(&format!("{label}: the archive is rejected"))
             );
             assert!(text.contains(needle), "{label}: {text}");
@@ -1719,7 +1819,8 @@ mod tests {
         }
         // Unchanged, the same blocks are a valid bundle.
         write_tar_gz(&path, &bundle_parts(b"root", "bin/rocm", &[], false));
-        validate_archive_contents(&path).expect("the unchanged blocks are a bundle");
+        validate_archive_contents(&path, &default_binaries())
+            .expect("the unchanged blocks are a bundle");
     }
 
     #[test]
@@ -1760,13 +1861,13 @@ mod tests {
         for device in [&[0_u8; 16][..], b"0000000\x000000000\0"] {
             let parts = bundle_parts(b"root", "README.md", &[(329, device)], true);
             write_tar_gz(&path, &parts);
-            validate_archive_contents(&path).expect("zero device numbers");
+            validate_archive_contents(&path, &default_binaries()).expect("zero device numbers");
         }
         let long = [b"root/".as_slice(), &[b'a'; 95]].concat();
         let mut parts = bundle_parts(b"root", "", &[], false);
         parts.push(entry_bytes(&plain_block(&long, b'0', 2, 0o100_644), b"x\n"));
         write_tar_gz(&path, &parts);
-        validate_archive_contents(&path).expect("a name that fills the field");
+        validate_archive_contents(&path, &default_binaries()).expect("a name that fills the field");
     }
 
     #[test]
@@ -1776,7 +1877,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("scratch");
         let path = dir.path().join("rocm-cli-test-linux-amd64.tar.gz");
         let mut parts = Vec::new();
-        for (index, relative) in LINUX_REQUIRED.iter().enumerate() {
+        for (index, relative) in linux_required().iter().enumerate() {
             let root: &[u8] = if index == 0 { b"r\xff" } else { b"r\xfe" };
             let name = [root, b"/", relative.as_bytes()].concat();
             parts.push(entry_bytes(&plain_block(&name, b'0', 2, 0o100_755), b"x\n"));
@@ -1794,8 +1895,11 @@ mod tests {
         // modes and times of real files. It runs on every host, the tar being built
         // through a seam that does not pick the format by host (`package.rs`).
         let dir = tempfile::tempdir().expect("scratch");
-        let archive =
-            crate::package::tar_bundle_from_package_code(dir.path(), "rocm-cli-v1.2.3-linux-amd64");
+        let archive = crate::package::tar_bundle_from_package_code(
+            dir.path(),
+            "rocm-cli-v1.2.3-linux-amd64",
+            &default_binaries(),
+        );
         let members = read_tar_members(&archive).expect("every header is one package writes");
         let names: Vec<&str> = members.iter().map(|member| member.name.as_str()).collect();
         for expected in [
@@ -1807,7 +1911,7 @@ mod tests {
         }
         assert!(members.iter().all(|member| member.kind != Kind::Special));
         if cfg!(unix) {
-            validate_archive_contents(&archive).expect("the bundle passes");
+            validate_archive_contents(&archive, &default_binaries()).expect("the bundle passes");
         } else {
             // A Windows file has no execute bit, so the tar the seam writes there is
             // refused for that alone: every file is present and every header is read.
@@ -1828,12 +1932,12 @@ mod tests {
         let build = |garbage: bool| {
             tar_in(dir.path(), |builder| {
                 add_tar_directory(builder, "root");
-                for required in LINUX_REQUIRED {
+                for required in &linux_required() {
                     add_tar_file(
                         builder,
                         "root",
                         required,
-                        LINUX_EXECUTABLES.contains(required),
+                        default_linux_executables().contains(required),
                     );
                 }
                 if garbage {
@@ -1841,7 +1945,8 @@ mod tests {
                 }
             })
         };
-        validate_archive_contents(&build(false)).expect("the control bundle passes");
+        validate_archive_contents(&build(false), &default_binaries())
+            .expect("the control bundle passes");
         let text = message(&build(true));
         assert!(
             text.contains("failed to read tar archive rocm-cli-test-linux-amd64.tar.gz"),

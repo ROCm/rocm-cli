@@ -36,11 +36,13 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
 use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
 
+use crate::package::{
+    DEFAULT_ARTIFACT_NAME, DEFAULT_BINARIES, validate_artifact_name, validate_binaries,
+};
 use crate::verify_dist_archive::validate_archive_contents;
 use crate::verify_dist_trust::{
     Env, REQUIRE_PRODUCTION_TRUST_ENV, REQUIRE_SIGNATURE_ENV, Verify, env_is_truthy,
@@ -70,10 +72,18 @@ pub struct Args {
     /// Require explicit owner-provided production trust root inputs.
     #[arg(long)]
     require_production_trust: bool,
-    /// Require rocm-cli release asset names such as
-    /// rocm-cli-v1.2.3-linux-amd64.tar.gz.
+    /// Require release asset names such as rocm-cli-v1.2.3-linux-amd64.tar.gz, with
+    /// --artifact-name as the leading name.
     #[arg(long)]
     require_rocm_asset_names: bool,
+    /// The name every release asset starts with, for --require-rocm-asset-names.
+    #[arg(long, value_name = "NAME", default_value = DEFAULT_ARTIFACT_NAME)]
+    artifact_name: String,
+    /// A binary every archive must hold in its `bin/`, without `.exe`. Repeat for
+    /// several; `rocm` and `rocmd` when none is given. `package --binary` writes a
+    /// bundle for the same list.
+    #[arg(long = "binary", value_name = "NAME", default_values = DEFAULT_BINARIES)]
+    binaries: Vec<String>,
     /// Reject stale publishable release files under --dist that are not named by
     /// --asset.
     #[arg(long)]
@@ -89,6 +99,8 @@ struct ReleaseCheck<'a> {
     public_key: Option<&'a Path>,
     require_production_trust: bool,
     require_rocm_asset_names: bool,
+    artifact_name: &'a str,
+    binaries: &'a [String],
     require_exact_assets: bool,
 }
 
@@ -105,6 +117,8 @@ pub fn run(args: &Args) -> Result<()> {
 /// injected, so a test drives it end to end.
 fn run_with(args: &Args, env: Env, verify: Verify, out: &mut dyn Write) -> Result<()> {
     let outcome = (|| -> Result<Vec<String>> {
+        validate_binaries(&args.binaries)?;
+        validate_artifact_name(&args.artifact_name)?;
         let require_signatures =
             args.require_signatures || env_is_truthy(env, REQUIRE_SIGNATURE_ENV);
         let require_production_trust =
@@ -135,6 +149,8 @@ fn run_with(args: &Args, env: Env, verify: Verify, out: &mut dyn Write) -> Resul
                 public_key: key.as_ref().and_then(|key| key.path.as_deref()),
                 require_production_trust,
                 require_rocm_asset_names: args.require_rocm_asset_names,
+                artifact_name: &args.artifact_name,
+                binaries: &args.binaries,
                 require_exact_assets: args.require_exact_assets,
             },
             env,
@@ -293,22 +309,18 @@ fn validate_exact_dist_assets(
     )])
 }
 
-/// `rocm-cli[-<version>|-nightly[-<date>-<sha>]]-<os>-amd64.<ext>`, with a
-/// `.tar.gz` for Linux and a `.zip` for Windows.
-fn validate_rocm_release_asset_name(name: &str) -> Result<()> {
-    #[expect(
-        clippy::expect_used,
-        reason = "a literal pattern; `the_asset_name_pattern_accepts_release_nightly_and_alias_names` \
-                  compiles it on every test run"
-    )]
-    static ASSET_NAME: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"^rocm-cli-(?:(?:v[0-9][A-Za-z0-9._+-]*|nightly(?:-[0-9]{8}-[0-9A-Fa-f]+)?)-)?(?P<os>linux|windows)-amd64(?P<suffix>\.tar\.gz|\.zip)$",
-        )
-        .expect("static pattern")
-    });
-    let Some(captures) = ASSET_NAME.captures(name) else {
-        bail!("release archive name is not a supported rocm-cli asset name: {name}");
+/// `<artifact>[-<version>|-nightly[-<date>-<sha>]]-<os>-amd64.<ext>`, with a
+/// `.tar.gz` for Linux and a `.zip` for Windows. `<artifact>` is `artifact_name`,
+/// `rocm-cli` unless `--artifact-name` says otherwise.
+fn validate_release_asset_name(name: &str, artifact_name: &str) -> Result<()> {
+    let pattern = format!(
+        r"^{}-(?:(?:v[0-9][A-Za-z0-9._+-]*|nightly(?:-[0-9]{{8}}-[0-9A-Fa-f]+)?)-)?(?P<os>linux|windows)-amd64(?P<suffix>\.tar\.gz|\.zip)$",
+        regex::escape(artifact_name)
+    );
+    let asset_name =
+        Regex::new(&pattern).context("--artifact-name does not make a valid pattern")?;
+    let Some(captures) = asset_name.captures(name) else {
+        bail!("release archive name is not a supported {artifact_name} asset name: {name}");
     };
     let (platform, suffix) = (&captures["os"], &captures["suffix"]);
     if platform == "linux" && suffix != ".tar.gz" {
@@ -392,10 +404,10 @@ fn validate_archive(archive: &Path, check: &ReleaseCheck, verify: Verify) -> Res
         bail!("archive is empty: {}", archive.display());
     }
     if check.require_rocm_asset_names {
-        validate_rocm_release_asset_name(&name)?;
+        validate_release_asset_name(&name, check.artifact_name)?;
         messages.push(format!("asset name ok: {name}"));
     }
-    messages.extend(validate_archive_contents(archive)?);
+    messages.extend(validate_archive_contents(archive, check.binaries)?);
 
     let sidecar = sidecar_path(archive, ".sha256");
     let (expected, recorded_name) = parse_sha256_sidecar(&sidecar)?;
@@ -493,6 +505,7 @@ fn validate_release(
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::sync::LazyLock;
 
     use super::*;
     use crate::verify_dist_archive::fixtures::{
@@ -507,6 +520,11 @@ mod tests {
     }
 
     const PLACEHOLDER_SIG: &[u8] = b"detached signature placeholder\n";
+
+    /// The binaries a bundle holds unless `--binary` says otherwise, as the
+    /// [`ReleaseCheck`] of a test borrows them.
+    static DEFAULT_BINARY_LIST: LazyLock<Vec<String>> =
+        LazyLock::new(crate::package::default_binaries);
     const INLINE_PEM: &str = "-----BEGIN PUBLIC KEY-----\nself-test\n";
 
     /// Write the `sha256sum`-style sidecar for `archive`, recording `as_name`.
@@ -559,6 +577,8 @@ mod tests {
             public_key: None,
             require_production_trust: false,
             require_rocm_asset_names: false,
+            artifact_name: DEFAULT_ARTIFACT_NAME,
+            binaries: DEFAULT_BINARY_LIST.as_slice(),
             require_exact_assets: false,
         }
     }
@@ -819,7 +839,7 @@ mod tests {
             "rocm-cli-linux-amd64.tar.gz",
             "rocm-cli-windows-amd64.zip",
         ] {
-            validate_rocm_release_asset_name(good)
+            validate_release_asset_name(good, DEFAULT_ARTIFACT_NAME)
                 .unwrap_or_else(|error| panic!("{good}: {error:#}"));
         }
         for (bad, needle) in [
@@ -852,8 +872,101 @@ mod tests {
                 "not a supported rocm-cli asset name",
             ),
         ] {
-            let error = validate_rocm_release_asset_name(bad).expect_err(bad);
+            let error = validate_release_asset_name(bad, DEFAULT_ARTIFACT_NAME).expect_err(bad);
             assert!(format!("{error:#}").contains(needle), "{bad}: {error:#}");
+        }
+    }
+
+    /// The leading name of an asset is `--artifact-name`, matched literally: the
+    /// same shapes pass for another name, `rocm-cli` names no longer pass, and a
+    /// name holding regex syntax matches only itself.
+    #[test]
+    fn the_asset_name_pattern_follows_the_artifact_name() {
+        for good in [
+            "rocm-dash-v1.2.3-linux-amd64.tar.gz",
+            "rocm-dash-nightly-20260602-abcdef0-windows-amd64.zip",
+            "rocm-dash-nightly-linux-amd64.tar.gz",
+            "rocm-dash-windows-amd64.zip",
+        ] {
+            validate_release_asset_name(good, "rocm-dash")
+                .unwrap_or_else(|error| panic!("{good}: {error:#}"));
+        }
+        let error = validate_release_asset_name("rocm-cli-v1.2.3-linux-amd64.tar.gz", "rocm-dash")
+            .expect_err("another artifact's name");
+        assert!(
+            format!("{error:#}").contains(
+                "release archive name is not a supported rocm-dash asset name: \
+                 rocm-cli-v1.2.3-linux-amd64.tar.gz"
+            ),
+            "{error:#}"
+        );
+        validate_release_asset_name("rocm-dash-v1.2.3-linux-amd64.tar.gz", "rocm-cli")
+            .expect_err("the default name does not accept rocm-dash");
+        // A `.` in the name is a dot, not any character.
+        validate_release_asset_name("rocmXdash-v1.2.3-linux-amd64.tar.gz", "rocm.dash")
+            .expect_err("the name is a literal");
+        validate_release_asset_name("rocm.dash-v1.2.3-linux-amd64.tar.gz", "rocm.dash")
+            .expect("the literal name matches");
+    }
+
+    /// `--artifact-name` and `--binary` reach the gate through the command line: a
+    /// `rocm-dash` bundle passes with them and is refused without them, where the
+    /// defaults still ask for `rocm-cli` names and `rocm` and `rocmd`.
+    #[test]
+    fn artifact_name_and_binary_flags_reach_the_gate() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let name = "rocm-dash-v1.2.3-linux-amd64.tar.gz";
+        let archive = dir.path().join(name);
+        crate::verify_dist_archive::fixtures::create_test_tar_for(
+            &archive,
+            "rocm-dash-v1.2.3-linux-amd64",
+            &["rocm-dash".to_owned()],
+        );
+        write_sha(&archive, None);
+        let flags = |extra: &[&'static str]| {
+            let mut flags = vec!["--asset", name, "--require-rocm-asset-names"];
+            flags.extend_from_slice(extra);
+            flags
+        };
+
+        let run = run_cli(
+            dir.path(),
+            &flags(&["--artifact-name", "rocm-dash", "--binary", "rocm-dash"]),
+            &[],
+            false,
+        );
+        run.result.as_ref().expect("the rocm-dash bundle passes");
+        assert!(
+            run.stdout
+                .contains(&format!("release readiness: asset name ok: {name}\n")),
+            "{}",
+            run.stdout
+        );
+
+        let default_name = run_cli(dir.path(), &flags(&["--binary", "rocm-dash"]), &[], false);
+        assert!(
+            error_text(&default_name).contains("is not a supported rocm-cli asset name"),
+            "{}",
+            error_text(&default_name)
+        );
+        let default_binaries = run_cli(
+            dir.path(),
+            &flags(&["--artifact-name", "rocm-dash"]),
+            &[],
+            false,
+        );
+        assert!(
+            error_text(&default_binaries).contains("is missing bin/rocm"),
+            "{}",
+            error_text(&default_binaries)
+        );
+        for bad in [["--artifact-name", "../x"], ["--binary", "../rocm"]] {
+            let run = run_cli(dir.path(), &flags(&bad), &[], false);
+            assert!(
+                error_text(&run).contains("must be a plain"),
+                "{bad:?}: {}",
+                error_text(&run)
+            );
         }
     }
 
@@ -1531,8 +1644,13 @@ mod tests {
         let (private_pem, public_pem) = rocm_core::generate_rsa_signing_keypair().expect("keypair");
         let platform = if cfg!(windows) { "windows" } else { "linux" };
         let dist_name = format!("rocm-cli-v1.2.3-{platform}-amd64");
-        let archive =
-            crate::package::build_signed_test_bundle(dir.path(), &dist, &dist_name, &private_pem);
+        let archive = crate::package::build_signed_test_bundle(
+            dir.path(),
+            &dist,
+            &dist_name,
+            &DEFAULT_BINARY_LIST,
+            &private_pem,
+        );
         let key = dir.path().join("release-public.pem");
         fs::write(&key, &public_pem).expect("key");
         let archive_name = file_name_of(&archive);
@@ -1551,6 +1669,8 @@ mod tests {
                 public_key: Some(&key),
                 require_production_trust: false,
                 require_rocm_asset_names: true,
+                artifact_name: DEFAULT_ARTIFACT_NAME,
+                binaries: DEFAULT_BINARY_LIST.as_slice(),
                 require_exact_assets: true,
             },
             &env,
@@ -1576,6 +1696,8 @@ mod tests {
                 public_key: Some(&key),
                 require_production_trust: false,
                 require_rocm_asset_names: true,
+                artifact_name: DEFAULT_ARTIFACT_NAME,
+                binaries: DEFAULT_BINARY_LIST.as_slice(),
                 require_exact_assets: true,
             },
             &env,

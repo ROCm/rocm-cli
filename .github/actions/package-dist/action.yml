@@ -1,0 +1,204 @@
+name: Package, sign and verify a bundle
+description: >-
+  Package already-built binaries into a dist bundle, optionally sign it, and
+  check the result with `cargo xtask verify-dist`. One definition for the
+  release, nightly and pull-request bundles, on Linux and Windows runners.
+
+# The caller checks the repository out first and has the binaries in
+# target/release (a build step in the same job, or a downloaded artifact).
+# What this action writes is under dist/; the caller uploads it.
+#
+# Shipped binaries are built elsewhere, never here: the signing jobs hold the
+# release signing key and may not build them (`signing_key_violations` in
+# xtask/src/workflow_contract.rs). The only build this action does is the
+# packaging tool, `cargo build --release -p xtask`, in a step that does not see
+# the key.
+#
+# `signed: "true"` is what a release or nightly signing job passes, with the key
+# from its `secrets.ROCM_CLI_SIGNING_PRIVATE_KEY_PEM`. The key is an input and
+# not a secret read here, because a composite action cannot read secrets; it
+# reaches only the "Package" step's environment, never the build or the
+# verification. Signing then fails closed: `ROCM_CLI_REQUIRE_SIGNATURE=1` makes
+# `cargo xtask package` stop when no key is given or no signature is written,
+# and `verify-dist --require-signatures` checks that the signature verifies
+# against the public key the caller's environment names.
+#
+# `signed: "false"` is the unsigned pull-request bundle: no key, and
+# verify-dist checks the bundle's contents and its checksum only.
+
+inputs:
+  artifact-name:
+    description: >-
+      What every asset name starts with, for example `rocm-cli`. The bundle is
+      `<artifact-name>-<version>-<os>-amd64`.
+    required: true
+  version:
+    description: >-
+      The part of the bundle name between the artifact name and the platform: a
+      release tag, `nightly-<date>-<sha>`, or `pr`.
+    required: true
+  alias:
+    description: >-
+      The stem of the installer-facing copy of the archive, with its checksum
+      and signature: `<alias>-<os>-amd64.<ext>`. Empty for a bundle that has none.
+    required: false
+    default: ""
+  binaries:
+    description: >-
+      The binaries to put in the bundle, separated by spaces. Empty for the
+      list `cargo xtask package` and `cargo xtask verify-dist` default to.
+    required: false
+    default: ""
+  signed:
+    description: >-
+      "true" to sign the bundle and require its signature to verify, "false"
+      for an unsigned bundle.
+    required: false
+    default: "false"
+  signing-key:
+    description: >-
+      The signing private key PEM. Only the signing jobs pass it, from their
+      environment's secret; empty when `signed` is "false".
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Check the inputs
+      shell: bash
+      env:
+        SIGNED: ${{ inputs.signed }}
+      run: |
+        case "${SIGNED}" in
+          true | false) ;;
+          *)
+            echo "signed must be \"true\" or \"false\", got: ${SIGNED}" >&2
+            exit 1
+            ;;
+        esac
+
+    # Built before the key is in any step's environment, so nothing the build
+    # runs can read it.
+    - name: Build the packaging tool
+      shell: bash
+      run: cargo build --release -p xtask
+
+    - name: Package
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        ROCM_CLI_SIGNING_PRIVATE_KEY_PEM: ${{ inputs.signing-key }}
+        ROCM_CLI_REQUIRE_SIGNATURE: ${{ inputs.signed == 'true' && '1' || '' }}
+        ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        VERSION: ${{ inputs.version }}
+        BINARIES: ${{ inputs.binaries }}
+      run: |
+        DIST="${ARTIFACT_NAME}-${VERSION}-linux-amd64"
+        read -ra BINARY_LIST <<<"${BINARIES}"
+        BINARY_ARGS=()
+        for binary in "${BINARY_LIST[@]}"; do
+          BINARY_ARGS+=(--binary "${binary}")
+        done
+
+        chmod +x install.sh
+        cargo xtask package "${DIST}" "${BINARY_ARGS[@]}"
+
+    - name: Package
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        ROCM_CLI_SIGNING_PRIVATE_KEY_PEM: ${{ inputs.signing-key }}
+        ROCM_CLI_REQUIRE_SIGNATURE: ${{ inputs.signed == 'true' && '1' || '' }}
+        ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        VERSION: ${{ inputs.version }}
+        BINARIES: ${{ inputs.binaries }}
+      run: |
+        $dist = "$env:ARTIFACT_NAME-$env:VERSION-windows-amd64"
+        $binaryArgs = @()
+        foreach ($binary in ($env:BINARIES -split '\s+' | Where-Object { $_ })) {
+          $binaryArgs += @('--binary', $binary)
+        }
+        cargo xtask package $dist @binaryArgs
+        if ($LASTEXITCODE -ne 0) { throw "cargo xtask package failed with exit code $LASTEXITCODE" }
+
+    # No step below sees the key. The copy is byte for byte the signed archive,
+    # so it carries the archive's own signature.
+    - name: Name the installer-facing copy and verify the bundle
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        SIGNED: ${{ inputs.signed }}
+        ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        VERSION: ${{ inputs.version }}
+        ALIAS: ${{ inputs.alias }}
+        BINARIES: ${{ inputs.binaries }}
+      run: |
+        DIST="${ARTIFACT_NAME}-${VERSION}-linux-amd64"
+        read -ra BINARY_LIST <<<"${BINARIES}"
+        BINARY_ARGS=()
+        for binary in "${BINARY_LIST[@]}"; do
+          BINARY_ARGS+=(--binary "${binary}")
+        done
+        ASSETS=(--asset "${DIST}.tar.gz")
+
+        if [ -n "${ALIAS}" ]; then
+          ALIAS_ARCHIVE="${ALIAS}-linux-amd64.tar.gz"
+          cp "dist/${DIST}.tar.gz" "dist/${ALIAS_ARCHIVE}"
+          (cd dist && sha256sum "${ALIAS_ARCHIVE}" > "${ALIAS_ARCHIVE}.sha256")
+          if [ -f "dist/${DIST}.tar.gz.sig" ]; then
+            cp "dist/${DIST}.tar.gz.sig" "dist/${ALIAS_ARCHIVE}.sig"
+          elif [ "${SIGNED}" = "true" ]; then
+            echo "the signature of ${DIST}.tar.gz was not produced" >&2
+            exit 1
+          fi
+          ASSETS+=(--asset "${ALIAS_ARCHIVE}")
+        fi
+
+        GATE=()
+        if [ "${SIGNED}" = "true" ]; then
+          GATE=(--require-signatures --require-rocm-asset-names --require-exact-assets)
+        fi
+        cargo xtask verify-dist \
+          --dist dist \
+          --artifact-name "${ARTIFACT_NAME}" \
+          "${BINARY_ARGS[@]}" \
+          "${GATE[@]}" \
+          "${ASSETS[@]}"
+
+    - name: Name the installer-facing copy and verify the bundle
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        SIGNED: ${{ inputs.signed }}
+        ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        VERSION: ${{ inputs.version }}
+        ALIAS: ${{ inputs.alias }}
+        BINARIES: ${{ inputs.binaries }}
+      run: |
+        $dist = "$env:ARTIFACT_NAME-$env:VERSION-windows-amd64"
+        $binaryArgs = @()
+        foreach ($binary in ($env:BINARIES -split '\s+' | Where-Object { $_ })) {
+          $binaryArgs += @('--binary', $binary)
+        }
+        $assets = @('--asset', "$dist.zip")
+
+        if ($env:ALIAS) {
+          $aliasArchive = "$env:ALIAS-windows-amd64.zip"
+          Copy-Item "dist\$dist.zip" "dist\$aliasArchive"
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath "dist\$aliasArchive").Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "dist\$aliasArchive.sha256" -Value "$hash  $aliasArchive" -Encoding ascii
+          if (Test-Path "dist\$dist.zip.sig") {
+            Copy-Item "dist\$dist.zip.sig" "dist\$aliasArchive.sig"
+          } elseif ($env:SIGNED -eq 'true') {
+            throw "the signature of $dist.zip was not produced"
+          }
+          $assets += @('--asset', $aliasArchive)
+        }
+
+        $gate = @()
+        if ($env:SIGNED -eq 'true') {
+          $gate = @('--require-signatures', '--require-rocm-asset-names', '--require-exact-assets')
+        }
+        cargo xtask verify-dist --dist dist --artifact-name $env:ARTIFACT_NAME @binaryArgs @gate @assets
+        if ($LASTEXITCODE -ne 0) { throw "cargo xtask verify-dist failed with exit code $LASTEXITCODE" }
