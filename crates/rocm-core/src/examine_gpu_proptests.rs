@@ -104,9 +104,9 @@ const AMD_LSPCI_DEVICES: &[(&str, &str, &str, bool)] = &[
     ("Phoenix3", "1900", "gfx1103", true),
     ("Strix [Radeon 880M / 890M]", "150e", "gfx1150", true),
     ("Krackan Point [Radeon 860M]", "1114", "gfx1152", true),
-    // Strix Halo, as reported in ROCm/rocm-cli#449: pci.ids has no entry, so
-    // `lspci` prints the bare word "Device", and the device-id table has no
-    // row for 1586 either (#507).
+    // Strix Halo: at the time ROCm/rocm-cli#449 was filed, pci.ids had no
+    // entry for it, so `lspci` printed the bare word "Device". The device-id
+    // table now carries a row for 1586, so this row resolves by id alone.
     ("Device", "1586", "gfx1151", true),
 ];
 
@@ -115,7 +115,7 @@ const AMD_LSPCI_DEVICES: &[(&str, &str, &str, bool)] = &[
 /// and totality properties, and are excluded from the classification sweeps.
 /// `unidentifiable_lspci_rows_are_exactly_the_listed_ones` keeps the list
 /// complete.
-const UNIDENTIFIABLE_LSPCI_DEVICES: &[&str] = &["Aqua Vanjaram [Instinct MI300X]", "Device"];
+const UNIDENTIFIABLE_LSPCI_DEVICES: &[&str] = &["Aqua Vanjaram [Instinct MI300X]"];
 
 /// PCI classes an `lspci -nn` line can carry: the ones the probe enumerates,
 /// and last the bridge it must not.
@@ -1008,8 +1008,9 @@ fn an_lspci_row_is_classified_by_its_device_id_when_its_name_says_nothing() {
 /// Each agent is at its row's PCI address and prints no `Memory Properties:`
 /// line, so the target rule decides:
 ///
-/// - A Strix Halo whose `lspci` row identifies nothing: the agent fills the
-///   empty target, and its APU family makes the row integrated.
+/// - A Strix Halo whose `lspci` row the device-id table now resolves on its
+///   own: the agent's matching target leaves it unchanged, and its APU
+///   family keeps the row integrated.
 /// - A Rembrandt laptop whose agent names a target nothing here classifies: the
 ///   scan's gfx1035 is kept (an agent only fills an empty target), and so is
 ///   its APU verdict.
@@ -1031,11 +1032,28 @@ fn folding_in_rocminfo_only_ever_adds_knowledge() {
         e
     };
 
+    // The premise the first bullet rests on: the PCI scan alone, before any
+    // agent runs, already resolves 1586 to gfx1151 and its APU family. Pinned
+    // here so the fold's "leaves a matched target unchanged" claim below is
+    // actually exercised against a row the scan resolved, not one the fold
+    // would have filled in regardless.
+    let halo_scanned = pci_scanned("Device", "1586", "0000:66:00.0");
+    assert_eq!(
+        halo_scanned.gfx_target, "gfx1151",
+        "the device-id table must resolve 1586 on its own, before any agent runs: {halo_scanned:?}"
+    );
+    assert_eq!(
+        halo_scanned.is_apu,
+        Some(true),
+        "the scan derives the APU verdict together with the target it resolves: {halo_scanned:?}"
+    );
+
     let halo = host("Device", "1586", "gfx1151");
     assert_eq!(halo.gpus[0].gfx_target, "gfx1151", "{:?}", halo.gpus);
     assert!(
         halo.has_apu && !halo.has_discrete_amd,
-        "a gfx1151 agent establishes the APU verdict the PCI scan could not: {:?}",
+        "a matching gfx1151 agent's own APU-family target reaches the same verdict the PCI \
+         scan already held: {:?}",
         halo.gpus
     );
 
@@ -1228,9 +1246,9 @@ fn the_igpu_dgpu_collision_check_fires_on_a_raphael_plus_rx7900_host() {
 /// neither table; reported as "cannot say", it would clear `has_discrete_amd`
 /// and the collision check would never fire on the host it is written for.
 ///
-/// What it costs: a Strix Halo whose `lspci` row is the nameless `Device` of
-/// #449 is reported with `has_discrete_amd` set. The collision check still
-/// needs `has_apu`, which that host lacks, so no diagnosis fires; the cost is a
+/// What it costs: a Raven Ridge iGPU, identified by neither table, is
+/// reported with `has_discrete_amd` set. The collision check still needs
+/// `has_apu`, which that host lacks, so no diagnosis fires; the cost is a
 /// wrong field in `rocm examine --json` until `rocminfo` names the target.
 #[test]
 fn an_unidentifiable_pci_row_is_reported_as_discrete_and_this_is_what_that_costs() {
@@ -1239,8 +1257,13 @@ fn an_unidentifiable_pci_row_is_reported_as_discrete_and_this_is_what_that_costs
     let navi10 = "0000:03:00.0 VGA compatible controller [0300]: Advanced Micro Devices, \
                   Inc. [AMD/ATI] Navi 10 [Radeon RX 5600 OEM/5600 XT / 5700/5700 XT] \
                   [1002:731f] (rev c1)";
-    let halo = "0000:66:00.0 Display controller [0380]: Advanced Micro Devices, \
-                Inc. [AMD/ATI] Device [1002:1586] (rev c1)";
+    // Raven Ridge: no lookup table names it (see
+    // `a_kernel_topology_target_decides_the_verdict_of_a_row_the_pci_scan_could_not_name`
+    // in examine/linux_gpus.rs), so it stays genuinely unidentifiable by both
+    // id and name even after the 1586 (Strix Halo) row is added.
+    let raven_ridge = "0000:66:00.0 VGA compatible controller [0300]: Advanced Micro Devices, \
+                        Inc. [AMD/ATI] Raven Ridge [Radeon Vega Series / Radeon Vega \
+                        Mobile Series] [1002:15dd] (rev c4)";
     let host = |lines: &[&str]| {
         let mut e = Examination {
             os_family: "linux".to_owned(),
@@ -1267,7 +1290,7 @@ fn an_unidentifiable_pci_row_is_reported_as_discrete_and_this_is_what_that_costs
         hybrid.gpus
     );
 
-    let (laptop, fires) = host(&[halo]);
+    let (laptop, fires) = host(&[raven_ridge]);
     assert_eq!(
         laptop.gpus[0].gfx_target, "",
         "the premise: the row is unresolved"

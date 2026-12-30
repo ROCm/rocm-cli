@@ -861,8 +861,9 @@ Feature: GPU detection and system inspection
     When the user inspects that machine in machine-readable form
     Then the GPU is reported with the architecture the kernel gives it, as a discrete GPU
 
-  # ROCMAI-40. When the PCI listing cannot name a GPU at all (no model name the
-  # table knows, as on a Strix Halo whose `pci.ids` has no entry for it), the
+  # ROCMAI-40. When the PCI listing cannot name a GPU at all (no model name
+  # either table knows, as on Strix Halo at the time ROCm/rocm-cli#449 was
+  # filed, before its device id joined the table), the
   # scan has no architecture for it and calls it discrete by default. The
   # kernel's architecture fills that gap, and when it is an integrated GPU's the
   # GPU is reported as integrated. This scenario covers the host where the ROCm
@@ -1102,16 +1103,19 @@ Feature: GPU detection and system inspection
   # Ryzen 9000 desktop's Granite Ridge iGPU (`13c0`) by its device id or its
   # name, so it read as a discrete card with no architecture. Its row carries
   # both, as a current `pci.ids` prints it; the unit tests in `gfx_target` and
-  # `examine::linux_gpus` pin each lookup on its own.
+  # `examine::linux_gpus` pin each lookup on its own. The Ryzen AI Max's Strix
+  # Halo iGPU (`1586`) was the same again: not in the name table either, and
+  # at the time ROCm/rocm-cli#449 was filed `pci.ids` had no entry for it, so
+  # its row is planted bare, like Raphael's.
   #
   # The host is simulated, so this runs on every Linux lane, GPU or not. A
-  # stand-in `lspci` on PATH lists the six GPUs as `lspci -nn -D` prints them,
-  # a stand-in `rocminfo` lists no agents, and the simulated host root has no
-  # kernel topology, so the PCI scan alone names every card. (What `rocminfo`
-  # adds is covered by `examine-55` to `examine-59`.)
+  # stand-in `lspci` on PATH lists the seven GPUs as `lspci -nn -D` prints
+  # them, a stand-in `rocminfo` lists no agents, and the simulated host root
+  # has no kernel topology, so the PCI scan alone names every card. (What
+  # `rocminfo` adds is covered by `examine-55` to `examine-59`.)
   @id:examine-tells-integrated-gpus-from-discrete-ones @requires-os:linux
   Scenario: examine-71 - The inspection tells integrated GPUs from discrete ones by the part they are
-    Given a machine whose PCI bus lists a Radeon RX 7900 XTX and five integrated AMD GPUs
+    Given a machine whose PCI bus lists a Radeon RX 7900 XTX and six integrated AMD GPUs
     When the user inspects that machine in machine-readable form
     Then the inspection names each GPU's architecture and reports only the RX 7900 XTX as discrete
     And the inspection reports the machine as having both an integrated and a discrete AMD GPU

@@ -296,6 +296,13 @@ pub(crate) fn gfx_target_from_amd_pci_device_id(device_id: &str) -> Option<&'sta
         // (gfx1152).
         "150e" => Some("gfx1150"),
         "1114" => Some("gfx1152"),
+        // 1586 Strix Halo (Ryzen AI Max) ships an RDNA3.5 iGPU that ROCm
+        // reports as gfx1151: a real `rocminfo` capture from such a host
+        // (`crates/rocm-core/tests/fixtures/rocminfo_gfx1151_apu.txt`) names
+        // the GPU agent's `Chip ID` as `5510(0x1586)`. As reported in
+        // ROCm/rocm-cli#449: at the time, lspci had no name for this device
+        // either, so without this row it was unidentifiable by id or name.
+        "1586" => Some("gfx1151"),
         // Navi 48: Radeon RX 9070 / 9070 XT / 9070 GRE.
         "7550" => Some("gfx1201"),
         _ => None,
@@ -1337,6 +1344,7 @@ mod tests {
             ("1900", "gfx1103"),
             ("150E", "gfx1150"),
             ("1114", "gfx1152"),
+            ("1586", "gfx1151"),
             // Vega APUs: Renoir, Cezanne, Lucienne, Barcelo.
             ("1636", "gfx90c"),
             ("1638", "gfx90c"),

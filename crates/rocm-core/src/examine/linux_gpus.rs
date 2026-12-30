@@ -1022,8 +1022,9 @@ fn apply_kernel_gpu_membership(e: &mut Examination, nodes: &[crate::KfdGpuNode])
         //   longer pairs a codename's `true` with an empty one), but the rule
         //   does not assume that, so a `true` reached any other way is kept.
         //   [`apu_verdict_from_target`] decides: an APU-family target
-        //   makes it `Some(true)` (a nameless Strix Halo "Device" row would
-        //   otherwise read as discrete), and any other keeps the scan's verdict.
+        //   makes it `Some(true)` (a Raven Ridge row, identified by neither
+        //   table, would otherwise read as discrete), and any other keeps the
+        //   scan's verdict.
         if !node.gfx_target.is_empty() && !gpu.gfx_target.eq_ignore_ascii_case(&node.gfx_target) {
             gpu.is_apu = if gpu.gfx_target.is_empty() {
                 apu_verdict_from_target(gpu.is_apu, &node.gfx_target)
@@ -1344,11 +1345,12 @@ mod tests {
                 // The same target in other case is the same target: kept as
                 // spelled, not replaced.
                 entry("AMD Navi 31", "GFX1100", false, "0000:68:00.0"),
-                // Filling an empty target with one in an APU family: the
-                // nameless Strix Halo row, whose scan verdict is the default
-                // `false`, becomes an APU.
+                // Filling an empty target with one in an APU family: a Raven
+                // Ridge row, identified by neither table and so left with no
+                // target and the scan's default `false`, becomes an APU.
                 entry(
-                    "Advanced Micro Devices, Inc. [AMD/ATI] Device",
+                    "Advanced Micro Devices, Inc. [AMD/ATI] Raven Ridge \
+                     [Radeon Vega Series / Radeon Vega Mobile Series]",
                     "",
                     false,
                     "0000:67:00.0",
@@ -1374,7 +1376,7 @@ mod tests {
                 node("0000:64:00.0", "gfx1152"),
                 node("0000:65:00.0", "gfx1103"),
                 node("0000:66:00.0", ""),
-                node("0000:67:00.0", "gfx1151"),
+                node("0000:67:00.0", "gfx902"),
                 node("0000:68:00.0", "gfx1100"),
                 node("0000:69:00.0", "gfx1170"),
                 node("0000:6b:00.0", "gfx1100"),
@@ -1396,7 +1398,7 @@ mod tests {
             "the verdict follows the target that replaced the guess"
         );
         assert_eq!(at("0000:66:00.0").gfx_target, "gfx1103");
-        assert_eq!(at("0000:67:00.0").gfx_target, "gfx1151");
+        assert_eq!(at("0000:67:00.0").gfx_target, "gfx902");
         assert_eq!(
             at("0000:67:00.0").is_apu,
             Some(true),
@@ -2003,10 +2005,11 @@ mod tests {
             ("PCI\\VEN_1002&DEV_1681&SUBSYS_33333333", "gfx1035", true),
             ("PCI\\VEN_1002&DEV_164E&SUBSYS_44444444", "gfx1036", true),
             ("PCI\\VEN_1002&DEV_13C0&SUBSYS_88771043", "gfx1036", true),
-            // RDNA3 / RDNA3.5 iGPUs: Phoenix, Strix Point, Krackan.
+            // RDNA3 / RDNA3.5 iGPUs: Phoenix, Strix Point, Krackan, Strix Halo.
             ("PCI\\VEN_1002&DEV_15BF&SUBSYS_55555555", "gfx1103", true),
             ("PCI\\VEN_1002&DEV_150E&SUBSYS_00301F66", "gfx1150", true),
             ("PCI\\VEN_1002&DEV_1114&SUBSYS_66666666", "gfx1152", true),
+            ("PCI\\VEN_1002&DEV_1586&SUBSYS_10431043", "gfx1151", true),
             // Discrete cards through the same door, so a blanket `true` fails
             // here too: Navi 21 / 22 / 23 / 24 and Navi 48.
             ("PCI\\VEN_1002&DEV_73A0&SUBSYS_77777777", "gfx1030", false),
