@@ -1768,7 +1768,10 @@ choice, a machine that has tried several channels keeps `--keep` installs for
 each of them. A runtime-only install never evicts a `--devel` one, because the
 two are separate runtimes serving different purposes instead of newer and
 older versions of the same thing. Anything it declines to remove is listed with
-the reason, and `--dry-run` shows the whole plan without changing anything.
+the reason, and `--dry-run` shows the whole plan without changing anything. If an
+install cannot be removed once the plan is confirmed (a ComfyUI started in it
+meanwhile, say), the command names it and the reason, still removes the others,
+and exits with code 1.
 
 `remove-downloads` clears cached archives that ROCm CLI can download again. A
 cache folder that is a link to somewhere else is left alone instead of being

@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use rocm_core::confirm::ask_yes_no;
 use rocm_core::{
     AppPaths, RocmCliConfig, format_bytes, interactive_terminal, require_yes_or_interactive_with,
@@ -1177,6 +1177,7 @@ fn storage_at(
                 return Ok(());
             }
             confirm("removing old ROCm installs", yes)?;
+            let mut failed: Vec<&str> = Vec::new();
             for entry in &plan.remove {
                 // The plan was built before the confirmation prompt blocked on
                 // stdin, so a runtime could have been activated in another
@@ -1203,9 +1204,33 @@ fn storage_at(
                 // only in letter case are distinct installs here, so a lookup
                 // that folded them together would delete a different runtime
                 // than the one the user just confirmed.
-                let result =
-                    crate::runtimes_cmd::uninstall_runtime(paths, &mut config, &entry.runtime_key)
-                        .with_context(|| format!("failed to remove {}", entry.runtime_key))?;
+                //
+                // One entry that cannot be removed (a ComfyUI started in it
+                // since the plan, an I/O error) does not end the batch: the
+                // user confirmed every entry of the plan, so the later ones
+                // are still processed and this one is reported with its
+                // reason. The command then fails, below, so a script sees that
+                // the batch was not fully removed.
+                let result = match crate::runtimes_cmd::uninstall_runtime(
+                    paths,
+                    &mut config,
+                    &entry.runtime_key,
+                ) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        println!("could not remove {}: {error:#}", entry.runtime_key);
+                        crate::record_cli_audit_event(
+                            paths,
+                            "runtime",
+                            "storage_remove_old_installs",
+                            "warn",
+                            format!("failed runtime_key={}", entry.runtime_key),
+                            None,
+                        );
+                        failed.push(entry.runtime_key.as_str());
+                        continue;
+                    }
+                };
                 // `uninstall_runtime` re-evaluates ownership itself and can
                 // decline to delete the folder while still clearing the
                 // registry entry. Reporting the space as reclaimed then would
@@ -1250,6 +1275,14 @@ fn storage_at(
                         result.removed_install_root.is_some()
                     ),
                     None,
+                );
+            }
+            if !failed.is_empty() {
+                bail!(
+                    "{} of {} old ROCm installs could not be removed: {}",
+                    failed.len(),
+                    plan.remove.len(),
+                    failed.join(", ")
                 );
             }
             println!("old ROCm installs removed");
@@ -1952,6 +1985,65 @@ mod tests {
         );
         assert!(old.install_root.is_dir());
         let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// A ComfyUI started in one planned install after the plan was built, while
+    /// the confirmation waited, makes that one removal refuse. The refusal must
+    /// not end the batch: the later, already confirmed install is still
+    /// removed, the refused one is named with its reason, and the command
+    /// fails so a script sees the batch was not fully removed.
+    #[test]
+    fn one_install_that_cannot_be_removed_does_not_stop_the_rest_of_the_batch() -> Result<()> {
+        let (root, paths) = test_paths("prune-one-fails");
+        let mut installs = vec![
+            install_fixture(&paths, manifest("oldest", "gfx110X-all", "7.9.0", 10), 1024)?,
+            install_fixture(&paths, manifest("old", "gfx110X-all", "7.10.0", 11), 1024)?,
+        ];
+        install_fixture(&paths, manifest("newer", "gfx110X-all", "7.11.0", 20), 1024)?;
+        let plan = build_prune_plan(&paths, &RocmCliConfig::default(), 1)?;
+        assert_eq!(plan.remove.len(), 2, "{:?}", plan.remove);
+        // The first planned install is the one that fails; the second must
+        // still be processed after it.
+        let first_key = plan.remove[0].runtime_key.clone();
+        let first = installs.remove(
+            installs
+                .iter()
+                .position(|install| install.runtime_key == first_key)
+                .expect("the first planned install is a fixture"),
+        );
+        let second = installs.remove(0);
+
+        let start_comfyui_meanwhile = |_: &str, _: bool| {
+            crate::comfyui::plant_for_test(&paths, &first, crate::comfyui::PlantedRun::Running)
+                .map(|_| ())
+        };
+        let result = storage_at(
+            &paths,
+            Some(StorageCommand::RemoveOldInstalls {
+                keep: 1,
+                dry_run: false,
+                yes: true,
+            }),
+            start_comfyui_meanwhile,
+        );
+
+        let first_left = first.install_root.is_dir();
+        let second_left = second.install_root.is_dir();
+        let message = format!("{:#}", result.as_ref().expect_err("the batch must fail"));
+        let mut stderr = Vec::new();
+        let code = crate::exit_code_reporting_to(result, &mut stderr);
+        let _ = std::fs::remove_dir_all(root);
+
+        assert!(first_left, "the refused install was removed");
+        assert!(!second_left, "the later install was left behind");
+        assert!(
+            message.contains(&format!(
+                "1 of 2 old ROCm installs could not be removed: {first_key}"
+            )),
+            "{message}"
+        );
+        assert_eq!(code, std::process::ExitCode::from(1));
         Ok(())
     }
 

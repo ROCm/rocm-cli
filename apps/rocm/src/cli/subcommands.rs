@@ -356,6 +356,10 @@ pub(crate) enum StorageCommand {
     /// place, and the plan says why, while a ComfyUI runs from it or its saved
     /// run record cannot be parsed, until `rocm comfyui stop` has been run (it
     /// says what to do first if something still answers).
+    ///
+    /// An install that cannot be removed once the plan is confirmed (a ComfyUI
+    /// started in it meanwhile, say) is reported with the reason and does not
+    /// stop the others; the command removes the rest and exits with code 1.
     #[command(name = "remove-old-installs", alias = "remove-old-runtimes")]
     RemoveOldInstalls {
         /// How many recent installs to keep for each channel, format, GPU

@@ -108,8 +108,8 @@ A reinstall also behaves as follows:
 
 ComfyUI is installed into the folder of the ROCm runtime it was installed with.
 `rocm runtimes uninstall` therefore removes the ComfyUI code and everything in
-its `source/` folder, including the kept folders listed above (your models,
-workflows, outputs, uploads, custom nodes and datasets), along with the runtime.
+its `source/` folder, including every entry listed under **Kept** above, along
+with the runtime.
 This holds for a runtime ROCm CLI installed itself; the folder of an external or
 imported runtime is never removed, and neither is the ComfyUI in it.
 
@@ -125,7 +125,10 @@ imported runtime is never removed, and neither is the ComfyUI in it.
   keeps the record, and the refusal then says to stop what answers there first.
   This is checked again, whatever it found before, right before the
   folder is removed. `rocm storage remove-old-installs` leaves such a runtime in
-  place and says why.
+  place and says why. If a runtime still cannot be removed once the plan is
+  confirmed (a ComfyUI started in it since, say), `remove-old-installs` names the
+  runtime and the reason, goes on with the remaining runtimes of the plan, and
+  exits with code 1 when it is done.
 - **Records.** Once the folder is gone, ROCm CLI removes its records of that
   ComfyUI (the install record and the saved record of the ComfyUI it started),
   so `rocm comfyui status` says nothing is installed. A record that cannot be
