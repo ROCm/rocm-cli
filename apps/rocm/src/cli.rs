@@ -1235,10 +1235,13 @@ mod tests {
     // `therock_update_contained_mode_runs_read_only_check_without_queueing` (the
     // check runs in `contained` mode), `local_webhook_requires_enabled_automation_loop`
     // (the webhook listener is separate from `rocm daemon`),
-    // `server_recover_propose_mode_queues_restart_proposal` and
-    // `contained_recovery_survives_a_failed_restart_and_backs_off` (the modes of
-    // `server-recover`), and `gpu_thermal_protect_contained_still_queues_reviewed_stop`
-    // (`gpu-thermal-protect` asks before stopping a served model).
+    // `contained_recovery_survives_a_failed_restart_and_backs_off` (`contained`
+    // restarts) and `server_recover_propose_mode_queues_restart_proposal`
+    // (`propose` queues a request), and
+    // `gpu_thermal_protect_contained_still_queues_reviewed_stop`
+    // (`gpu-thermal-protect` asks before stopping a served model). No test
+    // covers `server-recover`'s `observe` branch; that clause is read from
+    // `handle_server_recover_event_with_record`.
     #[test]
     fn daemon_help_scopes_each_watcher_to_what_the_daemon_runs() {
         let help = Cli::command()
@@ -1253,6 +1256,7 @@ mod tests {
             "in `contained` mode, restarts one that needs recovery",
             "in `observe` mode it only records that",
             "queues a restart request for your review",
+            "queues a request to stop a served model for your review",
             "react only to webhook events, so they do not run under `rocm daemon`",
         ] {
             assert!(flat.contains(claim), "missing {claim:?} in:\n{help}");
