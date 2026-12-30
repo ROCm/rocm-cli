@@ -12,8 +12,12 @@ installed today (see "Shipped Binaries" in [MANIFEST.md](../MANIFEST.md)).
 
 The engine code still looks for an optional external adapter, an executable named
 `rocm-engine-<engine>` (`.exe` on Windows), in `<data_dir>/engines/plugins`, then
-`<data_dir>/engines`, and then beside the `rocm` binary. No `rocm` command
-installs one there, so this applies only to an adapter someone built and placed. `rocm engines
+`<data_dir>/engines`, and then beside the `rocm` binary. The first directory
+is the preferred location for external adapters: when the same adapter name is
+found in both data-dir directories, the one in `<data_dir>/engines/plugins`
+wins, and the copy beside the `rocm` binary is used only when neither data-dir
+directory has one. No `rocm` command installs one there, so this applies only
+to an adapter someone built and placed. `rocm engines
 list` shows the data-dir directories for the current host. They are owned by
 `engine_plugin_dirs` in [paths.rs](../crates/rocm-core/src/paths.rs), and the
 sibling lookup by [binary_paths.rs](../crates/rocm-core/src/binary_paths.rs).

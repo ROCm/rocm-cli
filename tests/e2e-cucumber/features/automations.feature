@@ -11,7 +11,8 @@ Feature: Automation watchers
   # audit-log tail, how the next write repairs one, and how the audit log
   # and proposal history are kept
   # bounded, and that a repeated GPU thermal alert does not queue a second stop
-  # request; the rest of the watcher/daemon trigger behaviour is covered
+  # request, and that `rocm daemon --help` states which watchers the daemon
+  # runs and how; the rest of the watcher/daemon trigger behaviour is covered
   # elsewhere. No GPU and no network (the one daemon-driven scenario takes its
   # alerts from the daemon's loopback webhook), so it runs on the mock lane
   # every PR.
@@ -211,3 +212,22 @@ Feature: Automation watchers
     Given a pending artifact-download proposal approved for a size just under 1 MiB
     When the user lists automations
     Then the CLI shows no approve or reject controls for the proposal
+
+  # `rocm daemon --help` is the only place the CLI tells a user what the
+  # background supervisor does and does not run, and it is command output a
+  # reader acts on: the update-check cadence and its lack of a sandbox, which
+  # `server-recover` mode restarts a server (only `contained` does), and that
+  # `driver-upgrade` and `cache-warm` never fire under `rocm daemon` because it
+  # opens no webhook listener. A unit test on `render_long_help()` cannot prove
+  # the text reaches a real user (Scenario runtime-10 sets the precedent for
+  # pinning help text), so this runs the compiled binary. The behavior behind
+  # each claim is proven in `rocmd`'s unit tests, named on
+  # `daemon_help_scopes_each_watcher_to_what_the_daemon_runs`, which stays as the
+  # secondary wording pin. No daemon is started and no state is needed, so this
+  # runs on the mock lane.
+  @id:automations-daemon-help-scopes-each-watcher
+  Scenario: automations-14 - Stating in --help which watchers the daemon runs and how
+    When the user asks for daemon help
+    Then the help says the update check runs every 6h in contained mode as an ordinary child process with no sandbox
+    And the help says server recovery restarts only in contained mode
+    And the help says driver-upgrade and cache-warm do not run under the daemon

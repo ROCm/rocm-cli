@@ -920,10 +920,11 @@ rocm logs --search error timeout")]
     ///     watcher is enabled and, in `contained` mode, restarts one that
     ///     needs recovery; in `observe` mode it only records that, and in
     ///     `propose` mode it queues a restart request for your review
-    ///   - records GPU metrics roughly every 60s when the `gpu-metrics` or
-    ///     `gpu-thermal-protect` watcher is enabled; `gpu-thermal-protect` also
-    ///     watches GPU temperature and memory pressure and, outside `observe`
-    ///     mode, queues a request to stop a served model for your review
+    ///   - reads the GPU roughly every 60s when the `gpu-metrics` or
+    ///     `gpu-thermal-protect` watcher is enabled: `gpu-metrics` records the
+    ///     readings, and `gpu-thermal-protect` watches GPU temperature and
+    ///     memory pressure and, outside `observe` mode, queues a request to
+    ///     stop a served model for your review
     ///   - opens no webhook listener: that exists only when `rocmd run` is
     ///     started directly with `--local-webhook-port`, which `rocm daemon`
     ///     does not pass. The `driver-upgrade` and `cache-warm` watchers react
@@ -1229,7 +1230,11 @@ mod tests {
         );
     }
 
-    // Pins the help wording only. The behavior is proven in `rocmd`:
+    // Secondary pin of the help wording. Scenario
+    // `@id:automations-daemon-help-scopes-each-watcher` (automations-14) is the
+    // end-to-end check that runs `rocm daemon --help` through the compiled
+    // binary; this test keeps the wording from drifting at unit level. The
+    // behavior is proven in `rocmd`:
     // `event_collector_emits_schedule_tick_for_due_update` (only the
     // `therock-update` watcher is tick-driven),
     // `therock_update_contained_mode_runs_read_only_check_without_queueing` (the
@@ -1258,6 +1263,7 @@ mod tests {
             "in `contained` mode, restarts one that needs recovery",
             "in `observe` mode it only records that",
             "queues a restart request for your review",
+            "`gpu-metrics` records the readings",
             "queues a request to stop a served model for your review",
             "The `driver-upgrade` and `cache-warm` watchers react only to webhook events, so they do not run under `rocm daemon`",
         ] {
