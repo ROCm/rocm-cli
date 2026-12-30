@@ -100,7 +100,7 @@ The docs site also includes part of README.md, CONTRIBUTING.md, `docs/vllm.md` a
 
 ### Command output and UX
 
-What a command prints, and how it behaves in a terminal, in a pipe and with `--verbose` or `--json`, follows the [UX guidelines](https://github.com/ROCm/rocm-cli/blob/main/docs/ux-guidelines.md). Read its "Default Command Output" section before you add or change a message, a prompt, a progress display or a flag that changes what is printed.
+What a command prints, and how it behaves in a terminal, in a pipe and with `--verbose` or `--json`, follows the [default command output section of the UX guidelines](https://github.com/ROCm/rocm-cli/blob/main/docs/ux-guidelines.md#default-command-output). Read it before you add or change a message, a prompt, a progress display or a flag that changes what is printed.
 
 ### Updating the AIM catalog
 

@@ -199,7 +199,9 @@ not copied. The audience rules at the top apply to this output too.
   `rocm examine` and `rocm diagnose` do: ``Next step: run `rocm install sdk`.`` The
   command is written as the user would type it, with a `<placeholder>` only for a
   value the user has to choose. Where no `rocm` command applies, the line is left
-  out rather than filled with a vague one.
+  out rather than filled with a vague one. A completion report carries it as the
+  last detail row of the report, `  next step: run ...` in lowercase, as the
+  `rocm install sdk` summary does.
 - A listing row carries the command for that row: `rocm services list` ends each
   server with `logs:` and `stop:` or `restart:` lines, and `rocm diagnose` gives
   each cause an `apply with:` line.
@@ -215,27 +217,15 @@ not copied. The audience rules at the top apply to this output too.
 
 `--verbose` is a flag of single commands, not a global one, and a command's
 `--help` says whether it has the flag and what it adds. Without it a command
-prints the short form above.
-
-- On `rocm examine`, `rocm model` and `rocm install sdk` it adds detail to the
-  same output. `install sdk --dry-run` prints the whole plan with or without it,
-  and `examine --verbose` cannot be combined with `--json`.
-- On `rocm serve` it does something else: it keeps the terminal attached to the
-  server and streams the engine log, the same as `--foreground`.
+prints the short form above. It is not one behaviour: on `rocm examine`,
+`rocm model` and `rocm install sdk` it adds detail to the same output, while on
+`rocm serve` it keeps the terminal attached to the server and streams the engine
+log, the same as `--foreground`.
 
 ### `--json`
 
-[json-output.md](json-output.md) owns the rules and the list of commands that
-have `--json`. In short:
-
-- It is opt-in per command, and leaving it out never changes the text.
-- It prints one JSON document to stdout and nothing else. Progress, warnings and
-  other diagnostics go to stderr, so a script can parse all of stdout.
-- A failing command prints its error to stderr, prints nothing to stdout and
-  exits 1 unless it documents its own code; errors are not JSON today. A command
-  without `--json` rejects the flag as a usage error.
-- A script reads `--json` and the exit code, not the text, which is written for a
-  person.
+[json-output.md](json-output.md) owns `--json`: which commands have it and the
+rules they follow.
 
 ### Streams, terminals and colour
 
@@ -243,14 +233,16 @@ have `--json`. In short:
   stderr carries errors, progress and status. An error is printed as
   `Error: <message>` on stderr and the command exits 1. Terminal control
   characters are removed from it first, because an error can quote text the CLI
-  did not write.
+  did not write (`render_error_for_terminal` in
+  [main.rs](../apps/rocm/src/main.rs)).
 - A spinner or status line for a long operation is drawn on stderr, and only when
   stderr is a terminal ([cli_progress.rs](../apps/rocm/src/cli_progress.rs)).
   Piped or redirected, nothing is drawn and no control characters are written.
 - A command can print a different form when stdout is not a terminal. `rocm serve`
   shows an animated summary on a terminal and plain `key: value` lines, ending in
-  `readiness: <status>`, when piped. The plain form leaves out the notes that
-  only the summary carries.
+  `readiness: <status>`, when piped (`print_managed_launch_plain` in
+  [start.rs](../apps/rocm/src/service_launch/start.rs)). The plain form leaves
+  out the notes that only the summary carries.
 - The CLI's own text has no colour. The escape sequences it writes are the cursor
   control of the terminal-only spinner and of `rocm logs --service <id> --follow`
   when stdout is a terminal. Help and usage errors are styled by clap's defaults.
