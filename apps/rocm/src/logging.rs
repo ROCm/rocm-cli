@@ -39,13 +39,19 @@ const DEFAULT_FILTER: &str = "warn,rocm=info,rocm_dash_tui=info,rocm_dash_daemon
 /// `rocm uninstall` does not: it inspects and deletes the folders the logger
 /// would create, so starting the logger first made a dry run list a `logs`
 /// folder it had just made. The decision is made on the parsed command, so a
-/// flag in front of the command does not change it. `None` is an invocation
-/// that parsed to no command: a bare `rocm`, or one that did not parse
-/// (`--help`, `--version`, a usage error, a plain-language request), which logs
-/// as before. An uninstall reached from `rocm chat` or a freeform request runs
-/// under a logger that was already started.
-pub const fn is_enabled_for(command: Option<&Command>) -> bool {
-    !matches!(command, Some(Command::Uninstall { .. }))
+/// flag in front of the command does not change it. An invocation that did not
+/// parse (`command` is `None`: `--help`, `--version`, a usage error, a
+/// plain-language request) has no command to read. It logs as it always did,
+/// except that `rocm uninstall --help` and a mistyped `rocm uninstall` flag keep
+/// skipping the log file, which the first raw argument still tells; a flag
+/// ahead of the command would only make those two start the logger. An uninstall
+/// reached from `rocm chat` or a freeform request runs under a logger that was
+/// already started.
+pub fn is_enabled_for(command: Option<&Command>, raw_args: &[String]) -> bool {
+    match command {
+        Some(command) => !matches!(command, Command::Uninstall { .. }),
+        None => raw_args.first().is_none_or(|arg| arg != "uninstall"),
+    }
 }
 
 /// Initialize the process-wide `tracing` subscriber, writing to a daily-
@@ -192,7 +198,8 @@ mod tests {
     /// arguments parse to, or none when they parse to no command.
     fn gate(args: &[&str]) -> bool {
         let cli = Cli::try_parse_from(std::iter::once("rocm").chain(args.iter().copied())).ok();
-        is_enabled_for(cli.as_ref().and_then(|cli| cli.command.as_ref()))
+        let raw_args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        is_enabled_for(cli.as_ref().and_then(|cli| cli.command.as_ref()), &raw_args)
     }
 
     #[test]
@@ -215,6 +222,16 @@ mod tests {
         assert!(gate(&["uninstall-all"]));
         assert!(gate(&["uninstal"]));
         assert!(gate(&["is rocm installed?"]));
+        // The two uninstall invocations that end in clap's own output, `--help`
+        // and a mistyped flag, parse to no command but still skip the log file,
+        // as they did when the gate read the first argument.
+        assert!(!gate(&["uninstall", "--help"]));
+        assert!(!gate(&[
+            "uninstall",
+            "--keep-data",
+            "--keep-cache",
+            "--forc"
+        ]));
         // Every other top-level command that parses on its own logs.
         let mut others = 0;
         for sub in Cli::command().get_subcommands() {

@@ -2568,7 +2568,7 @@ mod tests {
         let decide = |args: &[&str]| {
             let argv = std::iter::once("rocm").chain(args.iter().copied());
             let cli = WithGlobalFlags::try_parse_from(argv).expect("parses");
-            crate::logging::is_enabled_for(cli.command.as_ref())
+            crate::logging::is_enabled_for(cli.command.as_ref(), &[])
         };
         for flags in [
             &[][..],
@@ -2604,7 +2604,10 @@ mod tests {
         for flag in ["--help", "--version", "--yes"] {
             let cli = Cli::try_parse_from(["rocm", flag, "uninstall"]).ok();
             assert!(
-                crate::logging::is_enabled_for(cli.as_ref().and_then(|cli| cli.command.as_ref())),
+                crate::logging::is_enabled_for(
+                    cli.as_ref().and_then(|cli| cli.command.as_ref()),
+                    &[flag.to_owned(), "uninstall".to_owned()],
+                ),
                 "{flag} uninstall"
             );
         }

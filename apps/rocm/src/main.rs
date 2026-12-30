@@ -355,11 +355,13 @@ fn run() -> Result<()> {
     // always was, after the freeform routing below.
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let parsed = parse_cli();
-    let _log_guard =
-        logging::is_enabled_for(parsed.as_ref().ok().and_then(|cli| cli.command.as_ref()))
-            .then(AppPaths::discover)
-            .and_then(Result::ok)
-            .and_then(|paths| logging::init(&paths));
+    let _log_guard = logging::is_enabled_for(
+        parsed.as_ref().ok().and_then(|cli| cli.command.as_ref()),
+        &raw_args,
+    )
+    .then(AppPaths::discover)
+    .and_then(Result::ok)
+    .and_then(|paths| logging::init(&paths));
 
     maybe_migrate_legacy_dashboard_config();
 
