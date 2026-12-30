@@ -7,8 +7,8 @@ SPDX-License-Identifier: MIT
 # Engine Plugins
 
 The first-party engines are compiled into `rocm` and run in-process (see
-[architecture.md](architecture.md)). Release bundles ship only `rocm` and `rocmd`; no
-`rocm-engine-<engine>` binary is packaged or installed today.
+[architecture.md](architecture.md)). No `rocm-engine-<engine>` binary is packaged or
+installed today (see "Shipped Binaries" in [MANIFEST.md](../MANIFEST.md)).
 
 The engine code still looks for an optional external adapter, an executable named
 `rocm-engine-<engine>` (`.exe` on Windows), in `<data_dir>/engines/plugins`, then
