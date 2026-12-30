@@ -81,7 +81,7 @@ fn middleware_pythonpath(
         EnvOverride::Removed => None,
         EnvOverride::Set(value) => Some(value),
     };
-    crate::process::prepend_path_entries(&[module_dir.to_path_buf()], current)
+    rocm_core::prepend_runtime_path(module_dir, current.as_deref())
 }
 
 /// How `command` treats the environment variable `key`.

@@ -219,7 +219,7 @@ pub use managed_runtime::{
     active_managed_therock_environment, active_managed_therock_version, amd_smi_link_missing,
     detect_managed_therock_family, ensure_amd_smi_compat, newest_install_first_key,
     prepend_runtime_paths, remove_stale_numa_shim, runtime_loader_path_entries,
-    runtime_loader_path_entries_read_only,
+    runtime_loader_path_entries_read_only, runtime_search_path_vars,
 };
 use managed_runtime::{collect_sdk_library_paths, managed_therock_sdk_probe_candidates};
 pub use model_catalog::{
