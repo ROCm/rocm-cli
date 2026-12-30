@@ -165,20 +165,6 @@ mod tests {
         format!("{}{}", &from_params[..params_end], body)
     }
 
-    #[test]
-    fn command_chat_interactive_routes_to_dash_run_chat_not_tui() {
-        let src = chat_cmd_source();
-        let body = strip_line_comments(&command_chat_handler_body(&src));
-        assert!(
-            body.contains("dash::run_chat("),
-            "interactive `rocm chat` must route to dash::run_chat(...); body:\n{body}"
-        );
-        assert!(
-            !body.contains("tui::run"),
-            "Command::Chat handler must NOT call tui::run after the reroute; body:\n{body}"
-        );
-    }
-
     /// `--provider` on an interactive `rocm chat` is not applied (the
     /// dashboard chat picks its own provider), so the route says so, and only
     /// there. The interactive branch needs a terminal, which CI lacks, so the

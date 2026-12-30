@@ -161,7 +161,7 @@ fn run_approved_service_action_with(
         return Ok(());
     }
     let sandbox_tool = sandbox_tool_arg_from_service_tool(tool)?;
-    let result = run_internal_sandbox_tool(paths, sandbox_tool, Some(service_id.to_owned()), true)?;
+    let result = run_internal_sandbox_tool(paths, sandbox_tool, Some(service_id.to_owned()))?;
     print!(
         "{}",
         finish_service_action(paths, tool, service_id, &result)?

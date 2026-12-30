@@ -878,20 +878,6 @@ pub(crate) fn load_managed_service(
     Ok(record)
 }
 
-pub(crate) fn render_internal_status_text(paths: &AppPaths) -> Result<String> {
-    let services = load_managed_services(paths)?;
-    let mut output = String::new();
-    let _ = writeln!(output, "rocmd status");
-    let _ = writeln!(output, "  config dir: {}", paths.config_dir.display());
-    let _ = writeln!(output, "  data dir: {}", paths.data_dir.display());
-    let _ = writeln!(
-        output,
-        "  policy: built into rocm; no separate rocmd binary is required"
-    );
-    let _ = writeln!(output, "  services: {}", services.len());
-    Ok(output)
-}
-
 /// Whether a `stop_internal_managed_service` report (see `service_control.rs`)
 /// confirms that every recorded process is gone. A report without the verdict
 /// counts as unconfirmed, so a missing field can never read as a completed
@@ -1392,18 +1378,12 @@ pub(crate) mod tests {
         let expected = "No local server named `nope`. See `rocm services list --all`.";
         let errors = [
             render_service_logs_text(&paths, "nope").map(drop),
-            run_internal_sandbox_tool(
-                &paths,
-                SandboxToolArg::StopServer,
-                Some("nope".to_owned()),
-                true,
-            )
-            .map(drop),
+            run_internal_sandbox_tool(&paths, SandboxToolArg::StopServer, Some("nope".to_owned()))
+                .map(drop),
             run_internal_sandbox_tool(
                 &paths,
                 SandboxToolArg::RestartServer,
                 Some("nope".to_owned()),
-                true,
             )
             .map(drop),
         ];

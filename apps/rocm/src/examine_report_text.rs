@@ -853,10 +853,10 @@ const fn lemonade_engine_note(
         // nothing here established it either way.
         //
         // Reached by every caller that passes a real `VulkanStatus`, which is
-        // `rocm examine` *and* `build_codex_bridge_snapshot` (the
-        // `InternalBridgeSnapshot` command and the MCP `bridge_snapshot` tool),
-        // which builds the level from `examine.vulkan_status()` rather than the
-        // cheap `host_gpu_support_level`. The MCP `engines` tool is deliberately
+        // `rocm examine` *and* `build_codex_bridge_snapshot` (the MCP
+        // `bridge_snapshot` tool), which builds the level from
+        // `examine.vulkan_status()` rather than the cheap
+        // `host_gpu_support_level`. The MCP `engines` tool is deliberately
         // NOT in that list: it goes through `host_gpu_support_level`, which
         // always passes `VulkanStatus::Unknown`, so it can never land on these
         // two arms.

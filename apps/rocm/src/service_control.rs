@@ -49,24 +49,8 @@ pub(crate) fn run_internal_sandbox_tool(
     paths: &AppPaths,
     tool: SandboxToolArg,
     service_id: Option<String>,
-    allow_native_fallback: bool,
 ) -> Result<serde_json::Value> {
-    if !allow_native_fallback {
-        bail!(
-            "isolated sandbox runner is unavailable in the single-binary build; pass --allow-native-fallback to run the restricted internal tool API"
-        );
-    }
     let output = match tool {
-        SandboxToolArg::ListServers => {
-            let services = load_managed_services(paths)?;
-            serde_json::json!({
-                "tool": tool.as_cli_value(),
-                "status": "listed",
-                "mutating": false,
-                "count": services.len(),
-                "services": services,
-            })
-        }
         SandboxToolArg::StopServer => {
             let service_id = service_id.context("stop_server requires --service-id")?;
             internal_stop_server_value(stop_internal_managed_service(paths, &service_id)?)
