@@ -368,33 +368,6 @@ fn last_cr_segment(line: &str) -> &str {
     line.rsplit('\r').next().unwrap_or(line)
 }
 
-/// Classify a single serve-log line into a coarse startup phase token
-/// (`downloading`/`loading`/`warmup`), or `None` when the line carries no phase
-/// signal. Case-insensitive substring match over the common vLLM / llama.cpp /
-/// Hugging Face startup vocabulary. Checked warmup → loading → downloading so
-/// the latest lifecycle stage a line mentions wins.
-fn classify_startup_phase(line: &str) -> Option<&'static str> {
-    let lower = line.to_ascii_lowercase();
-    if lower.contains("capturing cuda graph")
-        || lower.contains("capturing the model")
-        || lower.contains("warming up")
-        || lower.contains("warmup")
-    {
-        Some("warmup")
-    } else if lower.contains("loading weights")
-        || lower.contains("loading model")
-        || lower.contains("load_tensors")
-        || lower.contains("llama_model_loader")
-        || lower.contains("model loading took")
-    {
-        Some("loading")
-    } else if lower.contains("downloading") || lower.contains("fetching") {
-        Some("downloading")
-    } else {
-        None
-    }
-}
-
 /// Read log bytes appended since `*pos`, advance `*pos`, and return the most
 /// recent recognizable startup phase in that new output (later lines win, so a
 /// download → load → warmup progression advances naturally).
@@ -418,8 +391,9 @@ fn read_new_log_phase(log_path: &Path, pos: &mut u64) -> Option<&'static str> {
     let text = String::from_utf8_lossy(&bytes);
     let mut phase = None;
     for line in text.lines() {
-        if let Some(found) = classify_startup_phase(last_cr_segment(line)) {
-            phase = Some(found);
+        if let Some(found) = rocm_core::serve_phase::classify_serve_log_line(last_cr_segment(line))
+        {
+            phase = Some(found.token());
         }
     }
     phase
@@ -1672,58 +1646,6 @@ mod tests {
     }
 
     #[test]
-    fn classify_startup_phase_maps_engine_vocabulary() {
-        assert_eq!(
-            classify_startup_phase("Downloading shards: 100%"),
-            Some("downloading")
-        );
-        assert_eq!(
-            classify_startup_phase("Fetching 12 files"),
-            Some("downloading")
-        );
-        assert_eq!(
-            classify_startup_phase("INFO: Loading model weights took 4.2s"),
-            Some("loading")
-        );
-        assert_eq!(
-            classify_startup_phase("llama_model_loader: loaded meta data"),
-            Some("loading")
-        );
-        assert_eq!(
-            classify_startup_phase("Capturing CUDA graph shapes"),
-            Some("warmup")
-        );
-        assert_eq!(
-            classify_startup_phase("Warming up the engine"),
-            Some("warmup")
-        );
-        // Ordinary chatter carries no phase signal.
-        assert_eq!(
-            classify_startup_phase("Uvicorn running on http://..."),
-            None
-        );
-    }
-
-    #[test]
-    fn classify_startup_phase_emits_only_dashboard_known_tokens() {
-        // These tokens are the wire contract with the dashboard's
-        // `StartupPhase::from_token` (rocm-dash-core); emitting anything else
-        // would be silently dropped there. rocmd can't link that crate, so the
-        // contract is pinned here by literal.
-        for line in [
-            "Downloading shards",
-            "Loading model weights",
-            "Capturing CUDA graph",
-        ] {
-            let token = classify_startup_phase(line).expect("line is a phase signal");
-            assert!(
-                matches!(token, "downloading" | "loading" | "warmup"),
-                "token {token:?} must be one the dashboard understands"
-            );
-        }
-    }
-
-    #[test]
     fn read_new_log_phase_advances_and_tracks_latest() {
         use std::io::Write as _;
         // A test root outside the checkout, removed when the test ends — the
@@ -1743,6 +1665,11 @@ mod tests {
         let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
         writeln!(f, "Loading model weights took 3s").unwrap();
         assert_eq!(read_new_log_phase(&log, &mut pos), Some("loading"));
+
+        // A redrawn progress bar is read by its last segment, and a download of
+        // a file called `model.*` is a download, not a load.
+        writeln!(f, "old bar\rDownloading model.safetensors: 40%").unwrap();
+        assert_eq!(read_new_log_phase(&log, &mut pos), Some("downloading"));
     }
 
     #[test]

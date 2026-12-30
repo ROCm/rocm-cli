@@ -1120,6 +1120,30 @@ mod tests {
         assert!(discovered_from_record(&rec).unwrap().gpu_ids.is_empty());
     }
 
+    /// `rocmd` writes `ServeLogPhase::token()` into a record's `startup_phase`
+    /// and this module reads it with `StartupPhase::from_token`; neither crate
+    /// can link the other, so this test is where the two vocabularies meet.
+    #[test]
+    fn every_serve_phase_token_is_one_the_dashboard_reads() {
+        use rocm_core::serve_phase::ServeLogPhase;
+        for (phase, shown) in [
+            (ServeLogPhase::Downloading, StartupPhase::Downloading),
+            (ServeLogPhase::Loading, StartupPhase::Loading),
+            (ServeLogPhase::Warmup, StartupPhase::Warmup),
+        ] {
+            assert_eq!(
+                instance_status_for_record("running", Some(phase.token())),
+                InstanceStatus::Starting { phase: Some(shown) },
+                "{phase:?}"
+            );
+        }
+        assert_eq!(
+            ServeLogPhase::ALL.len(),
+            3,
+            "a new serve phase needs a row above and a dashboard `StartupPhase`"
+        );
+    }
+
     #[test]
     fn discovered_from_record_surfaces_startup_phase_while_starting() {
         // A `starting`/`recovering` record with a parsed phase must carry that
