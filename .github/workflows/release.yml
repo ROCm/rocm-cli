@@ -505,42 +505,17 @@ jobs:
           name: release-linux-binaries
           path: target/release
 
-      # The packaging tool is built here from the checkout, in a step that does
-      # not reference the key: nothing the build job produced is executed
-      # while the key is in the environment. Artifacts do not keep the
-      # executable bit.
-      - name: Build the packaging tool
-        run: |
-          chmod +x target/release/rocm target/release/rocmd
-          cargo build --release -p xtask
-
-      - name: Package release bundle
-        env:
-          ROCM_CLI_SIGNING_PRIVATE_KEY_PEM: ${{ secrets.ROCM_CLI_SIGNING_PRIVATE_KEY_PEM }}
-          ROCM_CLI_REQUIRE_SIGNATURE: "1"
-          NEEDS_RELEASE_OUTPUTS_VERSION: ${{ needs.release.outputs.version }}
-        run: |
-          VERSION="${NEEDS_RELEASE_OUTPUTS_VERSION}"
-          DIST="rocm-cli-${VERSION}-linux-amd64"
-
-          chmod +x install.sh
-          cargo xtask package "${DIST}"
-
-          cp "dist/${DIST}.tar.gz" dist/rocm-cli-linux-amd64.tar.gz
-          (cd dist && sha256sum rocm-cli-linux-amd64.tar.gz > rocm-cli-linux-amd64.tar.gz.sha256)
-          if [ -f "dist/${DIST}.tar.gz.sig" ]; then
-            cp "dist/${DIST}.tar.gz.sig" dist/rocm-cli-linux-amd64.tar.gz.sig
-          else
-            echo "release signature was not produced" >&2
-            exit 1
-          fi
-          cargo xtask verify-dist \
-            --dist dist \
-            --require-signatures \
-            --require-rocm-asset-names \
-            --require-exact-assets \
-            --asset "${DIST}.tar.gz" \
-            --asset rocm-cli-linux-amd64.tar.gz
+      # The packaging tool is built by the action in a step that does not see
+      # the key: nothing the build job produced is executed while the key is in
+      # the environment. The key reaches only the action's packaging step.
+      - name: Package, sign and verify the Linux bundle
+        uses: ./.github/actions/package-dist
+        with:
+          artifact-name: rocm-cli
+          version: ${{ needs.release.outputs.version }}
+          alias: rocm-cli
+          signed: "true"
+          signing-key: ${{ secrets.ROCM_CLI_SIGNING_PRIVATE_KEY_PEM }}
 
       - name: Upload the signed Linux assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -580,36 +555,15 @@ jobs:
           name: release-windows-binaries
           path: target/release
 
-      # See the Linux job's "Build the packaging tool" step.
-      - name: Build the packaging tool
-        shell: pwsh
-        run: cargo build --release -p xtask
-
-      - name: Package Windows bundle
-        shell: pwsh
-        env:
-          ROCM_CLI_SIGNING_PRIVATE_KEY_PEM: ${{ secrets.ROCM_CLI_SIGNING_PRIVATE_KEY_PEM }}
-          ROCM_CLI_REQUIRE_SIGNATURE: "1"
-          NEEDS_RELEASE_OUTPUTS_VERSION: ${{ needs.release.outputs.version }}
-        run: |
-          $version = "$env:NEEDS_RELEASE_OUTPUTS_VERSION"
-          $dist = "rocm-cli-$version-windows-amd64"
-          cargo xtask package $dist
-          Copy-Item "dist\$dist.zip" "dist\rocm-cli-windows-amd64.zip"
-          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath "dist\rocm-cli-windows-amd64.zip").Hash.ToLowerInvariant()
-          Set-Content -LiteralPath "dist\rocm-cli-windows-amd64.zip.sha256" -Value "$hash  rocm-cli-windows-amd64.zip" -Encoding ascii
-          if (Test-Path "dist\$dist.zip.sig") {
-            Copy-Item "dist\$dist.zip.sig" "dist\rocm-cli-windows-amd64.zip.sig"
-          } else {
-            throw "release signature was not produced"
-          }
-          cargo xtask verify-dist `
-            --dist dist `
-            --require-signatures `
-            --require-rocm-asset-names `
-            --require-exact-assets `
-            --asset "$dist.zip" `
-            --asset rocm-cli-windows-amd64.zip
+      # See the Linux job's "Package, sign and verify the Linux bundle" step.
+      - name: Package, sign and verify the Windows bundle
+        uses: ./.github/actions/package-dist
+        with:
+          artifact-name: rocm-cli
+          version: ${{ needs.release.outputs.version }}
+          alias: rocm-cli
+          signed: "true"
+          signing-key: ${{ secrets.ROCM_CLI_SIGNING_PRIVATE_KEY_PEM }}
 
       - name: Upload the signed Windows assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

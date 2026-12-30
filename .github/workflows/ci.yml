@@ -955,8 +955,10 @@ jobs:
         if: >-
           needs.changes.outputs.heavy == 'true' &&
           (github.event_name == 'pull_request' || github.event.inputs.build_binaries == 'true')
-        shell: pwsh
-        run: cargo xtask package rocm-cli-pr-windows-amd64
+        uses: ./.github/actions/package-dist
+        with:
+          artifact-name: rocm-cli
+          version: pr
 
       - name: Add install instructions to job summary
         if: >-
@@ -1130,9 +1132,10 @@ jobs:
             '
 
       - name: Package PR bundle
-        run: |
-          chmod +x install.sh
-          cargo xtask package rocm-cli-pr-linux-amd64
+        uses: ./.github/actions/package-dist
+        with:
+          artifact-name: rocm-cli
+          version: pr
 
       - name: Add install instructions to job summary
         # The install command is only printed for a pull request: a manually
