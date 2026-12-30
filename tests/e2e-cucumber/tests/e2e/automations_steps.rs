@@ -21,6 +21,7 @@
 //! `rocmd run` and feeds it GPU thermal alerts through its loopback webhook; the
 //! rest of the watcher/daemon trigger behaviour is covered separately.
 
+use e2e_cucumber::command_words as cmd;
 use std::io::{Read, Write};
 use std::process::Stdio;
 use std::time::Duration;
@@ -291,7 +292,13 @@ async fn enabled_watcher(world: &mut E2eWorld) {
     suppress_daemon_spawn(world);
     crate::run_rocm_ok(
         world,
-        &["automations", "enable", WATCHER, "--mode", "observe"],
+        &[
+            cmd::AUTOMATIONS,
+            cmd::automations::ENABLE,
+            WATCHER,
+            "--mode",
+            "observe",
+        ],
     );
 }
 
@@ -445,7 +452,13 @@ async fn enable_observe(world: &mut E2eWorld) {
     refresh_harness_autostart_claim(world);
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
-        &["automations", "enable", WATCHER, "--mode", "observe"],
+        &[
+            cmd::AUTOMATIONS,
+            cmd::automations::ENABLE,
+            WATCHER,
+            "--mode",
+            "observe",
+        ],
     );
     record(world, stdout, stderr, rc);
 }
@@ -454,20 +467,29 @@ async fn enable_observe(world: &mut E2eWorld) {
 async fn enable_propose(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
-        &["automations", "enable", WATCHER, "--mode", "propose"],
+        &[
+            cmd::AUTOMATIONS,
+            cmd::automations::ENABLE,
+            WATCHER,
+            "--mode",
+            "propose",
+        ],
     );
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user disables the watcher")]
 async fn disable_watcher(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["automations", "disable", WATCHER]);
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[cmd::AUTOMATIONS, cmd::automations::DISABLE, WATCHER],
+    );
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user lists automations")]
 async fn list_automations(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["automations"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::AUTOMATIONS]);
     record(world, stdout, stderr, rc);
 }
 
@@ -476,8 +498,8 @@ async fn enable_unknown(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
-            "automations",
-            "enable",
+            cmd::AUTOMATIONS,
+            cmd::automations::ENABLE,
             "e2e-no-such-watcher",
             "--mode",
             "observe",
@@ -493,7 +515,7 @@ fn proposal_action(world: &mut E2eWorld, proposal_id: &str, action: &str) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
-            "mcp-call",
+            cmd::MCP_CALL,
             "proposal_action",
             "--arguments-json",
             &arguments.to_string(),
@@ -649,7 +671,7 @@ async fn helper_started_and_running(world: &mut E2eWorld) {
             && rocm_core::process_is_running(pid)
         {
             world.helper_identity = Some(rocm_core::ProcessIdentity::capture(pid));
-            let status = crate::run_rocm_ok(world, &["daemon", "--status"]);
+            let status = crate::run_rocm_ok(world, &[cmd::DAEMON, "--status"]);
             assert!(
                 status.contains("Status: running"),
                 "expected `rocm daemon --status` to report the helper running, got:
@@ -673,7 +695,7 @@ async fn helper_stops_on_its_own(world: &mut E2eWorld) {
     loop {
         let running = helper_runtime_state(world).is_some_and(|(_, running)| running);
         if !running && !rocm_core::process_is_running(pid) {
-            let status = crate::run_rocm_ok(world, &["daemon", "--status"]);
+            let status = crate::run_rocm_ok(world, &[cmd::DAEMON, "--status"]);
             assert!(
                 status.contains("Status: not running"),
                 "expected `rocm daemon --status` to report the helper stopped, got:
@@ -734,7 +756,7 @@ fn flat_daemon_help(world: &E2eWorld) -> String {
 
 #[when("the user asks for daemon help")]
 async fn ask_daemon_help(world: &mut E2eWorld) {
-    let stdout = crate::run_rocm_ok(world, &["daemon", "--help"]);
+    let stdout = crate::run_rocm_ok(world, &[cmd::DAEMON, "--help"]);
     world.cli_output = Some(stdout);
 }
 
@@ -1020,8 +1042,8 @@ async fn thermal_watcher_in_propose_mode(world: &mut E2eWorld) {
     crate::run_rocm_ok(
         world,
         &[
-            "automations",
-            "enable",
+            cmd::AUTOMATIONS,
+            cmd::automations::ENABLE,
             "gpu-thermal-protect",
             "--mode",
             "propose",
@@ -1093,7 +1115,12 @@ async fn daemon_running_with_webhook(world: &mut E2eWorld) {
     let (stdout_log, stderr_log) = (root.join("rocmd.out"), root.join("rocmd.err"));
     let mut command = std::process::Command::new(crate::rocmd_binary());
     // Port 0 binds an ephemeral port; the startup banner names the real one.
-    command.args(["run", "--automations-enabled", "--local-webhook-port", "0"]);
+    command.args([
+        cmd::rocmd::RUN,
+        "--automations-enabled",
+        "--local-webhook-port",
+        "0",
+    ]);
     world.isolate_cmd(&mut command);
     command
         .env("PATH", &empty_path)

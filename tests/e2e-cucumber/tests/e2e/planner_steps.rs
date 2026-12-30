@@ -26,6 +26,7 @@
 //! `freeform_execution_reuses_the_rendered_plan_without_rebuilding`).
 
 use cucumber::{given, then, when};
+use e2e_cucumber::command_words as cmd;
 use e2e_cucumber::mock_server::{MockServer, ServiceRecordOptions, chat_text_reply};
 use serde_json::{Value, json};
 
@@ -57,8 +58,8 @@ const PLANNER_PROMPT_MARKER: &str = "You are resolving an ambiguous rocm-cli req
 
 /// The two plans the assistant gives, in the order it gives them. Different on
 /// purpose: a second planning call would print the second.
-const FIRST_PLAN_ARGS: &[&str] = &["examine"];
-const SECOND_PLAN_ARGS: &[&str] = &["engines", "list"];
+const FIRST_PLAN_ARGS: &[&str] = &[cmd::EXAMINE];
+const SECOND_PLAN_ARGS: &[&str] = &[cmd::ENGINES, cmd::engines::LIST];
 
 /// The command line a plan's `args` render as in the plan text.
 fn plan_command(args: &[&str]) -> String {
@@ -94,7 +95,10 @@ async fn start_planning_assistant(world: &mut E2eWorld, script: Vec<Value>) {
         inference_verified: true,
         ..ServiceRecordOptions::default()
     });
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["config", "set-planner-provider", "local"]);
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[cmd::CONFIG, cmd::config::SET_PLANNER_PROVIDER, "local"],
+    );
     assert!(
         rc == 0,
         "could not configure the planner provider (rc={rc}):\n{stdout}\n{stderr}"
@@ -175,7 +179,7 @@ const UNSAFE_PLAN_MODEL: &str = "sshleifer/tiny-gpt2";
 
 #[given(expr = "a local planning assistant that suggests serving a model with {string}")]
 async fn planning_assistant_suggests_serve_with(world: &mut E2eWorld, flags: String) {
-    let mut args = vec!["serve", UNSAFE_PLAN_MODEL];
+    let mut args = vec![cmd::SERVE, UNSAFE_PLAN_MODEL];
     args.extend(flags.split_whitespace());
     let plan = json!({
         "intent": "serve",
@@ -248,7 +252,7 @@ async fn client_asks_for_a_plan(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
-            "mcp-call",
+            cmd::MCP_CALL,
             "natural_language_plan",
             "--arguments-json",
             &arguments,
@@ -266,7 +270,7 @@ async fn user_asks_chat_assistant_for_help(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
-            "chat",
+            cmd::CHAT,
             "--tools",
             "--provider",
             "local",

@@ -19,6 +19,7 @@
     reason = "cucumber step definitions run without `#[test]` fns; a failed step must panic its scenario"
 )]
 
+use e2e_cucumber::command_words as cmd;
 use std::path::{Path, PathBuf};
 
 use cucumber::{World as _, WriterExt as _};
@@ -877,7 +878,7 @@ impl E2eWorld {
         stdout: &str,
         stderr: &str,
     ) -> String {
-        let (list_out, list_err, list_rc) = run_rocm(self, &["runtimes", "list"]);
+        let (list_out, list_err, list_rc) = run_rocm(self, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
         // A poisoned registry entry can make the list itself fail, and its stderr
         // is then the only account of why.
         let inventory = if list_rc == 0 {
@@ -932,7 +933,7 @@ impl E2eWorld {
             );
             return;
         };
-        let (stdout, stderr, rc) = run_rocm(self, &["runtimes", "activate", &key]);
+        let (stdout, stderr, rc) = run_rocm(self, &[cmd::RUNTIMES, cmd::runtimes::ACTIVATE, &key]);
         if rc != 0 {
             eprintln!(
                 "shared runtime: {}",
@@ -1167,7 +1168,7 @@ fn stop_managed_services(
             continue;
         }
         let mut cmd = std::process::Command::new(rocm_binary());
-        cmd.args(["services", "stop", service_id, "--yes"]);
+        cmd.args([cmd::SERVICES, cmd::services::STOP, service_id, "--yes"]);
         for key in AMBIENT_ENV_TO_CLEAR {
             cmd.env_remove(key);
         }
@@ -1460,7 +1461,7 @@ pub fn storage_report_cache_dirs(world: &E2eWorld) -> (PathBuf, PathBuf) {
 pub fn run_storage_report(world: &E2eWorld) -> String {
     let (uv, hf) = storage_report_cache_dirs(world);
     let (uv, hf) = (uv.display().to_string(), hf.display().to_string());
-    let args = ["storage", "report"];
+    let args = [cmd::STORAGE, cmd::storage::REPORT];
     let (stdout, stderr, rc) = run_rocm_with_env(
         world,
         &args,
@@ -1651,7 +1652,12 @@ pub fn run_assistant_rocm_command(
     let arguments = serde_json::json!({ "args": command }).to_string();
     let (stdout, stderr, rc) = run_rocm_with_env(
         world,
-        &["mcp-call", "rocm_command", "--arguments-json", &arguments],
+        &[
+            cmd::MCP_CALL,
+            "rocm_command",
+            "--arguments-json",
+            &arguments,
+        ],
         envs,
     );
     let printed = serde_json::from_str::<serde_json::Value>(&stdout)
@@ -1822,7 +1828,7 @@ fn record_command(scenario: Option<&str>, args: &[&str], rc: i32, stdout: &str) 
     // other command's output (e.g. `services list`) is never misattributed.
     let (engine, engine_is_default) = match flag_value(args, "--engine") {
         Some(e) => (Some(e), false),
-        None if args.first() == Some(&"serve") => (resolved_engine(stdout), true),
+        None if args.first() == Some(&cmd::SERVE) => (resolved_engine(stdout), true),
         None => (None, false),
     };
     let record = serde_json::json!({
@@ -1879,7 +1885,7 @@ fn derive_subcommand(args: &[&str]) -> String {
     let mut sig = format!("rocm {base}");
     if args.contains(&"--engine") {
         sig.push_str(" --engine");
-    } else if base == "serve" {
+    } else if base == cmd::SERVE {
         sig.push_str(" (default engine)");
     }
     sig
@@ -1910,7 +1916,7 @@ fn flag_value(args: &[&str], flag: &str) -> Option<String> {
 /// the first non-flag token after the subcommand that looks like a model ref.
 fn positional_model(args: &[&str]) -> Option<String> {
     // Only `serve` takes a model positional in this suite.
-    if args.first() != Some(&"serve") {
+    if args.first() != Some(&cmd::SERVE) {
         return None;
     }
     args.iter()

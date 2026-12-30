@@ -22,6 +22,7 @@
 //! shared cache that `cache_dir_for` returns on CI (both in `tests/e2e.rs`), and
 //! a removal must not reach that. No GPU and no network.
 
+use e2e_cucumber::command_words as cmd;
 use std::path::PathBuf;
 
 use super::runtime_lifecycle_steps::registry_dir;
@@ -43,7 +44,7 @@ async fn run_assistant_storage_report(world: &mut E2eWorld) {
     let (uv, hf) = (uv.display().to_string(), hf.display().to_string());
     let (printed, said_by_the_call, rc) = crate::run_assistant_rocm_command(
         world,
-        &["storage", "report"],
+        &[cmd::STORAGE, cmd::storage::REPORT],
         &[("UV_CACHE_DIR", uv.as_str()), ("HF_HOME", hf.as_str())],
     );
     assert_eq!(
@@ -221,7 +222,7 @@ async fn remove_downloads_unconfirmed(world: &mut E2eWorld) {
     // No `--yes`; the harness gives the binary no terminal to answer a prompt.
     let (stdout, stderr, rc) = crate::run_rocm_with_env(
         world,
-        &["storage", "remove-downloads"],
+        &[cmd::STORAGE, cmd::storage::REMOVE_DOWNLOADS],
         &[("ROCM_CLI_CACHE_DIR", &cache)],
     );
     world.cli_output = Some(stdout);
@@ -360,7 +361,7 @@ async fn answer_storage_question(world: &mut E2eWorld, command: &str, question: 
     let cache = scenario_cache(world).display().to_string();
     let mut session = TuiSession::spawn_with_env(
         world,
-        &["storage", command],
+        &[cmd::STORAGE, command],
         &[("ROCM_CLI_CACHE_DIR", &cache)],
     )
     .unwrap_or_else(|e| panic!("failed to run `storage {command}` at a terminal: {e}"));
@@ -379,12 +380,24 @@ const INSTALLS_QUESTION: &str = "Proceed with removing old ROCm installs? [y/N]:
 
 #[when("the user removes the downloaded files at a terminal and answers yes")]
 async fn remove_downloads_answering_yes(world: &mut E2eWorld) {
-    answer_storage_question(world, "remove-downloads", DOWNLOADS_QUESTION, "y\r").await;
+    answer_storage_question(
+        world,
+        cmd::storage::REMOVE_DOWNLOADS,
+        DOWNLOADS_QUESTION,
+        "y\r",
+    )
+    .await;
 }
 
 #[when("the user removes the downloaded files at a terminal and accepts the default answer")]
 async fn remove_downloads_accepting_default(world: &mut E2eWorld) {
-    answer_storage_question(world, "remove-downloads", DOWNLOADS_QUESTION, "\r").await;
+    answer_storage_question(
+        world,
+        cmd::storage::REMOVE_DOWNLOADS,
+        DOWNLOADS_QUESTION,
+        "\r",
+    )
+    .await;
 }
 
 #[when("the user removes the old installs at a terminal and answers yes")]

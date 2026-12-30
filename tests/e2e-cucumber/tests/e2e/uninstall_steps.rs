@@ -13,6 +13,7 @@
 //! The one setting that names a folder outside the root, a data folder of `/`,
 //! is only ever used with `--dry-run`.
 
+use e2e_cucumber::command_words as cmd;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -202,7 +203,7 @@ pub(super) fn run_uninstall(world: &mut E2eWorld, flags: &[&str]) {
 
 /// [`run_uninstall`] with the working directory set, for a relative setting.
 fn run_uninstall_in(world: &mut E2eWorld, flags: &[&str], cwd: Option<&Path>) {
-    let mut args = vec!["uninstall", "--keep-binaries"];
+    let mut args = vec![cmd::UNINSTALL, "--keep-binaries"];
     args.extend_from_slice(flags);
     assert_keeps_binaries(&args);
     run_command_in(world, &args, cwd);
@@ -803,12 +804,12 @@ async fn data_cache_holds_file(world: &mut E2eWorld) {
 
 #[when("the user asks what ROCm CLI keeps on disk with only the config and data folders set")]
 async fn storage_without_cache_setting(world: &mut E2eWorld) {
-    run_without_cache_setting(world, &["storage", "report"]);
+    run_without_cache_setting(world, &[cmd::STORAGE, cmd::storage::REPORT]);
 }
 
 #[when("the user uninstalls with only the config and data folders set")]
 async fn uninstall_without_cache_setting(world: &mut E2eWorld) {
-    run_without_cache_setting(world, &["uninstall", "--yes", "--keep-binaries"]);
+    run_without_cache_setting(world, &[cmd::UNINSTALL, "--yes", "--keep-binaries"]);
 }
 
 #[then("the storage report names the cache folder inside the data folder")]
@@ -899,7 +900,7 @@ async fn no_folders_yet(world: &mut E2eWorld) {
 
 #[when("the user dry-runs an uninstall")]
 async fn dry_run_uninstall(world: &mut E2eWorld) {
-    run_without_cache_setting(world, &["uninstall", "--keep-binaries", "--dry-run"]);
+    run_without_cache_setting(world, &[cmd::UNINSTALL, "--keep-binaries", "--dry-run"]);
 }
 
 #[then("the uninstall reports that nothing would be removed")]
@@ -1517,11 +1518,11 @@ async fn venv_is_home(world: &mut E2eWorld) {
 async fn dashboard_uninstall(world: &mut E2eWorld) {
     // The same entry point the dashboard and the assistant use for an approved
     // `rocm_command`: it starts a `rocm` child with the folders pinned.
-    let arguments = r#"{"args":["uninstall","--keep-binaries","--keep-cache"]}"#;
+    let arguments = r#"{"args":[cmd::UNINSTALL,"--keep-binaries","--keep-cache"]}"#;
     run_command_in(
         world,
         &[
-            "mcp-call",
+            cmd::MCP_CALL,
             "rocm_command",
             "--allow-mutation",
             "--arguments-json",
@@ -1631,7 +1632,7 @@ fn assert_keeps_binaries(args: &[&str]) {
 /// The arguments for uninstalling only the config folder, as a dry run or for real.
 fn config_only_args(dry_run: bool) -> Vec<&'static str> {
     let mut args = vec![
-        "uninstall",
+        cmd::UNINSTALL,
         "--keep-binaries",
         "--keep-data",
         "--keep-cache",
@@ -1687,7 +1688,7 @@ async fn dry_run_keeping_everything_at_terminal(world: &mut E2eWorld) {
     run_uninstall_at_terminal(
         world,
         &[
-            "uninstall",
+            cmd::UNINSTALL,
             "--keep-binaries",
             "--keep-config",
             "--keep-data",
@@ -1749,10 +1750,15 @@ async fn dry_run_offers_no_step(world: &mut E2eWorld) {
 /// refuses a call that would remove something instead of running it.
 #[when("the assistant previews an uninstall")]
 async fn assistant_previews_uninstall(world: &mut E2eWorld) {
-    let arguments = serde_json::json!({ "args": ["uninstall", "--dry-run"] }).to_string();
+    let arguments = serde_json::json!({ "args": [cmd::UNINSTALL, "--dry-run"] }).to_string();
     run_command_in(
         world,
-        &["mcp-call", "rocm_command", "--arguments-json", &arguments],
+        &[
+            cmd::MCP_CALL,
+            "rocm_command",
+            "--arguments-json",
+            &arguments,
+        ],
         None,
     );
 }
@@ -1919,7 +1925,7 @@ async fn error_does_not_suggest_dev_binaries(world: &mut E2eWorld) {
 
 #[when("the user asks for the uninstall help")]
 async fn ask_for_uninstall_help(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm_with_env(world, &["uninstall", "--help"], &[]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_env(world, &[cmd::UNINSTALL, "--help"], &[]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -2006,7 +2012,7 @@ async fn default_hub_holds_model(world: &mut E2eWorld) {
 
 #[when("the user asks what ROCm CLI keeps on disk with no Hugging Face cache setting")]
 async fn storage_without_hugging_face_setting(world: &mut E2eWorld) {
-    run_isolated_without_cache_setting(world, &["storage", "report"], true);
+    run_isolated_without_cache_setting(world, &[cmd::STORAGE, cmd::storage::REPORT], true);
 }
 
 #[then(

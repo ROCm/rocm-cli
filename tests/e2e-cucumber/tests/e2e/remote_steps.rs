@@ -10,6 +10,7 @@
 //! happens to have Tailscale installed and peered — and "no targets" would look the
 //! same as "the feature is broken".
 
+use e2e_cucumber::command_words as cmd;
 use std::path::{Path, PathBuf};
 
 use cucumber::{given, then, when};
@@ -121,13 +122,17 @@ async fn given_not_connected(world: &mut E2eWorld) {
 #[when("the user asks which remote targets exist")]
 async fn when_targets(world: &mut E2eWorld) {
     let env = world.remote_env.clone();
-    run_remote(world, &["remote", "targets"], &env);
+    run_remote(world, &[cmd::REMOTE, cmd::remote::TARGETS], &env);
 }
 
 #[when("the user asks for remote targets tagged as GPU machines")]
 async fn when_targets_tagged(world: &mut E2eWorld) {
     let env = world.remote_env.clone();
-    run_remote(world, &["remote", "targets", "--tag", "gpu"], &env);
+    run_remote(
+        world,
+        &[cmd::REMOTE, cmd::remote::TARGETS, "--tag", "gpu"],
+        &env,
+    );
 }
 
 #[when("the user asks to serve a model on a machine that is not there")]
@@ -135,7 +140,12 @@ async fn when_serve_unknown(world: &mut E2eWorld) {
     let env = world.remote_env.clone();
     run_remote(
         world,
-        &["remote", "serve", "not-a-machine", "some-model"],
+        &[
+            cmd::REMOTE,
+            cmd::remote::SERVE,
+            "not-a-machine",
+            "some-model",
+        ],
         &env,
     );
 }
@@ -143,13 +153,17 @@ async fn when_serve_unknown(world: &mut E2eWorld) {
 #[when("the user asks to serve a model on the GPU machine")]
 async fn when_serve_gpu_box(world: &mut E2eWorld) {
     let env = world.remote_env.clone();
-    run_remote(world, &["remote", "serve", "gpu-box", "some-model"], &env);
+    run_remote(
+        world,
+        &[cmd::REMOTE, cmd::remote::SERVE, "gpu-box", "some-model"],
+        &env,
+    );
 }
 
 #[when("the user asks about their remote sessions")]
 async fn when_status(world: &mut E2eWorld) {
     let env = world.remote_env.clone();
-    run_remote(world, &["remote", "status"], &env);
+    run_remote(world, &[cmd::REMOTE, cmd::remote::STATUS], &env);
 }
 
 #[when("the assistant asks to check the health of a remote machine")]
@@ -161,8 +175,11 @@ async fn when_assistant_doctor(world: &mut E2eWorld) {
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect::<Vec<_>>();
-    let (printed, said_by_the_call, rc) =
-        crate::run_assistant_rocm_command(world, &["remote", "doctor", "gpu-box"], &borrowed);
+    let (printed, said_by_the_call, rc) = crate::run_assistant_rocm_command(
+        world,
+        &[cmd::REMOTE, cmd::remote::DOCTOR, "gpu-box"],
+        &borrowed,
+    );
     world.cli_output = Some(printed);
     world.cli_stderr = Some(said_by_the_call);
     world.cli_rc = Some(rc);
@@ -182,7 +199,11 @@ async fn then_assistant_doctor_needs_approval(world: &mut E2eWorld) {
 #[when("the user asks to stop a remote session that does not exist")]
 async fn when_stop_unknown(world: &mut E2eWorld) {
     let env = world.remote_env.clone();
-    run_remote(world, &["remote", "stop", "no-such-session"], &env);
+    run_remote(
+        world,
+        &[cmd::REMOTE, cmd::remote::STOP, "no-such-session"],
+        &env,
+    );
 }
 
 #[when("the user checks the health of a machine that has no ROCm CLI")]
@@ -191,7 +212,7 @@ async fn when_doctor_without_cli(world: &mut E2eWorld) {
     // machine is unreachable over ssh) or the no-CLI container (reachable, but
     // genuinely missing the binary). Both must refuse rather than install.
     let env = world.remote_env.clone();
-    run_remote(world, &["remote", "doctor", "gpu-box"], &env);
+    run_remote(world, &[cmd::REMOTE, cmd::remote::DOCTOR, "gpu-box"], &env);
 }
 
 #[then("both machines are listed")]
@@ -584,7 +605,11 @@ async fn given_reachable_machine_without_cli(world: &mut E2eWorld) {
 async fn given_serving_machine(world: &mut E2eWorld) {
     given_reachable_machine(world).await;
     let env = world.remote_env.clone();
-    run_remote(world, &["remote", "serve", "gpu-box", "test-model"], &env);
+    run_remote(
+        world,
+        &[cmd::REMOTE, cmd::remote::SERVE, "gpu-box", "test-model"],
+        &env,
+    );
     assert_eq!(world.cli_rc, Some(0), "serve failed:\n{}", said(world));
 }
 
@@ -603,19 +628,23 @@ async fn given_serving_machine(world: &mut E2eWorld) {
 #[given("the machine is already serving a model, started outside any session")]
 async fn given_pre_existing_service_on_machine(world: &mut E2eWorld) {
     given_reachable_machine(world).await;
-    machine(world).exec(&["rocm", "serve", "test-model", "--port", "11434"]);
+    machine(world).exec(&["rocm", cmd::SERVE, "test-model", "--port", "11434"]);
 }
 
 #[when("the user serves a model on that machine")]
 async fn when_serve_on_machine(world: &mut E2eWorld) {
     let env = world.remote_env.clone();
-    run_remote(world, &["remote", "serve", "gpu-box", "test-model"], &env);
+    run_remote(
+        world,
+        &[cmd::REMOTE, cmd::remote::SERVE, "gpu-box", "test-model"],
+        &env,
+    );
 }
 
 #[when("the user checks that machine's health")]
 async fn when_check_health(world: &mut E2eWorld) {
     let env = world.remote_env.clone();
-    run_remote(world, &["remote", "doctor", "gpu-box"], &env);
+    run_remote(world, &[cmd::REMOTE, cmd::remote::DOCTOR, "gpu-box"], &env);
 }
 
 #[when("the endpoint is withdrawn on the machine itself")]
@@ -627,14 +656,14 @@ async fn when_withdrawn_remotely(world: &mut E2eWorld) {
 async fn when_reattach(world: &mut E2eWorld) {
     let env = world.remote_env.clone();
     let session = current_session(world);
-    run_remote(world, &["remote", "attach", &session], &env);
+    run_remote(world, &[cmd::REMOTE, cmd::remote::ATTACH, &session], &env);
 }
 
 #[when("the user stops the session")]
 async fn when_stop_session(world: &mut E2eWorld) {
     let env = world.remote_env.clone();
     let session = current_session(world);
-    run_remote(world, &["remote", "stop", &session], &env);
+    run_remote(world, &[cmd::REMOTE, cmd::remote::STOP, &session], &env);
 }
 
 /// The one session this scenario started, read back from the CLI's own listing
@@ -642,7 +671,7 @@ async fn when_stop_session(world: &mut E2eWorld) {
 /// against a listing that shows something else.
 fn current_session(world: &mut E2eWorld) -> String {
     let env = world.remote_env.clone();
-    run_remote(world, &["remote", "status"], &env);
+    run_remote(world, &[cmd::REMOTE, cmd::remote::STATUS], &env);
     said(world)
         .lines()
         .find_map(|line| line.trim().strip_prefix("- ").map(str::to_owned))
@@ -860,7 +889,11 @@ async fn given_misnamed_record(world: &mut E2eWorld) {
 #[when("the user asks to stop that session")]
 async fn when_stop_planted(world: &mut E2eWorld) {
     let env = world.remote_env.clone();
-    run_remote(world, &["remote", "stop", PLANTED_SESSION_ID], &env);
+    run_remote(
+        world,
+        &[cmd::REMOTE, cmd::remote::STOP, PLANTED_SESSION_ID],
+        &env,
+    );
 }
 
 #[then("the user is told the record was refused and how to clear it")]
@@ -913,7 +946,7 @@ async fn given_usable_and_refused_records(world: &mut E2eWorld) {
 #[when(expr = "the user asks to stop the session on that machine by the name {string}")]
 async fn when_stop_by_machine_name(world: &mut E2eWorld, name: String) {
     let env = world.remote_env.clone();
-    run_remote(world, &["remote", "stop", &name], &env);
+    run_remote(world, &[cmd::REMOTE, cmd::remote::STOP, &name], &env);
 }
 
 #[then(expr = "the user is told {string} also matches the refused record")]
@@ -1101,7 +1134,7 @@ async fn then_publishing_nothing(world: &mut E2eWorld) {
 #[then("the session is no longer listed")]
 async fn then_session_gone(world: &mut E2eWorld) {
     let env = world.remote_env.clone();
-    run_remote(world, &["remote", "status"], &env);
+    run_remote(world, &[cmd::REMOTE, cmd::remote::STATUS], &env);
     let said = said(world);
     assert!(said.contains("No remote sessions"), "{said}");
 }
@@ -1160,7 +1193,7 @@ async fn then_stop_hint_clears_the_service(world: &mut E2eWorld) {
         stop_output.contains("stopped"),
         "running the printed hint `{hint}` must report success:\n{stop_output}"
     );
-    let listing = machine(world).exec(&["rocm", "services", "list", "--json"]);
+    let listing = machine(world).exec(&["rocm", cmd::SERVICES, cmd::services::LIST, "--json"]);
     assert_eq!(
         args.len(),
         5,
@@ -1188,8 +1221,8 @@ async fn when_serve_over_funnel_port(world: &mut E2eWorld) {
     run_remote(
         world,
         &[
-            "remote",
-            "serve",
+            cmd::REMOTE,
+            cmd::remote::SERVE,
             "gpu-box",
             "test-model",
             "--tailnet-port",

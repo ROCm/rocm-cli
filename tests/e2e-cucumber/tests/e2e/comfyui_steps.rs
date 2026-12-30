@@ -138,6 +138,7 @@
 //! then runs the command the error named. The real GPU run of the same commands
 //! is `comfyui-24`, in `comfyui_gpu_steps.rs`.
 
+use e2e_cucumber::command_words as cmd;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -500,7 +501,12 @@ async fn uv_install_records_arguments_and_succeeds(world: &mut E2eWorld) {
 async fn install_comfyui(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
-        &["comfyui", "install", "--runtime-id", RUNTIME_KEY],
+        &[
+            cmd::COMFYUI,
+            cmd::comfyui::INSTALL,
+            "--runtime-id",
+            RUNTIME_KEY,
+        ],
     );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -680,7 +686,8 @@ async fn install_folder_line_names_source_checkout(world: &mut E2eWorld) {
 
 #[when("the user checks ComfyUI status")]
 async fn user_checks_comfyui_status(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = run_keeping_scenario_env(world, &["comfyui", "status"]);
+    let (stdout, stderr, rc) =
+        run_keeping_scenario_env(world, &[cmd::COMFYUI, cmd::comfyui::STATUS]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -718,7 +725,7 @@ async fn install_comfyui_without_runtime(world: &mut E2eWorld) {
     // the heartbeat speaks only after eight seconds of silence, so the quick
     // installs against a planted runtime print nothing.
     let _heartbeat = rocm_core::step_progress::StepProgress::start("rocm comfyui install");
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["comfyui", "install"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::COMFYUI, cmd::comfyui::INSTALL]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -847,7 +854,8 @@ async fn plant_runtime_setup_created_and_registry_forgot(world: &mut E2eWorld) {
 
 #[when("the user previews a ComfyUI install without choosing a runtime")]
 async fn preview_comfyui_install_without_runtime(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["comfyui", "install", "--dry-run"]);
+    let (stdout, stderr, rc) =
+        crate::run_rocm(world, &[cmd::COMFYUI, cmd::comfyui::INSTALL, "--dry-run"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -1127,9 +1135,16 @@ async fn paced_comfyui_source_archive_fixture(world: &mut E2eWorld) {
 
 #[when("the user installs ComfyUI under a real terminal")]
 async fn install_comfyui_under_pty(world: &mut E2eWorld) {
-    let mut session =
-        TuiSession::spawn(world, &["comfyui", "install", "--runtime-id", RUNTIME_KEY])
-            .unwrap_or_else(|e| panic!("failed to spawn `rocm comfyui install` under a pty: {e}"));
+    let mut session = TuiSession::spawn(
+        world,
+        &[
+            cmd::COMFYUI,
+            cmd::comfyui::INSTALL,
+            "--runtime-id",
+            RUNTIME_KEY,
+        ],
+    )
+    .unwrap_or_else(|e| panic!("failed to spawn `rocm comfyui install` under a pty: {e}"));
     // The completion report is only ~10 lines today, safely inside the default
     // 24-row screen — which is all `screen_text` reads, the retained scrollback
     // behind it being visible only through `transcript_text` — but nothing
@@ -1241,8 +1256,8 @@ fn run_keeping_scenario_env(world: &mut E2eWorld, args: &[&str]) -> (String, Str
 
 fn run_comfyui_reinstall(world: &mut E2eWorld, extra: &[&str]) {
     let mut args = vec![
-        "comfyui",
-        "install",
+        cmd::COMFYUI,
+        cmd::comfyui::INSTALL,
         "--runtime-id",
         RUNTIME_KEY,
         "--reinstall",
@@ -1638,7 +1653,8 @@ async fn comfyui_running_from_install(world: &mut E2eWorld) {
     plant_running_state(world, spawn_stand_in(), port);
     // What the rest of the scenario rests on: rocm-cli reads it as running,
     // not as starting.
-    let (stdout, stderr, rc) = run_keeping_scenario_env(world, &["comfyui", "status"]);
+    let (stdout, stderr, rc) =
+        run_keeping_scenario_env(world, &[cmd::COMFYUI, cmd::comfyui::STATUS]);
     assert_eq!(
         rc, 0,
         "`rocm comfyui status` failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
@@ -1806,7 +1822,7 @@ async fn reinstall_refused_while_running(world: &mut E2eWorld) {
 
 #[when("the user stops ComfyUI")]
 async fn stop_comfyui(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = run_keeping_scenario_env(world, &["comfyui", "stop"]);
+    let (stdout, stderr, rc) = run_keeping_scenario_env(world, &[cmd::COMFYUI, cmd::comfyui::STOP]);
     assert_eq!(
         rc, 0,
         "`rocm comfyui stop` failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
@@ -1845,7 +1861,13 @@ async fn reinstall_cut_short(world: &mut E2eWorld) {
 async fn start_comfyui(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = run_keeping_scenario_env(
         world,
-        &["comfyui", "start", "--no-open-browser", "--port", "1"],
+        &[
+            cmd::COMFYUI,
+            cmd::comfyui::START,
+            "--no-open-browser",
+            "--port",
+            "1",
+        ],
     );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -1906,7 +1928,7 @@ async fn user_files_untouched(world: &mut E2eWorld) {
 
 #[then("ComfyUI status reports the interrupted reinstall")]
 async fn status_reports_interruption(world: &mut E2eWorld) {
-    let (stdout, _, rc) = run_keeping_scenario_env(world, &["comfyui", "status"]);
+    let (stdout, _, rc) = run_keeping_scenario_env(world, &[cmd::COMFYUI, cmd::comfyui::STATUS]);
     assert_eq!(rc, 0, "{stdout}");
     assert!(
         stdout.contains(&format!("  note: {FINISH_ADVICE}\n")),
@@ -1916,7 +1938,7 @@ async fn status_reports_interruption(world: &mut E2eWorld) {
 
 #[then("ComfyUI status no longer reports an interrupted reinstall")]
 async fn status_clear_of_interruption(world: &mut E2eWorld) {
-    let (stdout, _, rc) = run_keeping_scenario_env(world, &["comfyui", "status"]);
+    let (stdout, _, rc) = run_keeping_scenario_env(world, &[cmd::COMFYUI, cmd::comfyui::STATUS]);
     assert_eq!(rc, 0, "{stdout}");
     assert!(
         !stdout.contains("interrupted"),
@@ -1962,7 +1984,7 @@ async fn answer_says_starting(world: &mut E2eWorld) {
         "a second ComfyUI must not be advised while one starts:\n{answer}"
     );
     // What "starting" claims: rocm-cli's own view is the same.
-    let (status, _, rc) = run_keeping_scenario_env(world, &["comfyui", "status"]);
+    let (status, _, rc) = run_keeping_scenario_env(world, &[cmd::COMFYUI, cmd::comfyui::STATUS]);
     assert_eq!(rc, 0, "{status}");
     assert!(status.contains("  status: starting\n"), "{status}");
 }
@@ -2124,8 +2146,15 @@ async fn saved_record_of_an_exited_comfyui(world: &mut E2eWorld) {
 
 #[when("the user uninstalls the ROCm runtime holding ComfyUI")]
 async fn uninstall_runtime_holding_comfyui(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) =
-        run_keeping_scenario_env(world, &["runtimes", "uninstall", RUNTIME_KEY, "--yes"]);
+    let (stdout, stderr, rc) = run_keeping_scenario_env(
+        world,
+        &[
+            cmd::RUNTIMES,
+            cmd::runtimes::UNINSTALL,
+            RUNTIME_KEY,
+            "--yes",
+        ],
+    );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -2209,7 +2238,8 @@ async fn no_comfyui_record_points_at_the_removed_folder(world: &mut E2eWorld) {
         "the result must say ComfyUI is no longer recorded as installed, got:\n{stdout}"
     );
     // The CLI's own view agrees.
-    let (status, stderr, rc) = run_keeping_scenario_env(world, &["comfyui", "status"]);
+    let (status, stderr, rc) =
+        run_keeping_scenario_env(world, &[cmd::COMFYUI, cmd::comfyui::STATUS]);
     assert_eq!(rc, 0, "status failed\nstdout:\n{status}\nstderr:\n{stderr}");
     assert!(
         status.contains("  installed: no\n"),
@@ -2435,7 +2465,7 @@ async fn answer_says_running_state_unknown(world: &mut E2eWorld) {
 /// first backtick span.
 #[when("the user runs the stop that status advised")]
 async fn run_the_stop_status_advised(world: &mut E2eWorld) {
-    let (status, _, _) = run_keeping_scenario_env(world, &["comfyui", "status"]);
+    let (status, _, _) = run_keeping_scenario_env(world, &[cmd::COMFYUI, cmd::comfyui::STATUS]);
     let line = status
         .lines()
         .find_map(|line| line.trim().strip_prefix("next step:"))
@@ -2458,7 +2488,7 @@ async fn run_the_stop_status_advised(world: &mut E2eWorld) {
 /// `Then` steps judge it.
 #[when("the user stops ComfyUI while its record cannot be parsed")]
 async fn stop_comfyui_over_unreadable_record(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = run_keeping_scenario_env(world, &["comfyui", "stop"]);
+    let (stdout, stderr, rc) = run_keeping_scenario_env(world, &[cmd::COMFYUI, cmd::comfyui::STOP]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -2547,7 +2577,7 @@ async fn ask_the_assistant_about_comfyui(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = run_keeping_scenario_env(
         world,
         &[
-            "chat",
+            cmd::CHAT,
             "--tools",
             "--provider",
             "local",
@@ -2612,7 +2642,8 @@ async fn assistant_summary_unknown(world: &mut E2eWorld) {
 
 #[then("ComfyUI status no longer reports an unreadable record")]
 async fn status_no_longer_reports_unreadable_record(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = run_keeping_scenario_env(world, &["comfyui", "status"]);
+    let (stdout, stderr, rc) =
+        run_keeping_scenario_env(world, &[cmd::COMFYUI, cmd::comfyui::STATUS]);
     assert_eq!(rc, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(!stdout.contains("status: unknown"), "{stdout}");
     assert!(!stdout.contains("cannot be parsed"), "{stdout}");
@@ -2699,7 +2730,7 @@ async fn reinstall_fails_after_swap(world: &mut E2eWorld) {
 
 #[then("ComfyUI is installed and its AMD GPU check is ready")]
 async fn comfyui_installed_and_ready(world: &mut E2eWorld) {
-    let (stdout, _, rc) = run_keeping_scenario_env(world, &["comfyui", "status"]);
+    let (stdout, _, rc) = run_keeping_scenario_env(world, &[cmd::COMFYUI, cmd::comfyui::STATUS]);
     assert_eq!(rc, 0, "{stdout}");
     assert!(stdout.contains("  installed: yes\n"), "{stdout}");
     assert!(stdout.contains("  AMD GPU check: ready\n"), "{stdout}");
@@ -2716,7 +2747,7 @@ async fn comfyui_installed_and_ready(world: &mut E2eWorld) {
 /// `install_root`, and which it prints depends on the branch examine takes.
 /// `runtimes list` prints `install_root:` for every installed runtime.
 fn sole_runtime_python(world: &E2eWorld) -> PathBuf {
-    let listing = crate::run_rocm_ok(world, &["runtimes", "list"]);
+    let listing = crate::run_rocm_ok(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
     let roots: Vec<&str> = listing
         .lines()
         .filter_map(|l| l.trim().strip_prefix("install_root:"))
@@ -2852,7 +2883,7 @@ async fn setup_isolated_runtime(world: &mut E2eWorld) {
     // heartbeat tells the nightly log it is still running, after eight seconds
     // of silence and not before, so a quick install prints nothing.
     let _heartbeat = rocm_core::step_progress::StepProgress::start("rocm install sdk --yes");
-    crate::run_rocm_ok(world, &["install", "sdk", "--yes"]);
+    crate::run_rocm_ok(world, &[cmd::INSTALL, cmd::install::SDK, "--yes"]);
 }
 
 #[given("the runtime has torch")]
@@ -2910,7 +2941,7 @@ async fn assert_install_succeeded(world: &mut E2eWorld) {
         0,
         "{}",
         e2e_cucumber::cli_failure_report(
-            &["comfyui", "install"],
+            &[cmd::COMFYUI, cmd::comfyui::INSTALL],
             rc,
             world.cli_output.as_deref().unwrap_or(""),
             world.cli_stderr.as_deref().unwrap_or(""),
@@ -3045,8 +3076,8 @@ async fn start_comfyui_waiting_for_it_to_end(world: &mut E2eWorld) {
     world.comfyui_gpu_port = Some(port);
     let port_text = port.to_string();
     let args = [
-        "comfyui",
-        "start",
+        cmd::COMFYUI,
+        cmd::comfyui::START,
         "--no-open-browser",
         "--port",
         port_text.as_str(),

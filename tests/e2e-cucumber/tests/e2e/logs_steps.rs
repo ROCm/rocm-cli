@@ -9,6 +9,7 @@
 //! (which also counts other log sources). Contracts verified against the running
 //! Linux binary (EAI-8072). No GPU or network — mock lane.
 
+use e2e_cucumber::command_words as cmd;
 use std::fmt::Write as _;
 
 use cucumber::{given, then, when};
@@ -154,8 +155,8 @@ async fn read_server_log(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
-            "services",
-            "logs",
+            cmd::SERVICES,
+            cmd::services::LOGS,
             crate::e2e::service_cleanup_steps::SERVICE_ID,
         ],
     );
@@ -171,7 +172,12 @@ async fn read_fifty_lines_through_the_tool(world: &mut E2eWorld) {
     .to_string();
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
-        &["mcp-call", "service_logs", "--arguments-json", &arguments],
+        &[
+            cmd::MCP_CALL,
+            "service_logs",
+            "--arguments-json",
+            &arguments,
+        ],
     );
     record(world, stdout, stderr, rc);
 }
@@ -185,32 +191,37 @@ async fn read_server_log_through_the_tool(world: &mut E2eWorld) {
             .to_string();
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
-        &["mcp-call", "service_logs", "--arguments-json", &arguments],
+        &[
+            cmd::MCP_CALL,
+            "service_logs",
+            "--arguments-json",
+            &arguments,
+        ],
     );
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user reads the ComfyUI logs")]
 async fn read_comfyui_logs(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["comfyui", "logs"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::COMFYUI, cmd::comfyui::LOGS]);
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user lists the recorded logs")]
 async fn list_logs(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["logs"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::LOGS]);
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user searches the logs for that topic")]
 async fn search_topic(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["logs", "--search", TOPIC]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::LOGS, "--search", TOPIC]);
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user searches the logs for a term that appears nowhere")]
 async fn search_absent(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["logs", "--search", "e2e-no-such-term"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::LOGS, "--search", "e2e-no-such-term"]);
     record(world, stdout, stderr, rc);
 }
 
@@ -218,7 +229,7 @@ async fn search_absent(world: &mut E2eWorld) {
 async fn service_and_search(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
-        &["logs", "--service", "some-service", "--search", TOPIC],
+        &[cmd::LOGS, "--service", "some-service", "--search", TOPIC],
     );
     record(world, stdout, stderr, rc);
 }
@@ -496,21 +507,25 @@ fn plant_server_with_log(world: &mut E2eWorld, status: &str) {
 
 #[when("the user follows that server's logs")]
 async fn follow_stopped_server(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) =
-        crate::run_rocm(world, &["logs", "--service", FOLLOW_SERVICE_ID, "--follow"]);
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[cmd::LOGS, "--service", FOLLOW_SERVICE_ID, "--follow"],
+    );
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user follows that server's logs with rocm services logs -f")]
 async fn follow_stopped_server_through_services(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) =
-        crate::run_rocm(world, &["services", "logs", FOLLOW_SERVICE_ID, "-f"]);
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[cmd::SERVICES, cmd::services::LOGS, FOLLOW_SERVICE_ID, "-f"],
+    );
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user asks to follow logs without naming a service")]
 async fn follow_without_service(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["logs", "--follow"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::LOGS, "--follow"]);
     record(world, stdout, stderr, rc);
 }
 

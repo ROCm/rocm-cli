@@ -9,6 +9,7 @@
 //! that is correctly activated but visually identical to the one it was launched
 //! from — exists only in what the terminal renders, so a piped run cannot see it.
 
+use e2e_cucumber::command_words as cmd;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -77,8 +78,8 @@ async fn open_engine_shell(world: &mut E2eWorld) {
     let session = TuiSession::spawn(
         world,
         &[
-            "engines",
-            "shell",
+            cmd::ENGINES,
+            cmd::engines::SHELL,
             ENGINE,
             "--env-id",
             ENV_ID,
@@ -188,7 +189,7 @@ async fn plant_vllm_with_broken_extensions(world: &mut E2eWorld) {
 
 #[when("the user lists the engines of that install")]
 async fn list_engines_of_that_install(world: &mut E2eWorld) {
-    let args = ["engines", "list"];
+    let args = [cmd::ENGINES, cmd::engines::LIST];
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &args);
     assert!(
         rc == 0,

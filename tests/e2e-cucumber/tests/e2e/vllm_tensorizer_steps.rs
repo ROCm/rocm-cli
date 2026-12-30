@@ -26,6 +26,7 @@
 //! The stand-ins use only shell builtins, because the scenario runs the CLI with
 //! a PATH that holds nothing but its own shims.
 
+use e2e_cucumber::command_words as cmd;
 use std::path::{Path, PathBuf};
 
 use cucumber::{given, then, when};
@@ -288,7 +289,7 @@ exit 0
 }
 
 fn install_vllm(world: &mut E2eWorld, extra: &[&str]) {
-    run_engines_install(world, &["install", "vllm"], extra);
+    run_engines_install(world, &[cmd::INSTALL, cmd::install::VLLM], extra);
 }
 
 /// Runs `rocm engines <subcommand...> --runtime-id <planted> --yes <extra...>`.
@@ -296,7 +297,7 @@ fn run_engines_install(world: &mut E2eWorld, subcommand: &[&str], extra: &[&str]
     let shim = runtime_dir(world).join("shim");
     let path = shim.display().to_string();
     let uv = shim.join("uv").display().to_string();
-    let mut args = vec!["engines"];
+    let mut args = vec![cmd::ENGINES];
     args.extend_from_slice(subcommand);
     args.extend_from_slice(&["--runtime-id", RUNTIME_KEY, "--yes"]);
     args.extend_from_slice(extra);

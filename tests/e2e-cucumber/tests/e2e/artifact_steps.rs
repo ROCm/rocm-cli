@@ -5,6 +5,7 @@
 //! Steps for `artifact_prefetch.feature`: an approved `rocmd` prefetch of a signed
 //! direct-download artifact whose cache marker cannot be published.
 
+use e2e_cucumber::command_words as cmd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -156,7 +157,7 @@ async fn occupy_cache_marker(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = run_rocmd(
         world,
         &[
-            "sandbox-run",
+            cmd::rocmd::SANDBOX_RUN,
             "prefetch_artifact",
             "--artifact-ref",
             ARTIFACT_REF,
@@ -185,7 +186,7 @@ async fn approve_artifact_prefetch(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = run_rocmd(
         world,
         &[
-            "sandbox-run",
+            cmd::rocmd::SANDBOX_RUN,
             "prefetch_artifact",
             "--artifact-ref",
             ARTIFACT_REF,

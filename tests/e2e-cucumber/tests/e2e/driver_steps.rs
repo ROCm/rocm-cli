@@ -10,6 +10,7 @@
 //! `tests/driver_host_guard.rs` pins that order.
 
 use cucumber::{then, when};
+use e2e_cucumber::command_words as cmd;
 
 use crate::E2eWorld;
 
@@ -18,8 +19,11 @@ async fn preview_wsl_driver_install(world: &mut E2eWorld) {
     // No env signal: `is_wsl_host()` reads `/dev/dxg` and `/proc/version` and
     // does not trust `$WSL_DISTRO_NAME`, so the scenario relies on the
     // `@requires-wsl` gate having put it on a real WSL host.
-    let (stdout, stderr, rc) =
-        crate::run_rocm_with_env(world, &["install", "driver", "--dry-run"], &[]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_env(
+        world,
+        &[cmd::INSTALL, cmd::install::DRIVER, "--dry-run"],
+        &[],
+    );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -31,8 +35,11 @@ async fn preview_driver_install_on_this_host(world: &mut E2eWorld) {
     // command list (repo setup, signing key, package install) behind
     // `dkms`, so a plan built without it is empty and the apt-repo-file/key
     // assertion below would have nothing to find.
-    let (stdout, stderr, rc) =
-        crate::run_rocm_with_env(world, &["install", "driver", "--dkms", "--dry-run"], &[]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_env(
+        world,
+        &[cmd::INSTALL, cmd::install::DRIVER, "--dkms", "--dry-run"],
+        &[],
+    );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -112,7 +119,8 @@ async fn assert_driver_plan_matches_host_release(world: &mut E2eWorld) {
 
 #[when("the user reviews driver installation on this WSL host without approval")]
 async fn review_wsl_driver_install_without_approval(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm_with_env(world, &["install", "driver"], &[]);
+    let (stdout, stderr, rc) =
+        crate::run_rocm_with_env(world, &[cmd::INSTALL, cmd::install::DRIVER], &[]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -261,7 +269,7 @@ async fn assert_driver_plan_stages_privately(world: &mut E2eWorld) {
 async fn preview_wsl_driver_install_unpinned(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_env(
         world,
-        &["install", "driver", "--dry-run"],
+        &[cmd::INSTALL, cmd::install::DRIVER, "--dry-run"],
         &[("ROCM_CLI_ROCDXG_VERSION", "99.99.99")],
     );
     world.cli_output = Some(stdout);
@@ -290,7 +298,7 @@ async fn assert_driver_plan_refuses_unverified(world: &mut E2eWorld) {
 async fn preview_driver_install_invalid_override(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_env(
         world,
-        &["install", "driver", "--dkms", "--dry-run"],
+        &[cmd::INSTALL, cmd::install::DRIVER, "--dkms", "--dry-run"],
         &[(
             "ROCM_CLI_AMDGPU_DRIVER_VERSION",
             "'; touch /tmp/pwned; echo '",
@@ -315,7 +323,8 @@ async fn ask_windows_driver_install(world: &mut E2eWorld) {
     // Explicit cucumber filters bypass platform tags. Reject a Linux/WSL host
     // before invoking its real driver plan, not after it has run.
     require_native_windows();
-    let (stdout, stderr, rc) = crate::run_rocm_with_env(world, &["install", "driver"], &[]);
+    let (stdout, stderr, rc) =
+        crate::run_rocm_with_env(world, &[cmd::INSTALL, cmd::install::DRIVER], &[]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -325,7 +334,7 @@ async fn ask_windows_driver_install(world: &mut E2eWorld) {
 async fn preview_driver_install_retired_variable(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_env(
         world,
-        &["install", "driver", "--dkms", "--dry-run"],
+        &[cmd::INSTALL, cmd::install::DRIVER, "--dkms", "--dry-run"],
         &[("ROCM_CLI_AMDGPU_VERSION", "7.2.4")],
     );
     world.cli_output = Some(stdout);
@@ -355,7 +364,7 @@ async fn assert_advised_variable_clears_retired_refusal(world: &mut E2eWorld) {
     // one; run exactly that and hold the claim to the resulting plan.
     let (stdout, _stderr, _rc) = crate::run_rocm_with_env(
         world,
-        &["install", "driver", "--dkms", "--dry-run"],
+        &[cmd::INSTALL, cmd::install::DRIVER, "--dkms", "--dry-run"],
         &[("ROCM_CLI_AMDGPU_DRIVER_VERSION", "30.10")],
     );
     assert!(
@@ -371,7 +380,7 @@ async fn assert_approving_retired_variable_fails(world: &mut E2eWorld) {
     // nothing to execute and no installer state is written.
     let (stdout, stderr, rc) = crate::run_rocm_with_env(
         world,
-        &["install", "driver", "--dkms", "--yes"],
+        &[cmd::INSTALL, cmd::install::DRIVER, "--dkms", "--yes"],
         &[("ROCM_CLI_AMDGPU_VERSION", "7.2.4")],
     );
     assert_ne!(rc, 0, "an approved refused plan must not exit 0:\n{stdout}");
@@ -402,7 +411,7 @@ async fn approve_windows_driver_install(world: &mut E2eWorld) {
     // must precede every command, even when a name filter bypasses the tags.
     require_native_windows();
     let (stdout, stderr, rc) =
-        crate::run_rocm_with_env(world, &["install", "driver", "--yes"], &[]);
+        crate::run_rocm_with_env(world, &[cmd::INSTALL, cmd::install::DRIVER, "--yes"], &[]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -456,7 +465,7 @@ async fn assert_windows_driver_install_runs_nothing(world: &mut E2eWorld) {
 #[then("it describes the display driver the inspection reports")]
 async fn assert_windows_driver_install_matches_the_inspection(world: &mut E2eWorld) {
     let output = world.cli_output.as_ref().expect("no driver plan output");
-    let (examine_json, _, _) = crate::run_rocm(world, &["examine", "--json"]);
+    let (examine_json, _, _) = crate::run_rocm(world, &[cmd::EXAMINE, "--json"]);
     let json: serde_json::Value = serde_json::from_str(&examine_json).unwrap_or_else(|e| {
         panic!("`examine --json` did not emit valid JSON ({e}):\n{examine_json}")
     });

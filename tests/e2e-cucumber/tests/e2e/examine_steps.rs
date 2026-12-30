@@ -7,6 +7,7 @@
 //! Many scenarios plant a simulated host under `host-root` (`ROCM_CLI_TEST_HOST_ROOT`)
 //! and stub probe tools such as `amd-smi` on `PATH`.
 
+use e2e_cucumber::command_words as cmd;
 use std::path::PathBuf;
 
 use cucumber::{given, then, when};
@@ -83,7 +84,7 @@ pub(crate) fn field_value<'a>(output: &'a str, field: &str) -> Option<&'a str> {
 
 #[given("a machine with an AMD GPU")]
 async fn setup_gpu_machine(world: &mut E2eWorld) {
-    let (stdout, _, _) = crate::run_rocm(world, &["examine", "--verbose"]);
+    let (stdout, _, _) = crate::run_rocm(world, &[cmd::EXAMINE, "--verbose"]);
     assert!(
         field_value(&stdout, "detected_gfx_target").is_some_and(|target| target.starts_with("gfx")),
         "no AMD GPU target detected on this machine:\n{stdout}"
@@ -97,7 +98,7 @@ async fn setup_unmanaged_rocm(world: &mut E2eWorld) {
 
 #[given("the CLI is running in WSL")]
 async fn setup_wsl_host(world: &mut E2eWorld) {
-    let (stdout, _, _) = crate::run_rocm(world, &["examine", "--verbose"]);
+    let (stdout, _, _) = crate::run_rocm(world, &[cmd::EXAMINE, "--verbose"]);
     assert!(
         field_value(&stdout, "wsl").is_some_and(|value| value.eq_ignore_ascii_case("true")),
         "CLI did not detect WSL:\n{stdout}"
@@ -108,7 +109,7 @@ async fn setup_wsl_host(world: &mut E2eWorld) {
 async fn user_asks_version(world: &mut E2eWorld) {
     world.cli_outputs = Some(
         [
-            ["version"].as_slice(),
+            [cmd::VERSION].as_slice(),
             ["--version"].as_slice(),
             ["-V"].as_slice(),
         ]
@@ -135,7 +136,7 @@ async fn user_asks_cli_and_supervisor_version(world: &mut E2eWorld) {
 
 #[when("the user lists available engines")]
 async fn user_lists_engines(world: &mut E2eWorld) {
-    let (stdout, _, _) = crate::run_rocm(world, &["engines", "list"]);
+    let (stdout, _, _) = crate::run_rocm(world, &[cmd::ENGINES, cmd::engines::LIST]);
     world.cli_output = Some(stdout);
 }
 
@@ -143,7 +144,7 @@ async fn user_lists_engines(world: &mut E2eWorld) {
 async fn user_inspects_system(world: &mut E2eWorld) {
     // The exit code is recorded because `examine`'s contract is partly about it:
     // it reports whether the inspection ran, not whether it liked what it found.
-    let (stdout, _, rc) = crate::run_rocm(world, &["examine", "--verbose"]);
+    let (stdout, _, rc) = crate::run_rocm(world, &[cmd::EXAMINE, "--verbose"]);
     world.cli_output = Some(stdout);
     world.cli_rc = Some(rc);
 }
@@ -151,7 +152,7 @@ async fn user_inspects_system(world: &mut E2eWorld) {
 #[when("the user asks for help")]
 async fn user_asks_help(world: &mut E2eWorld) {
     // Consumes the terminal width a Given step recorded, if any.
-    let (stdout, _, _) = crate::run_rocm_with_scenario_env(world, &["help"]);
+    let (stdout, _, _) = crate::run_rocm_with_scenario_env(world, &[cmd::HELP]);
     world.cli_output = Some(stdout);
 }
 
@@ -223,7 +224,8 @@ async fn help_fits_the_terminal(world: &mut E2eWorld, columns: usize) {
 async fn user_previews_driver_install_plan(world: &mut E2eWorld) {
     // `--dry-run` renders the plan and returns before touching the system, so
     // this is safe to run on any Linux host including the no-GPU mock lane.
-    let (stdout, _, rc) = crate::run_rocm(world, &["install", "driver", "--dry-run"]);
+    let (stdout, _, rc) =
+        crate::run_rocm(world, &[cmd::INSTALL, cmd::install::DRIVER, "--dry-run"]);
     world.cli_output = Some(stdout);
     world.cli_rc = Some(rc);
 }
@@ -371,7 +373,7 @@ async fn assert_supervisor_version_matches_cli(world: &mut E2eWorld) {
 #[when("a tool-using client calls the examine tool through the supervisor")]
 async fn client_calls_supervisor_examine_tool(world: &mut E2eWorld) {
     let mut command = std::process::Command::new(crate::rocmd_binary());
-    command.args(["mcp-call", "examine"]);
+    command.args([cmd::MCP_CALL, "examine"]);
     world.isolate_cmd(&mut command);
     let output = command
         .output()
@@ -437,7 +439,7 @@ async fn assert_subcommands_alphabetical(world: &mut E2eWorld) {
     // which is conventionally listed last.
     let names: Vec<String> = e2e_cucumber::help_text::listed_commands(output)
         .into_iter()
-        .filter(|name| name != "help")
+        .filter(|name| name != cmd::HELP)
         .collect();
     assert!(
         names.len() > 1,
@@ -597,11 +599,11 @@ async fn assert_rocm_unmanaged(world: &mut E2eWorld) {
 async fn user_inspects_planted_machine_both_ways(world: &mut E2eWorld) {
     let env = world.save_scenario_env();
     let dir = world.command_dir.clone();
-    let (text, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["examine", "--verbose"]);
+    let (text, stderr, rc) = crate::run_rocm_with_scenario_env(world, &[cmd::EXAMINE, "--verbose"]);
     world.restore_scenario_env(env);
     world.command_dir = dir;
     let (json, _, _) =
-        crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip", "--json"]);
+        crate::run_rocm_with_scenario_env(world, &[cmd::EXAMINE, "--framework", "skip", "--json"]);
     world.cli_output = Some(text);
     world.cli_other_output = Some(json);
     world.cli_stderr = Some(stderr);
@@ -982,7 +984,7 @@ async fn assert_reports_nothing_installed(world: &mut E2eWorld) {
 /// scenarios use.
 #[when("the user asks that machine for its versions")]
 async fn user_asks_planted_machine_for_versions(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["version"]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &[cmd::VERSION]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -1149,8 +1151,8 @@ async fn assert_install_method_is_current(world: &mut E2eWorld) {
 
 #[when("the user inspects the system both in full detail and for scripting")]
 async fn user_inspects_both_ways(world: &mut E2eWorld) {
-    let (human, _, _) = crate::run_rocm(world, &["examine", "--verbose"]);
-    let (json, _, rc) = crate::run_rocm(world, &["examine", "--json"]);
+    let (human, _, _) = crate::run_rocm(world, &[cmd::EXAMINE, "--verbose"]);
+    let (json, _, rc) = crate::run_rocm(world, &[cmd::EXAMINE, "--json"]);
     // Both are needed by the comparison step. The human form is a second
     // command's output, so it goes in `cli_other_output`, not the stderr slot.
     world.cli_other_output = Some(human);
@@ -1276,8 +1278,8 @@ async fn user_inspects_for_scripting_first(world: &mut E2eWorld) {
     // `active_runtime_root` it is supposed to have no way to resolve — swap
     // these two lines and the last `Then` fails. The text form still runs,
     // second, so the comparison step can hold the two to each other.
-    let (json, _, rc) = crate::run_rocm(world, &["examine", "--json"]);
-    let (human, _, _) = crate::run_rocm(world, &["examine", "--verbose"]);
+    let (json, _, rc) = crate::run_rocm(world, &[cmd::EXAMINE, "--json"]);
+    let (human, _, _) = crate::run_rocm(world, &[cmd::EXAMINE, "--verbose"]);
     world.cli_other_output = Some(human);
     world.cli_output = Some(json);
     world.cli_rc = Some(rc);
@@ -1285,7 +1287,7 @@ async fn user_inspects_for_scripting_first(world: &mut E2eWorld) {
 
 #[when("the user inspects the system in machine-readable form")]
 async fn user_inspects_for_scripting(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["examine", "--json"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::EXAMINE, "--json"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -1294,7 +1296,7 @@ async fn user_inspects_for_scripting(world: &mut E2eWorld) {
 #[when("the user inspects the system without probing frameworks")]
 async fn user_inspects_skipping_frameworks(world: &mut E2eWorld) {
     let (stdout, stderr, rc) =
-        crate::run_rocm(world, &["examine", "--framework", "skip", "--json"]);
+        crate::run_rocm(world, &[cmd::EXAMINE, "--framework", "skip", "--json"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -2380,13 +2382,13 @@ async fn machine_with_built_in_amdgpu(world: &mut E2eWorld) {
 async fn user_inspects_and_diagnoses_planted_machine(world: &mut E2eWorld) {
     let env = world.save_scenario_env();
     let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip", "--json"]);
+        crate::run_rocm_with_scenario_env(world, &[cmd::EXAMINE, "--framework", "skip", "--json"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
     world.restore_scenario_env(env);
     let (diagnosis, _, diagnose_rc) =
-        crate::run_rocm_with_scenario_env(world, &["diagnose", "--json"]);
+        crate::run_rocm_with_scenario_env(world, &[cmd::DIAGNOSE, "--json"]);
     assert_eq!(diagnose_rc, 0, "diagnose is a query and exits 0");
     world.cli_outputs = Some(vec![diagnosis]);
 }
@@ -2722,7 +2724,8 @@ async fn assert_integrated_and_no_discrete(world: &mut E2eWorld) {
 
 #[when("the user inspects that machine in full detail")]
 async fn user_inspects_planted_machine_text(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["examine", "--verbose"]);
+    let (stdout, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &[cmd::EXAMINE, "--verbose"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -2731,7 +2734,7 @@ async fn user_inspects_planted_machine_text(world: &mut E2eWorld) {
 #[when("the user inspects that machine in machine-readable form")]
 async fn user_inspects_planted_machine(world: &mut E2eWorld) {
     let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip", "--json"]);
+        crate::run_rocm_with_scenario_env(world, &[cmd::EXAMINE, "--framework", "skip", "--json"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -3032,7 +3035,7 @@ async fn daemon_gathers_bridge_snapshot(world: &mut E2eWorld) {
     let rocmd = crate::rocmd_binary();
 
     let mut command = std::process::Command::new(rocmd);
-    command.arg("bridge-snapshot");
+    command.arg(cmd::rocmd::BRIDGE_SNAPSHOT);
     world.isolate_cmd(&mut command);
 
     // `resolve_amd_smi_binary` looks in two places before `PATH`, and NEITHER is
@@ -3981,7 +3984,7 @@ fn probe_failures_with_a_working_uname(world: &E2eWorld) -> Vec<String> {
     let path = path.to_str().expect("PATH is UTF-8").to_owned();
     let (stdout, stderr, rc) = crate::run_rocm_with_env(
         world,
-        &["examine", "--framework", "skip", "--json"],
+        &[cmd::EXAMINE, "--framework", "skip", "--json"],
         &[("PATH", path.as_str())],
     );
     assert_eq!(
@@ -4232,7 +4235,7 @@ async fn machine_whose_lspci_never_answers(world: &mut E2eWorld) {
 async fn user_times_an_inspection_of_the_planted_machine(world: &mut E2eWorld) {
     let started = std::time::Instant::now();
     let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip", "--json"]);
+        crate::run_rocm_with_scenario_env(world, &[cmd::EXAMINE, "--framework", "skip", "--json"]);
     world.cli_elapsed = Some(started.elapsed());
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -4460,7 +4463,7 @@ async fn user_times_an_inspection_that_waits_out_the_package_query_limit(world: 
     let started = std::time::Instant::now();
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(
         world,
-        &["examine", "--framework", "skip", "--json"],
+        &[cmd::EXAMINE, "--framework", "skip", "--json"],
     )
     .await;
     world.cli_elapsed = Some(started.elapsed());
@@ -5175,7 +5178,7 @@ async fn user_serves_on_the_planted_wsl_machine(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             "unsloth/Qwen3-0.6B-GGUF:Q4_0",
             "--engine",
             "lemonade",
@@ -5215,7 +5218,7 @@ async fn assert_inspection_agrees_with_the_refusal(world: &mut E2eWorld) {
     // command must exist, accept those arguments, and show the condition the
     // refusal is about.
     push_planted_wsl_machine_env(world, "");
-    let (text, _, text_rc) = crate::run_rocm_with_scenario_env(world, &["examine", "--verbose"]);
+    let (text, _, text_rc) = crate::run_rocm_with_scenario_env(world, &[cmd::EXAMINE, "--verbose"]);
     assert_eq!(text_rc, 0, "`rocm examine --verbose` failed:\n{text}");
     assert_eq!(
         field_value(&text, "driver_status"),
@@ -5227,7 +5230,7 @@ async fn assert_inspection_agrees_with_the_refusal(world: &mut E2eWorld) {
     // consumes the scenario environment, so it is planted again.
     push_planted_wsl_machine_env(world, "");
     let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip", "--json"]);
+        crate::run_rocm_with_scenario_env(world, &[cmd::EXAMINE, "--framework", "skip", "--json"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -5439,7 +5442,7 @@ async fn user_follows_the_runtime_librocdxg_advice(world: &mut E2eWorld) {
         push_planted_wsl_machine_env(world, "/opt/rocm/lib");
         disable_startup_update_check(world);
     }
-    let (text, _, text_rc) = crate::run_rocm_with_scenario_env(world, &["examine", "--verbose"]);
+    let (text, _, text_rc) = crate::run_rocm_with_scenario_env(world, &[cmd::EXAMINE, "--verbose"]);
     assert_eq!(text_rc, 0, "`rocm examine` failed:\n{text}");
     let line = text
         .lines()
@@ -5472,7 +5475,7 @@ async fn user_follows_the_runtime_librocdxg_advice(world: &mut E2eWorld) {
     push_planted_wsl_machine_env(world, "/opt/rocm/lib");
     disable_startup_update_check(world);
     let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip", "--json"]);
+        crate::run_rocm_with_scenario_env(world, &[cmd::EXAMINE, "--framework", "skip", "--json"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -6150,9 +6153,9 @@ async fn assert_software_renderer_reported(world: &mut E2eWorld) {
 async fn user_reads_serve_examples(world: &mut E2eWorld) {
     // Both example blocks that name a model: the top-level one a new user meets
     // first, and `serve`'s own.
-    let (general, _, _) = crate::run_rocm(world, &["help"]);
-    let (serve, _, _) = crate::run_rocm(world, &["serve", "--help"]);
-    let (listing, _, _) = crate::run_rocm(world, &["model", "--verbose"]);
+    let (general, _, _) = crate::run_rocm(world, &[cmd::HELP]);
+    let (serve, _, _) = crate::run_rocm(world, &[cmd::SERVE, "--help"]);
+    let (listing, _, _) = crate::run_rocm(world, &[cmd::MODEL, "--verbose"]);
     world.cli_output = Some(format!("{general}\n{serve}"));
     world.cli_other_output = Some(listing);
 }
@@ -6194,7 +6197,7 @@ async fn assert_default_command_described_distinctly(world: &mut E2eWorld) {
     let help = world.cli_output.as_ref().expect("no help output");
     // What the help says the dedicated dashboard command does, read from the
     // help rather than hardcoded so the check follows a rewording of it.
-    let dash = e2e_cucumber::help_text::command_summary(help, "dash")
+    let dash = e2e_cucumber::help_text::command_summary(help, cmd::DASH)
         .unwrap_or_else(|| panic!("the help lists no `dash` command:\n{help}"));
     assert!(
         dash.to_ascii_lowercase().contains("dashboard"),
@@ -6307,7 +6310,7 @@ async fn unrecognized_gpu_with_a_working_driver(world: &mut E2eWorld) {
 
 #[when("the user checks the machine")]
 async fn user_checks_the_machine(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["examine"]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &[cmd::EXAMINE]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -6332,9 +6335,9 @@ async fn assert_short_report_exits_successfully(world: &mut E2eWorld) {
 #[when("the user checks the machine and then asks for the full report")]
 async fn user_checks_the_machine_then_asks_for_the_full_report(world: &mut E2eWorld) {
     let env = world.save_scenario_env();
-    let (short, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["examine"]);
+    let (short, stderr, rc) = crate::run_rocm_with_scenario_env(world, &[cmd::EXAMINE]);
     world.restore_scenario_env(env);
-    let (full, _, full_rc) = crate::run_rocm_with_scenario_env(world, &["examine", "--verbose"]);
+    let (full, _, full_rc) = crate::run_rocm_with_scenario_env(world, &[cmd::EXAMINE, "--verbose"]);
     assert_eq!(
         full_rc, 0,
         "the full report is a query and exits 0:\n{full}"
@@ -6347,7 +6350,7 @@ async fn user_checks_the_machine_then_asks_for_the_full_report(world: &mut E2eWo
 
 #[when("the user asks for the full report and the machine-readable report together")]
 async fn user_asks_for_both_reports_at_once(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["examine", "--verbose", "--json"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::EXAMINE, "--verbose", "--json"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -6585,7 +6588,7 @@ async fn assert_report_names_the_other_forms(world: &mut E2eWorld) {
     );
     assert_eq!(
         full_report_command(report),
-        ["rocm", "examine", "--verbose"],
+        ["rocm", cmd::EXAMINE, "--verbose"],
         "the report names a different command for the full report:\n{report}"
     );
 }
@@ -6676,7 +6679,7 @@ async fn supported_gpu_with_a_working_driver_and_a_runtime(world: &mut E2eWorld)
 
 #[when("a script checks whether the machine is ready")]
 async fn script_checks_readiness(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["examine", "--check"]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &[cmd::EXAMINE, "--check"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -6684,7 +6687,7 @@ async fn script_checks_readiness(world: &mut E2eWorld) {
 
 #[when("the user names a framework without asking for the machine-readable report")]
 async fn user_names_a_framework_without_json(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["examine", "--framework", "skip"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::EXAMINE, "--framework", "skip"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -6713,7 +6716,7 @@ async fn assert_framework_without_json_is_refused(world: &mut E2eWorld) {
     // The advice has to clear the refusal: the same command with `--json` added
     // gives the machine-readable report.
     let (stdout, stderr, rc) =
-        crate::run_rocm(world, &["examine", "--framework", "skip", "--json"]);
+        crate::run_rocm(world, &[cmd::EXAMINE, "--framework", "skip", "--json"]);
     assert_eq!(
         rc, 0,
         "adding --json did not clear the refusal:\n{stdout}\n{stderr}"
@@ -6725,7 +6728,7 @@ async fn assert_framework_without_json_is_refused(world: &mut E2eWorld) {
 #[then("naming a framework together with the full report is refused too")]
 async fn assert_framework_with_the_full_report_is_refused(world: &mut E2eWorld) {
     let (stdout, stderr, rc) =
-        crate::run_rocm(world, &["examine", "--verbose", "--framework", "skip"]);
+        crate::run_rocm(world, &[cmd::EXAMINE, "--verbose", "--framework", "skip"]);
     assert_eq!(
         rc,
         rocm_core::exit_code::USAGE,
@@ -6745,7 +6748,7 @@ async fn assert_framework_with_the_full_report_is_refused(world: &mut E2eWorld) 
 async fn script_checks_readiness_from_json(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
-        &["examine", "--check", "--json", "--framework", "skip"],
+        &[cmd::EXAMINE, "--check", "--json", "--framework", "skip"],
     );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);

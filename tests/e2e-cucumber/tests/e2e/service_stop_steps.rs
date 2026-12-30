@@ -13,6 +13,7 @@
 //! daemon's tool, against the process and the key file the record describes. No
 //! GPU, no network — mock lane.
 
+use e2e_cucumber::command_words as cmd;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -156,7 +157,7 @@ async fn plant_running_service(world: &mut E2eWorld) {
 
     // Guard the premise: the default (live-only) list must show it, or this
     // scenario would be exercising a stop on something not actually running.
-    let listed = crate::run_rocm_ok(world, &["services", "list"]);
+    let listed = crate::run_rocm_ok(world, &[cmd::SERVICES, cmd::services::LIST]);
     assert!(
         lists_live_server_row(&listed),
         "premise: the planted record must read as running:\n{listed}"
@@ -210,7 +211,7 @@ async fn loopback_server_that_required_a_key_without_it(world: &mut E2eWorld) {
 #[given("a public managed server that is already stopped and whose endpoint key is gone")]
 async fn public_managed_server_already_stopped(world: &mut E2eWorld) {
     write_server_record(world, "0.0.0.0", "stopped", 0, None);
-    let listed = crate::run_rocm_ok(world, &["services", "list"]);
+    let listed = crate::run_rocm_ok(world, &[cmd::SERVICES, cmd::services::LIST]);
     assert!(
         !lists_live_server_row(&listed),
         "premise: a stopped record must not read as running:\n{listed}"
@@ -608,15 +609,19 @@ async fn engine_answers_in_a_usable_protocol(world: &mut E2eWorld, protocol: Str
 /// prove, by asserting the hint text first and then running it.
 #[when("the user stops it with --yes")]
 async fn stop_with_yes(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["services", "stop", SERVICE_ID, "--yes"]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &[cmd::SERVICES, cmd::services::STOP, SERVICE_ID, "--yes"],
+    );
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user restarts it with --yes")]
 async fn restart_with_yes(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["services", "restart", SERVICE_ID, "--yes"]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &[cmd::SERVICES, cmd::services::RESTART, SERVICE_ID, "--yes"],
+    );
     record(world, stdout, stderr, rc);
 }
 
@@ -627,7 +632,7 @@ async fn restart_with_yes(world: &mut E2eWorld) {
 /// command is refused first); a pseudo-terminal is the only way to answer it.
 /// The screen the user would be looking at is kept as the scenario's output.
 async fn answer_service_question(world: &mut E2eWorld, action: &str, question: &str, keys: &str) {
-    let mut session = TuiSession::spawn(world, &["services", action, SERVICE_ID])
+    let mut session = TuiSession::spawn(world, &[cmd::SERVICES, action, SERVICE_ID])
         .unwrap_or_else(|e| panic!("failed to run `services {action}` at a terminal: {e}"));
     let rc = session
         .answer(question, keys)
@@ -647,30 +652,38 @@ fn service_question(action: &str) -> String {
 
 #[when("the user stops it at a terminal and answers yes")]
 async fn stop_at_terminal_answering_yes(world: &mut E2eWorld) {
-    answer_service_question(world, "stop", &service_question("Stop"), "y\r").await;
+    answer_service_question(world, cmd::services::STOP, &service_question("Stop"), "y\r").await;
 }
 
 #[when("the user stops it at a terminal and accepts the default answer")]
 async fn stop_at_terminal_accepting_default(world: &mut E2eWorld) {
-    answer_service_question(world, "stop", &service_question("Stop"), "\r").await;
+    answer_service_question(world, cmd::services::STOP, &service_question("Stop"), "\r").await;
 }
 
 #[when("the user restarts it at a terminal and accepts the default answer")]
 async fn restart_at_terminal_accepting_default(world: &mut E2eWorld) {
-    answer_service_question(world, "restart", &service_question("Restart"), "\r").await;
+    answer_service_question(
+        world,
+        cmd::services::RESTART,
+        &service_question("Restart"),
+        "\r",
+    )
+    .await;
 }
 
 #[when("the user stops it with no terminal and without approval in advance")]
 async fn stop_without_terminal_or_approval(world: &mut E2eWorld) {
     let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["services", "stop", SERVICE_ID]);
+        crate::run_rocm_with_scenario_env(world, &[cmd::SERVICES, cmd::services::STOP, SERVICE_ID]);
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user restarts it with no terminal and without approval in advance")]
 async fn restart_without_terminal_or_approval(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["services", "restart", SERVICE_ID]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &[cmd::SERVICES, cmd::services::RESTART, SERVICE_ID],
+    );
     record(world, stdout, stderr, rc);
 }
 
@@ -724,7 +737,12 @@ async fn standalone_stop_server_tool(world: &mut E2eWorld) {
 
 fn run_stop_server_tool(world: &mut E2eWorld, rocmd: PathBuf) {
     let mut command = Command::new(rocmd);
-    command.args(["sandbox-tool", "stop_server", "--service-id", SERVICE_ID]);
+    command.args([
+        cmd::rocmd::SANDBOX_TOOL,
+        "stop_server",
+        "--service-id",
+        SERVICE_ID,
+    ]);
     world.isolate_cmd(&mut command);
     let output = command.output().expect("failed to run rocmd");
     world.cli_output = Some(String::from_utf8_lossy(&output.stdout).into_owned());
@@ -830,7 +848,7 @@ async fn record_as_planted(world: &mut E2eWorld) {
 
 #[then("the server is still listed as running")]
 async fn server_still_listed_as_running(world: &mut E2eWorld) {
-    let listed = crate::run_rocm_ok(world, &["services", "list"]);
+    let listed = crate::run_rocm_ok(world, &[cmd::SERVICES, cmd::services::LIST]);
     assert!(
         lists_live_server_row(&listed),
         "the server must still be listed as running:\n{listed}"
@@ -862,12 +880,12 @@ fn assert_refused_for_approval(world: &E2eWorld, verb: &str) {
 
 #[then("the refusal names the command that stops it with approval given")]
 async fn refusal_names_the_stop(world: &mut E2eWorld) {
-    assert_refusal_names(world, "stop");
+    assert_refusal_names(world, cmd::services::STOP);
 }
 
 #[then("the refusal names the command that restarts it with approval given")]
 async fn refusal_names_the_restart(world: &mut E2eWorld) {
-    assert_refusal_names(world, "restart");
+    assert_refusal_names(world, cmd::services::RESTART);
 }
 
 fn assert_refusal_names(world: &E2eWorld, action: &str) {
@@ -1374,7 +1392,7 @@ async fn record_reads_stopped(world: &mut E2eWorld) {
 
 #[then("the server is not listed as running")]
 async fn server_not_listed_as_running(world: &mut E2eWorld) {
-    let listed = crate::run_rocm_ok(world, &["services", "list"]);
+    let listed = crate::run_rocm_ok(world, &[cmd::SERVICES, cmd::services::LIST]);
     assert!(
         !lists_live_server_row(&listed),
         "a stopped server must not be listed as running:\n{listed}"

@@ -6,6 +6,7 @@
 //! flash-attn smoke check, and vLLM discovery stepping past a build for another ROCm line.
 //! The stand-in uv records installed versions separately from its argv log.
 
+use e2e_cucumber::command_words as cmd;
 use std::path::PathBuf;
 
 use cucumber::{given, then, when};
@@ -208,7 +209,14 @@ async fn install_again(world: &mut E2eWorld) {
 
 fn install_vllm(world: &mut E2eWorld, reinstall: bool) {
     let shim = runtime(world).join("shim");
-    let mut args = vec!["engines", "install", "vllm", "--runtime-id", KEY, "--yes"];
+    let mut args = vec![
+        cmd::ENGINES,
+        cmd::engines::INSTALL,
+        "vllm",
+        "--runtime-id",
+        KEY,
+        "--yes",
+    ];
     if reinstall {
         args.push("--reinstall");
     }

@@ -25,6 +25,7 @@
 //! period and the wait for a silent server, and end the process just after the
 //! install finishes.
 
+use e2e_cucumber::command_words as cmd;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -153,8 +154,10 @@ async fn install_drive_nearly_full(world: &mut E2eWorld) {
 
 #[when("the user installs the Lemonade engine")]
 async fn user_installs_lemonade(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["engines", "install", "lemonade", "--yes"]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &[cmd::ENGINES, cmd::engines::INSTALL, "lemonade", "--yes"],
+    );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -164,7 +167,13 @@ async fn user_installs_lemonade(world: &mut E2eWorld) {
 async fn user_reinstalls_lemonade(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
-        &["engines", "install", "lemonade", "--reinstall", "--yes"],
+        &[
+            cmd::ENGINES,
+            cmd::engines::INSTALL,
+            "lemonade",
+            "--reinstall",
+            "--yes",
+        ],
     );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -308,8 +317,10 @@ async fn assert_host_library_warning(world: &mut E2eWorld) {
 /// before this one set are put back for the When.
 fn pinned_lemonade_version(world: &mut E2eWorld) -> String {
     let scenario_env = world.save_scenario_env();
-    let (stdout, stderr, _) =
-        crate::run_rocm_with_scenario_env(world, &["engines", "install", "lemonade", "--yes"]);
+    let (stdout, stderr, _) = crate::run_rocm_with_scenario_env(
+        world,
+        &[cmd::ENGINES, cmd::engines::INSTALL, "lemonade", "--yes"],
+    );
     world.restore_scenario_env(scenario_env);
     let output = format!("{stdout}\n{stderr}");
     output
@@ -832,7 +843,15 @@ async fn assert_lemonade_copy_still_on_disk(world: &mut E2eWorld) {
 
 #[when("the user uninstalls the ROCm install holding Lemonade")]
 async fn user_uninstalls_runtime_holding_lemonade(world: &mut E2eWorld) {
-    let stdout = crate::run_rocm_ok(world, &["runtimes", "uninstall", RUNTIME_KEY, "--yes"]);
+    let stdout = crate::run_rocm_ok(
+        world,
+        &[
+            cmd::RUNTIMES,
+            cmd::runtimes::UNINSTALL,
+            RUNTIME_KEY,
+            "--yes",
+        ],
+    );
     world.cli_output = Some(stdout);
 }
 
@@ -925,7 +944,12 @@ async fn active_rocm_version_has_no_lemonade_build(world: &mut E2eWorld) {
 /// for the Then to compare against.
 #[given("reinstalling Lemonade has already failed to align its backend to that version")]
 async fn lemonade_reinstall_failed_alignment(world: &mut E2eWorld) {
-    let args = ["engines", "install", "lemonade", "--reinstall"];
+    let args = [
+        cmd::ENGINES,
+        cmd::engines::INSTALL,
+        "lemonade",
+        "--reinstall",
+    ];
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &args);
     assert!(
         rc == 0,
@@ -1250,7 +1274,7 @@ async fn user_serves_while_lemonade_installs_its_backend(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(
         world,
         &[
-            "serve",
+            cmd::SERVE,
             "Qwen3-0.6B-GGUF",
             "--engine",
             "lemonade",

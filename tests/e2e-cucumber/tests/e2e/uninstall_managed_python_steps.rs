@@ -13,6 +13,7 @@
 //! [`uninstall_steps`](super::uninstall_steps), so the scenario's data folder is
 //! inside its own home and nothing outside the scenario root is touched.
 
+use e2e_cucumber::command_words as cmd;
 use std::path::{Path, PathBuf};
 
 use cucumber::{given, then, when};
@@ -70,8 +71,8 @@ async fn install_wheel_sdk_on_a_host_without_python(world: &mut E2eWorld) {
     run_command_in(
         world,
         &[
-            "install",
-            "sdk",
+            cmd::INSTALL,
+            cmd::install::SDK,
             "--channel",
             "release",
             "--format",

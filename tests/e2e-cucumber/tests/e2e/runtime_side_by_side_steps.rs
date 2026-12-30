@@ -28,6 +28,7 @@
 //! runtime has an update, which is network traffic and cache writes these
 //! scenarios are not about.
 
+use e2e_cucumber::command_words as cmd;
 use std::path::{Path, PathBuf};
 
 use cucumber::{given, then, when};
@@ -506,7 +507,7 @@ fn expected_in_use(world: &E2eWorld, role: Role, previous: Option<Role>) -> InUs
 
 fn activate(world: &mut E2eWorld, role: Role) {
     let key = key(world, role);
-    run_ok(world, &["runtimes", "activate", &key]);
+    run_ok(world, &[cmd::RUNTIMES, cmd::runtimes::ACTIVATE, &key]);
     let in_use = in_use(world);
     world
         .side_by_side
@@ -614,7 +615,7 @@ async fn nightly_in_use_after_rocm10_release(world: &mut E2eWorld) {
 
 #[when("the user lists the installed runtimes")]
 async fn list_installed_runtimes(world: &mut E2eWorld) {
-    run_recorded(world, &["runtimes", "list"]);
+    run_recorded(world, &[cmd::RUNTIMES, cmd::runtimes::LIST]);
 }
 
 #[when("the user activates each of the three runtimes in turn")]
@@ -627,7 +628,10 @@ async fn activate_each_in_turn(world: &mut E2eWorld) {
 #[when("the user uninstalls the ROCm 10 release runtime")]
 async fn uninstall_rocm10_release(world: &mut E2eWorld) {
     let key = key(world, Role::Rocm10Release);
-    run_ok(world, &["runtimes", "uninstall", &key, "--yes"]);
+    run_ok(
+        world,
+        &[cmd::RUNTIMES, cmd::runtimes::UNINSTALL, &key, "--yes"],
+    );
 }
 
 #[when("the user uninstalls the runtime in use")]
@@ -635,7 +639,10 @@ async fn uninstall_runtime_in_use(world: &mut E2eWorld) {
     let in_use = in_use(world)
         .config_active
         .expect("the config names no runtime in use to uninstall");
-    run_ok(world, &["runtimes", "uninstall", &in_use, "--yes"]);
+    run_ok(
+        world,
+        &[cmd::RUNTIMES, cmd::runtimes::UNINSTALL, &in_use, "--yes"],
+    );
 }
 
 #[when("the user activates the ROCm 7 runtime")]
@@ -645,7 +652,14 @@ async fn activate_rocm7(world: &mut E2eWorld) {
 
 #[when("the user activates a runtime by the name the two release runtimes share")]
 async fn activate_by_shared_name(world: &mut E2eWorld) {
-    run_recorded(world, &["runtimes", "activate", SHARED_RELEASE_RUNTIME_ID]);
+    run_recorded(
+        world,
+        &[
+            cmd::RUNTIMES,
+            cmd::runtimes::ACTIVATE,
+            SHARED_RELEASE_RUNTIME_ID,
+        ],
+    );
 }
 
 // ── Then ───────────────────────────────────────────────────────────

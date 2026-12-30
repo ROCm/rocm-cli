@@ -12,6 +12,7 @@
 //! The runs reuse the isolated environment and runner of
 //! [`uninstall_steps`](super::uninstall_steps).
 
+use e2e_cucumber::command_words as cmd;
 use std::path::{Path, PathBuf};
 
 use cucumber::{given, then, when};
@@ -77,7 +78,7 @@ fn dry_run_from(world: &mut E2eWorld, copy: &Path) {
         world,
         &copy.to_string_lossy(),
         &[
-            "uninstall",
+            cmd::UNINSTALL,
             "--dry-run",
             "--keep-config",
             "--keep-data",

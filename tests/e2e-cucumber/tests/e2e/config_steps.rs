@@ -8,6 +8,7 @@
 //! (see EAI-8072). No GPU or network — mock lane.
 
 use cucumber::{given, then, when};
+use e2e_cucumber::command_words as cmd;
 
 use crate::E2eWorld;
 
@@ -39,13 +40,17 @@ async fn no_secret_storage(_world: &mut E2eWorld) {
 
 #[when("the user sets the default engine")]
 async fn set_default_engine(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["config", "set-default-engine", "vllm"]);
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[cmd::CONFIG, cmd::config::SET_DEFAULT_ENGINE, "vllm"],
+    );
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user clears the default engine")]
 async fn clear_default_engine(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["config", "clear-default-engine"]);
+    let (stdout, stderr, rc) =
+        crate::run_rocm(world, &[cmd::CONFIG, cmd::config::CLEAR_DEFAULT_ENGINE]);
     record(world, stdout, stderr, rc);
 }
 
@@ -53,26 +58,33 @@ async fn clear_default_engine(world: &mut E2eWorld) {
 async fn set_default_runtime(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
-        &["config", "set-default-runtime", "therock-release:gfx942"],
+        &[
+            cmd::CONFIG,
+            cmd::config::SET_DEFAULT_RUNTIME,
+            "therock-release:gfx942",
+        ],
     );
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user clears the default runtime")]
 async fn clear_default_runtime(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["config", "clear-default-runtime"]);
+    let (stdout, stderr, rc) =
+        crate::run_rocm(world, &[cmd::CONFIG, cmd::config::CLEAR_DEFAULT_RUNTIME]);
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user turns telemetry off")]
 async fn set_telemetry_off(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["config", "set-telemetry", "off"]);
+    let (stdout, stderr, rc) =
+        crate::run_rocm(world, &[cmd::CONFIG, cmd::config::SET_TELEMETRY, "off"]);
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user configures an engine without saying what to change")]
 async fn set_engine_no_target(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["config", "set-engine", "vllm"]);
+    let (stdout, stderr, rc) =
+        crate::run_rocm(world, &[cmd::CONFIG, cmd::config::SET_ENGINE, "vllm"]);
     record(world, stdout, stderr, rc);
 }
 
@@ -81,8 +93,8 @@ async fn set_engine_with_runtime(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
-            "config",
-            "set-engine",
+            cmd::CONFIG,
+            cmd::config::SET_ENGINE,
             "vllm",
             "--runtime-id",
             "therock-release:gfx942",
@@ -93,19 +105,26 @@ async fn set_engine_with_runtime(world: &mut E2eWorld) {
 
 #[when("the user enables a cloud provider")]
 async fn enable_provider(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["config", "enable-provider", "openai"]);
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[cmd::CONFIG, cmd::config::ENABLE_PROVIDER, "openai"],
+    );
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user disables that provider")]
 async fn disable_provider(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["config", "disable-provider", "openai"]);
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[cmd::CONFIG, cmd::config::DISABLE_PROVIDER, "openai"],
+    );
     record(world, stdout, stderr, rc);
 }
 
 #[when("the user tries to enable the local provider")]
 async fn enable_local_provider(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["config", "enable-provider", "local"]);
+    let (stdout, stderr, rc) =
+        crate::run_rocm(world, &[cmd::CONFIG, cmd::config::ENABLE_PROVIDER, "local"]);
     record(world, stdout, stderr, rc);
 }
 
@@ -117,7 +136,7 @@ async fn save_provider_key(world: &mut E2eWorld) {
     // so the save deterministically fails on any Linux runner (see the Given).
     let (stdout, stderr, rc) = crate::run_rocm_with_stdin(
         world,
-        &["config", "set-provider-key", "openai"],
+        &[cmd::CONFIG, cmd::config::SET_PROVIDER_KEY, "openai"],
         FAKE_PROVIDER_KEY,
         &[(
             "DBUS_SESSION_BUS_ADDRESS",
@@ -347,7 +366,7 @@ async fn settings_cut_short(world: &mut E2eWorld) {
 
 #[when("the user checks the CLI version without naming a data folder")]
 async fn version_without_data_dir(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm_without_data_dir_override(world, &["version"]);
+    let (stdout, stderr, rc) = crate::run_rocm_without_data_dir_override(world, &[cmd::VERSION]);
     record(world, stdout, stderr, rc);
 }
 
@@ -366,7 +385,7 @@ async fn change_setting_with_suggested_data_dir(world: &mut E2eWorld) {
     let folder = suggested_data_dir(world);
     let (stdout, stderr, rc) = crate::run_rocm_with_env(
         world,
-        &["config", "set-telemetry", "off"],
+        &[cmd::CONFIG, cmd::config::SET_TELEMETRY, "off"],
         &[("ROCM_CLI_DATA_DIR", &folder)],
     );
     record(world, stdout, stderr, rc);
@@ -597,7 +616,7 @@ async fn list_runtimes_with_suggested_data_dir(world: &mut E2eWorld) {
     let folder = suggested_data_dir(world);
     let (stdout, stderr, rc) = crate::run_rocm_with_env(
         world,
-        &["runtimes", "list"],
+        &[cmd::RUNTIMES, cmd::runtimes::LIST],
         &[("ROCM_CLI_DATA_DIR", &folder)],
     );
     record(world, stdout, stderr, rc);
@@ -654,18 +673,24 @@ const SETTINGS_WRITERS: [SettingsWriter; 6] = [
         name: "default engine",
         changes: [
             (
-                &["config", "set-default-engine", "lemonade"],
+                &[cmd::CONFIG, cmd::config::SET_DEFAULT_ENGINE, "lemonade"],
                 Some("lemonade"),
             ),
-            (&["config", "clear-default-engine"], None),
+            (&[cmd::CONFIG, cmd::config::CLEAR_DEFAULT_ENGINE], None),
         ],
         pointer: "/default_engine",
     },
     SettingsWriter {
         name: "telemetry",
         changes: [
-            (&["config", "set-telemetry", "local"], Some("local")),
-            (&["config", "set-telemetry", "off"], Some("off")),
+            (
+                &[cmd::CONFIG, cmd::config::SET_TELEMETRY, "local"],
+                Some("local"),
+            ),
+            (
+                &[cmd::CONFIG, cmd::config::SET_TELEMETRY, "off"],
+                Some("off"),
+            ),
         ],
         pointer: "/telemetry/mode",
     },
@@ -673,10 +698,10 @@ const SETTINGS_WRITERS: [SettingsWriter; 6] = [
         name: "planner provider",
         changes: [
             (
-                &["config", "set-planner-provider", "anthropic"],
+                &[cmd::CONFIG, cmd::config::SET_PLANNER_PROVIDER, "anthropic"],
                 Some("anthropic"),
             ),
-            (&["config", "clear-planner-provider"], None),
+            (&[cmd::CONFIG, cmd::config::CLEAR_PLANNER_PROVIDER], None),
         ],
         pointer: "/planner_provider",
     },
@@ -684,10 +709,14 @@ const SETTINGS_WRITERS: [SettingsWriter; 6] = [
         name: "default runtime",
         changes: [
             (
-                &["config", "set-default-runtime", "therock-release:gfx942"],
+                &[
+                    cmd::CONFIG,
+                    cmd::config::SET_DEFAULT_RUNTIME,
+                    "therock-release:gfx942",
+                ],
                 Some("therock-release:gfx942"),
             ),
-            (&["config", "clear-default-runtime"], None),
+            (&[cmd::CONFIG, cmd::config::CLEAR_DEFAULT_RUNTIME], None),
         ],
         pointer: "/default_runtime_id",
     },
@@ -695,11 +724,23 @@ const SETTINGS_WRITERS: [SettingsWriter; 6] = [
         name: "vllm runtime",
         changes: [
             (
-                &["config", "set-engine", "vllm", "--runtime-id", "runtime-a"],
+                &[
+                    cmd::CONFIG,
+                    cmd::config::SET_ENGINE,
+                    "vllm",
+                    "--runtime-id",
+                    "runtime-a",
+                ],
                 Some("runtime-a"),
             ),
             (
-                &["config", "set-engine", "vllm", "--runtime-id", "runtime-b"],
+                &[
+                    cmd::CONFIG,
+                    cmd::config::SET_ENGINE,
+                    "vllm",
+                    "--runtime-id",
+                    "runtime-b",
+                ],
                 Some("runtime-b"),
             ),
         ],
@@ -709,10 +750,19 @@ const SETTINGS_WRITERS: [SettingsWriter; 6] = [
         name: "lemonade env",
         changes: [
             (
-                &["config", "set-engine", "lemonade", "--env-id", "env-a"],
+                &[
+                    cmd::CONFIG,
+                    cmd::config::SET_ENGINE,
+                    "lemonade",
+                    "--env-id",
+                    "env-a",
+                ],
                 Some("env-a"),
             ),
-            (&["config", "set-engine", "lemonade", "--clear"], None),
+            (
+                &[cmd::CONFIG, cmd::config::SET_ENGINE, "lemonade", "--clear"],
+                None,
+            ),
         ],
         pointer: "/engines/lemonade/preferred_env_id",
     },

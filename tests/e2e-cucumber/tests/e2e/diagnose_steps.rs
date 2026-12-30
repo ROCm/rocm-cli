@@ -11,6 +11,7 @@
 //! isolated directory and point the CLI at it with `ROCM_CLI_TEST_HOST_ROOT`.
 
 use cucumber::{given, then, when};
+use e2e_cucumber::command_words as cmd;
 
 use crate::E2eWorld;
 use crate::e2e::lifecycle_steps;
@@ -460,7 +461,7 @@ async fn user_diagnoses_non_ascii_file_naming_vllm(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
-            "diagnose",
+            cmd::DIAGNOSE,
             "--symptom-file",
             &path,
             "--engine",
@@ -964,7 +965,7 @@ async fn user_named_a_missing_machine(world: &mut E2eWorld) {
 #[when("the user asks the CLI to diagnose that machine")]
 async fn user_diagnoses_named_machine(world: &mut E2eWorld) {
     let distro = world.model_name.clone().expect("no machine named");
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["diagnose", "--distro", &distro]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::DIAGNOSE, "--distro", &distro]);
     // The refusal goes to stderr; keep both so the assertions can read whichever
     // stream carried it without caring which.
     world.cli_output = Some(format!("{stdout}\n{stderr}"));
@@ -974,7 +975,7 @@ async fn user_diagnoses_named_machine(world: &mut E2eWorld) {
 #[when("the user asks the CLI to diagnose that symptom")]
 async fn user_diagnoses(world: &mut E2eWorld) {
     let symptom = world.model_name.clone().expect("no symptom set");
-    let (stdout, _, rc) = crate::run_rocm(world, &["diagnose", "--symptom", &symptom]);
+    let (stdout, _, rc) = crate::run_rocm(world, &[cmd::DIAGNOSE, "--symptom", &symptom]);
     world.cli_output = Some(stdout);
     world.cli_rc = Some(rc);
 }
@@ -982,7 +983,7 @@ async fn user_diagnoses(world: &mut E2eWorld) {
 #[when("the user asks the CLI to diagnose that symptom in machine-readable form")]
 async fn user_diagnoses_json(world: &mut E2eWorld) {
     let symptom = world.model_name.clone().expect("no symptom set");
-    let (stdout, _, rc) = crate::run_rocm(world, &["diagnose", "--symptom", &symptom, "--json"]);
+    let (stdout, _, rc) = crate::run_rocm(world, &[cmd::DIAGNOSE, "--symptom", &symptom, "--json"]);
     world.cli_output = Some(stdout);
     world.cli_rc = Some(rc);
 }
@@ -995,7 +996,7 @@ fn diagnose_naming_engine(world: &mut E2eWorld, engine: &str) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
-            "diagnose",
+            cmd::DIAGNOSE,
             "--symptom",
             &symptom,
             "--engine",
@@ -1023,9 +1024,9 @@ async fn user_diagnoses_as_text_naming_vllm(world: &mut E2eWorld) {
     let symptom = world.model_name.clone().expect("no symptom set");
     let (named, named_stderr, rc) = crate::run_rocm(
         world,
-        &["diagnose", "--symptom", &symptom, "--engine", "vllm"],
+        &[cmd::DIAGNOSE, "--symptom", &symptom, "--engine", "vllm"],
     );
-    let (unnamed, _, unnamed_rc) = crate::run_rocm(world, &["diagnose", "--symptom", &symptom]);
+    let (unnamed, _, unnamed_rc) = crate::run_rocm(world, &[cmd::DIAGNOSE, "--symptom", &symptom]);
     assert_eq!(unnamed_rc, 0, "the baseline diagnosis must run:\n{unnamed}");
     world.cli_outputs = Some(vec![named.clone(), unnamed]);
     world.cli_output = Some(named);
@@ -1121,7 +1122,7 @@ async fn user_pipes_symptom_naming_vllm(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_stdin(
         world,
         &[
-            "diagnose",
+            cmd::DIAGNOSE,
             "--symptom-file",
             "-",
             "--engine",
@@ -1147,7 +1148,7 @@ async fn user_diagnoses_naming_unknown_engine(world: &mut E2eWorld) {
 
 #[when("the user asks the CLI which fixes it offers")]
 async fn user_lists_fixes(world: &mut E2eWorld) {
-    let (stdout, _, rc) = crate::run_rocm(world, &["fix"]);
+    let (stdout, _, rc) = crate::run_rocm(world, &[cmd::FIX]);
     world.cli_output = Some(stdout);
     world.cli_rc = Some(rc);
 }
@@ -1157,7 +1158,7 @@ async fn user_applies_fix_without_its_argument(world: &mut E2eWorld) {
     let fix_id = world.model_name.clone().expect("no fix id set");
     // Deliberately no `--device-index`: the branch under test is the one that
     // reports what is still needed instead of acting.
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["fix", &fix_id]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::FIX, &fix_id]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -1166,7 +1167,7 @@ async fn user_applies_fix_without_its_argument(world: &mut E2eWorld) {
 #[when("the user previews that fix without applying it")]
 async fn user_previews_fix(world: &mut E2eWorld) {
     let fix_id = world.model_name.clone().expect("no fix id set");
-    let (stdout, _, rc) = crate::run_rocm(world, &["fix", &fix_id, "--dry-run"]);
+    let (stdout, _, rc) = crate::run_rocm(world, &[cmd::FIX, &fix_id, "--dry-run"]);
     world.cli_output = Some(stdout);
     world.cli_rc = Some(rc);
 }
@@ -1174,7 +1175,7 @@ async fn user_previews_fix(world: &mut E2eWorld) {
 #[when("the user asks the CLI to apply that fix")]
 async fn user_applies_fix(world: &mut E2eWorld) {
     let fix_id = world.model_name.clone().expect("no fix id set");
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["fix", &fix_id]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::FIX, &fix_id]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -1189,7 +1190,7 @@ async fn user_applies_fix_without_agreeing(world: &mut E2eWorld) {
     // its own "tell me which GPU" branch and up to the gate.
     let (stdout, stderr, rc) = crate::run_rocm_with_env(
         world,
-        &["fix", &fix_id, "--device-index", "1"],
+        &[cmd::FIX, &fix_id, "--device-index", "1"],
         &[("HOME", home.as_str()), ("SHELL", "/bin/bash")],
     );
     world.cli_output = Some(stdout);
@@ -1211,7 +1212,7 @@ async fn user_applies_fix_from_terminal_with_piped_output(world: &mut E2eWorld) 
     // refusal used to ignore.
     let (stdout, stderr, rc) = crate::run_rocm_with_terminal_stdin(
         world,
-        &["fix", &fix_id, "--device-index", "1"],
+        &[cmd::FIX, &fix_id, "--device-index", "1"],
         &[("HOME", home.as_str()), ("SHELL", "/bin/bash")],
     );
     world.cli_output = Some(stdout);
@@ -1225,7 +1226,7 @@ async fn user_applies_approved_fix(world: &mut E2eWorld) {
     // Off the executor: in diagnose-68 the fix waits out its one-minute
     // timeout, which would otherwise stall every concurrent scenario.
     let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env_off_executor(world, &["fix", &fix_id, "--yes"]).await;
+        crate::run_rocm_with_scenario_env_off_executor(world, &[cmd::FIX, &fix_id, "--yes"]).await;
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -1239,7 +1240,7 @@ async fn user_previews_fix_for_second_gpu(world: &mut E2eWorld) {
     // is piped), before running `setx` on the runner.
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
-        &["fix", &fix_id, "--device-index", "1", "--dry-run"],
+        &[cmd::FIX, &fix_id, "--device-index", "1", "--dry-run"],
     );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -1264,7 +1265,7 @@ async fn user_declines_fix_interactively(world: &mut E2eWorld) {
     // `run_rocm_with_env`.
     let mut session = TuiSession::spawn_with_env(
         world,
-        &["fix", &fix_id, "--device-index", "1"],
+        &[cmd::FIX, &fix_id, "--device-index", "1"],
         &[("HOME", home.as_str()), ("SHELL", "/bin/bash")],
     )
     .unwrap_or_else(|e| panic!("failed to open the fix prompt: {e}"));
@@ -1601,12 +1602,12 @@ async fn assert_import_failure_fix_is_runnable_here(world: &mut E2eWorld) {
 /// than refusing on this platform, and returns what it printed. Shared by the
 /// steps that follow a diagnosis to the fix it named.
 fn assert_fix_is_printable_here(world: &mut E2eWorld, fix_id: &str) -> String {
-    let (fix_output, fix_stderr, rc) = crate::run_rocm(world, &["fix", fix_id]);
+    let (fix_output, fix_stderr, rc) = crate::run_rocm(world, &[cmd::FIX, fix_id]);
     assert_eq!(
         rc,
         0,
         "{}",
-        e2e_cucumber::cli_failure_report(&["fix", fix_id], rc, &fix_output, &fix_stderr)
+        e2e_cucumber::cli_failure_report(&[cmd::FIX, fix_id], rc, &fix_output, &fix_stderr)
     );
     assert!(
         fix_output.to_lowercase().contains("print-only"),
@@ -1900,7 +1901,7 @@ async fn assert_json_states_platform_scope(world: &mut E2eWorld) {
     // This used to read `status == "wsl"` as "uncovered". WSL2 has its own
     // catalog entries now, so the two questions came apart: the platforms with no
     // entries are the ones that are neither Linux, Windows, nor WSL.
-    let (examine, _, rc) = crate::run_rocm(world, &["examine", "--json"]);
+    let (examine, _, rc) = crate::run_rocm(world, &[cmd::EXAMINE, "--json"]);
     assert_eq!(rc, 0, "examine should exit 0 (it is an inspector)");
     let host: serde_json::Value =
         serde_json::from_str(&examine).expect("examine --json did not emit valid JSON");
@@ -1992,7 +1993,7 @@ async fn assert_remedy_explained_not_applied(world: &mut E2eWorld) {
         .model_name
         .clone()
         .expect("scenario did not choose a fix");
-    let (output, _, rc) = crate::run_rocm(world, &["fix", &fix_id]);
+    let (output, _, rc) = crate::run_rocm(world, &[cmd::FIX, &fix_id]);
     // 0, not the 3 a wrong-OS refusal gives: this fix does apply here. It is
     // print-only because the change belongs to the Windows host, and the two
     // outcomes must stay distinguishable to a caller.
@@ -2100,7 +2101,7 @@ async fn assert_shm_not_reported_short(world: &mut E2eWorld) {
 
 #[when("the user asks the CLI to apply the fix for a shared memory allowance that is too small")]
 async fn user_applies_shm_fix(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["fix", SHM_TOO_SMALL_FIX_ID]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::FIX, SHM_TOO_SMALL_FIX_ID]);
     world.model_name = Some(SHM_TOO_SMALL_FIX_ID.to_string());
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -2899,7 +2900,7 @@ async fn machine_cannot_reach_the_catalog(world: &mut E2eWorld) {
 async fn user_asks_whether_a_model_would_run(world: &mut E2eWorld) {
     let model = world.model_name.clone().expect("no model named");
     let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["diagnose", "--model", &model, "--json"]);
+        crate::run_rocm_with_scenario_env(world, &[cmd::DIAGNOSE, "--model", &model, "--json"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -2907,7 +2908,7 @@ async fn user_asks_whether_a_model_would_run(world: &mut E2eWorld) {
 
 #[when("a tool asks the CLI for its catalog in machine-readable form")]
 async fn tool_reads_catalog(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["fix", "--json"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::FIX, "--json"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -3109,7 +3110,7 @@ async fn assert_human_answer_names_alternatives(world: &mut E2eWorld) {
         .expect("the machine-readable answer offered no alternative to look for");
     // The same question again without `--json`: the structured answer being
     // right is no use if the report the user actually reads does not carry it.
-    let (stdout, _, rc) = crate::run_rocm(world, &["diagnose", "--model", OVERSIZED_MODEL_REF]);
+    let (stdout, _, rc) = crate::run_rocm(world, &[cmd::DIAGNOSE, "--model", OVERSIZED_MODEL_REF]);
     assert_eq!(rc, 0, "diagnose should exit 0 (it is a query)");
     assert!(
         stdout.contains(&expected),
@@ -3444,14 +3445,14 @@ async fn user_diagnoses_with_model_and_distro(world: &mut E2eWorld) {
     // any probe that would need one to exist runs at all -- so this holds on
     // a lane with no WSL and no `wsl.exe`, not only on a WSL host.
     let (stdout, stderr, rc) =
-        crate::run_rocm(world, &["diagnose", "--model", &model_ref, "--distro"]);
+        crate::run_rocm(world, &[cmd::DIAGNOSE, "--model", &model_ref, "--distro"]);
     world.cli_output = Some(format!("{stdout}\n{stderr}"));
     world.cli_rc = Some(rc);
 }
 
 #[when("the user asks the CLI what a report would carry")]
 async fn user_asks_what_a_report_would_carry(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["diagnose", "--report"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::DIAGNOSE, "--report"]);
     world.cli_output = Some(format!("{stdout}\n{stderr}"));
     world.cli_rc = Some(rc);
 }
@@ -3499,7 +3500,7 @@ async fn assert_no_model_verdict_on_refusal(world: &mut E2eWorld) {
 
 #[when("the user asks the CLI what a report would carry in machine-readable form")]
 async fn user_asks_what_a_report_would_carry_json(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["diagnose", "--report", "--json"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::DIAGNOSE, "--report", "--json"]);
     world.cli_output = Some(format!("{stdout}\n{stderr}"));
     world.cli_rc = Some(rc);
 }
@@ -3517,7 +3518,7 @@ async fn user_asks_for_a_report_naming_vllm(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
         &[
-            "diagnose",
+            cmd::DIAGNOSE,
             "--symptom",
             &symptom,
             "--engine",
@@ -3657,7 +3658,7 @@ const REPORT_DESTINATION: &str = "ROCmCLI@amd.com";
 
 #[when("the user asks the CLI for a way to send a report, without asking to see the report first")]
 async fn user_asks_to_send_without_report(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["diagnose", "--send"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::DIAGNOSE, "--send"]);
     world.cli_output = Some(format!("{stdout}\n{stderr}"));
     world.cli_rc = Some(rc);
 }
@@ -3688,7 +3689,7 @@ async fn assert_send_without_report_refused(world: &mut E2eWorld) {
 async fn user_asks_to_send_on_a_headless_machine(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_env(
         world,
-        &["diagnose", "--report", "--send"],
+        &[cmd::DIAGNOSE, "--report", "--send"],
         &[
             ("DISPLAY", ""),
             ("WAYLAND_DISPLAY", ""),
@@ -3824,7 +3825,7 @@ async fn assert_both_options_unranked(world: &mut E2eWorld) {
 #[when("the user asks the CLI to apply that fix in machine-readable form")]
 async fn user_applies_fix_as_json(world: &mut E2eWorld) {
     let fix_id = world.model_name.clone().expect("no fix id set");
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["fix", &fix_id, "--json"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::FIX, &fix_id, "--json"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -3944,7 +3945,7 @@ fn has_line_starting_with(stderr: &str, prefix: &str) -> bool {
 async fn assert_unknown_fix_exits_as_published(world: &mut E2eWorld) {
     let catalog = published_catalog(world);
     let (code, description) = published_exit_code(&catalog, "unknown_id");
-    let (_stdout, stderr, rc) = crate::run_rocm(world, &["fix", "fix-does-not-exist"]);
+    let (_stdout, stderr, rc) = crate::run_rocm(world, &[cmd::FIX, "fix-does-not-exist"]);
     assert_eq!(
         rc, code,
         "an unknown fix-id must exit with the code the catalog publishes for it; stderr:\n{stderr}"
@@ -3971,7 +3972,7 @@ async fn assert_usage_error_shares_the_unknown_id_code(world: &mut E2eWorld) {
         "the catalog must warn that a usage error exits {code} too, and say how to spot it:\n\
          {description}"
     );
-    let (_stdout, stderr, rc) = crate::run_rocm(world, &["fix", "--no-such-option"]);
+    let (_stdout, stderr, rc) = crate::run_rocm(world, &[cmd::FIX, "--no-such-option"]);
     assert_eq!(
         rc, code,
         "a malformed `rocm fix` command line must exit {code}, as the catalog warns; stderr:\n{stderr}"
@@ -4052,7 +4053,7 @@ async fn user_diagnoses_planted_machine(world: &mut E2eWorld) {
     // Where the cause ranks is a separate question from whether it is reported
     // at all, and the runner's own state can add causes above it.
     let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["diagnose", "--top", "20"]);
+        crate::run_rocm_with_scenario_env(world, &[cmd::DIAGNOSE, "--top", "20"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -4104,7 +4105,7 @@ async fn user_diagnoses_symptom_on_planted_machine(world: &mut E2eWorld) {
     // `--top 20` so the whole ranking is read, not the default five.
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
-        &["diagnose", "--symptom", &symptom, "--top", "20"],
+        &[cmd::DIAGNOSE, "--symptom", &symptom, "--top", "20"],
     );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -4176,7 +4177,7 @@ async fn assert_closing_advice_names_the_unreachable_gpu(world: &mut E2eWorld) {
     let host = container_on_wsl_host_root(world);
     let (fix_stdout, fix_stderr, rc) = crate::run_rocm_with_env(
         world,
-        &["fix", GPU_NOT_EXPOSED_FIX_ID],
+        &[cmd::FIX, GPU_NOT_EXPOSED_FIX_ID],
         &[("ROCM_CLI_TEST_HOST_ROOT", host.to_string_lossy().as_ref())],
     );
     assert_eq!(
@@ -4184,7 +4185,7 @@ async fn assert_closing_advice_names_the_unreachable_gpu(world: &mut E2eWorld) {
         0,
         "{}",
         e2e_cucumber::cli_failure_report(
-            &["fix", GPU_NOT_EXPOSED_FIX_ID],
+            &[cmd::FIX, GPU_NOT_EXPOSED_FIX_ID],
             rc,
             &fix_stdout,
             &fix_stderr
@@ -4230,7 +4231,7 @@ async fn user_diagnoses_stale_repo_symptom(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
         &[
-            "diagnose",
+            cmd::DIAGNOSE,
             "--symptom",
             "stale repo conflict",
             "--top",
@@ -4270,7 +4271,8 @@ async fn assert_stale_repo_advice(world: &mut E2eWorld) {
 
 #[then("the advised driver reinstall command accepts the flags it is advised with")]
 async fn assert_advised_driver_command_exists(world: &mut E2eWorld) {
-    let (stdout, _stderr, rc) = crate::run_rocm(world, &["install", "driver", "--help"]);
+    let (stdout, _stderr, rc) =
+        crate::run_rocm(world, &[cmd::INSTALL, cmd::install::DRIVER, "--help"]);
     assert_eq!(rc, 0, "`rocm install driver --help` must exist:\n{stdout}");
     for flag in ["--dkms", "--yes"] {
         assert!(
@@ -4369,9 +4371,9 @@ async fn user_diagnoses_simulated_machine_json(world: &mut E2eWorld) {
     // premise against.
     let env = world.save_scenario_env();
     let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["diagnose", "--json", "--top", "20"]);
+        crate::run_rocm_with_scenario_env(world, &[cmd::DIAGNOSE, "--json", "--top", "20"]);
     world.restore_scenario_env(env);
-    let (examined, _, _) = crate::run_rocm_with_scenario_env(world, &["examine", "--json"]);
+    let (examined, _, _) = crate::run_rocm_with_scenario_env(world, &[cmd::EXAMINE, "--json"]);
     world.cli_output = Some(stdout);
     world.cli_outputs = Some(vec![examined]);
     world.cli_stderr = Some(stderr);
@@ -4383,10 +4385,11 @@ async fn user_compares_diagnosis_with_fix_preview(world: &mut E2eWorld) {
     // Each run consumes the scenario's environment; both are about the
     // simulated machine.
     let env = world.save_scenario_env();
-    let (diagnosis, _, _) = crate::run_rocm_with_scenario_env(world, &["diagnose", "--top", "20"]);
+    let (diagnosis, _, _) =
+        crate::run_rocm_with_scenario_env(world, &[cmd::DIAGNOSE, "--top", "20"]);
     world.restore_scenario_env(env);
     let (preview, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["fix", COMMAND_FAILURE_FIX_ID, "--dry-run"]);
+        crate::run_rocm_with_scenario_env(world, &[cmd::FIX, COMMAND_FAILURE_FIX_ID, "--dry-run"]);
     world.cli_outputs = Some(vec![diagnosis, preview]);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -4516,7 +4519,7 @@ async fn user_diagnoses_runtime_library_load_failure(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
-            "diagnose",
+            cmd::DIAGNOSE,
             "--symptom",
             "libamdhip64.so.6: cannot open shared object file",
             "--top",
@@ -4571,7 +4574,7 @@ async fn linux_machine_with_a_gpu_override(world: &mut E2eWorld) {
 async fn user_diagnoses_page_fault_symptom(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
-        &["diagnose", "--symptom", "page fault", "--top", "20"],
+        &[cmd::DIAGNOSE, "--symptom", "page fault", "--top", "20"],
     );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -4629,7 +4632,7 @@ async fn user_diagnoses_rocminfo_not_found(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
         &[
-            "diagnose",
+            cmd::DIAGNOSE,
             "--symptom",
             "rocminfo: command not found",
             "--top",
@@ -4667,7 +4670,7 @@ async fn rocm_install_in_a_non_ascii_folder(world: &mut E2eWorld) {
 async fn user_diagnoses_rocminfo_not_found_text_and_json(world: &mut E2eWorld) {
     let env = world.save_scenario_env();
     let args = [
-        "diagnose",
+        cmd::DIAGNOSE,
         "--symptom",
         "rocminfo: command not found",
         "--top",
@@ -4768,7 +4771,7 @@ async fn assert_diagnose_path_verify_is_rocminfo_alone(world: &mut E2eWorld) {
 
 #[when("the user diagnoses this machine in machine-readable form, with no symptom")]
 async fn user_diagnoses_without_symptom(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["diagnose", "--json"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::DIAGNOSE, "--json"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -4842,7 +4845,7 @@ async fn assert_unsupported_gpu_has_no_fix(world: &mut E2eWorld) {
         .join("host-root");
     let (fix_stdout, _, rc) = crate::run_rocm_with_env(
         world,
-        &["fix", "info-20-gpu-no-rocm-support", "--yes"],
+        &[cmd::FIX, "info-20-gpu-no-rocm-support", "--yes"],
         &[(
             "ROCM_CLI_TEST_HOST_ROOT",
             host_root.to_string_lossy().as_ref(),
@@ -4909,7 +4912,7 @@ async fn assert_old_driver_advice_follows_the_inspection(world: &mut E2eWorld) {
     let diagnosis: serde_json::Value =
         serde_json::from_str(world.cli_output.as_ref().expect("no diagnosis"))
             .expect("`diagnose --json` did not emit valid JSON");
-    let (examine_json, _, _) = crate::run_rocm(world, &["examine", "--json"]);
+    let (examine_json, _, _) = crate::run_rocm(world, &[cmd::EXAMINE, "--json"]);
     let examine: serde_json::Value =
         serde_json::from_str(&examine_json).expect("`examine --json` did not emit valid JSON");
     // Required, as `examine-29` requires it: a CLI without the driver record
@@ -4950,7 +4953,7 @@ async fn assert_hip_sdk_advice_follows_the_inspection(world: &mut E2eWorld) {
     let diagnosis: serde_json::Value =
         serde_json::from_str(world.cli_output.as_ref().expect("no diagnosis"))
             .expect("`diagnose --json` did not emit valid JSON");
-    let (examine_json, _, _) = crate::run_rocm(world, &["examine", "--json"]);
+    let (examine_json, _, _) = crate::run_rocm(world, &[cmd::EXAMINE, "--json"]);
     let examine: serde_json::Value =
         serde_json::from_str(&examine_json).expect("`examine --json` did not emit valid JSON");
     let field = |name: &str| {
@@ -5079,7 +5082,7 @@ async fn user_asks_whether_a_gguf_would_run_json(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
         &[
-            "diagnose",
+            cmd::DIAGNOSE,
             "--model",
             &model,
             "--context-size",
@@ -5102,7 +5105,7 @@ async fn user_asks_whether_a_gguf_would_run_text(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
         &[
-            "diagnose",
+            cmd::DIAGNOSE,
             "--model",
             &model,
             "--context-size",
@@ -5410,7 +5413,7 @@ async fn user_asks_about_the_projector_file(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
         &[
-            "diagnose",
+            cmd::DIAGNOSE,
             "--model",
             "e2e-owner/e2e-repo:mmproj-e2e-model-f16.gguf",
         ],
@@ -5463,7 +5466,7 @@ const HUB_MODEL_REF: &str = "e2e-owner/e2e-repo:Q4_K_M";
 async fn run_hub_model_question(world: &mut E2eWorld, report: bool) {
     // The environment the Given recorded is consumed by one run; keep it for the next.
     let env = world.save_scenario_env();
-    let mut args = vec!["diagnose", "--model", HUB_MODEL_REF, "--json"];
+    let mut args = vec![cmd::DIAGNOSE, "--model", HUB_MODEL_REF, "--json"];
     if report {
         args.insert(1, "--report");
     }
@@ -5552,7 +5555,7 @@ async fn user_asks_for_context_options_without_a_model(world: &mut E2eWorld) {
     let mut outcomes = Vec::new();
     for option in [["--context-size", "8192"], ["--kv-cache-type", "q8_0"]] {
         let (_, stderr, rc) =
-            crate::run_rocm_with_scenario_env(world, &["diagnose", option[0], option[1]]);
+            crate::run_rocm_with_scenario_env(world, &[cmd::DIAGNOSE, option[0], option[1]]);
         outcomes.push(format!("{}\t{rc}\t{stderr}", option[0]));
     }
     world.cli_output = Some(outcomes.join("\n\u{0}\n"));
@@ -5589,7 +5592,7 @@ async fn user_asks_about_a_curated_model_with_a_context_size(world: &mut E2eWorl
     run_model_question(
         world,
         &[
-            "diagnose",
+            cmd::DIAGNOSE,
             "--model",
             SMALLEST_MODEL_REF,
             "--context-size",
@@ -5636,7 +5639,7 @@ async fn user_asks_about_a_missing_gguf(world: &mut E2eWorld) {
         !std::path::Path::new(&path).exists(),
         "{path} must not exist"
     );
-    run_model_question(world, &["diagnose", "--model", &path, "--json"]);
+    run_model_question(world, &[cmd::DIAGNOSE, "--model", &path, "--json"]);
 }
 
 #[then("the answer says the file could not be opened and offers no upstream route")]
@@ -5682,7 +5685,7 @@ async fn user_asks_about_a_bare_repository_with_a_context_size(world: &mut E2eWo
     run_model_question(
         world,
         &[
-            "diagnose",
+            cmd::DIAGNOSE,
             "--model",
             UNCURATED_MODEL_REF,
             "--context-size",
@@ -5838,13 +5841,13 @@ async fn a_hub_repository_with_no_gguf_file(world: &mut E2eWorld) {
 async fn user_asks_about_a_bare_repository(world: &mut E2eWorld) {
     run_model_question(
         world,
-        &["diagnose", "--model", UNCURATED_MODEL_REF, "--json"],
+        &[cmd::DIAGNOSE, "--model", UNCURATED_MODEL_REF, "--json"],
     );
 }
 
 #[when("the user asks the CLI whether that repository would run, and reads the report")]
 async fn user_asks_about_a_bare_repository_and_reads_it(world: &mut E2eWorld) {
-    run_model_question(world, &["diagnose", "--model", UNCURATED_MODEL_REF]);
+    run_model_question(world, &[cmd::DIAGNOSE, "--model", UNCURATED_MODEL_REF]);
 }
 
 /// A machine whose GPU memory is a figure, so a repository answer compares
@@ -6159,7 +6162,10 @@ async fn assert_every_quantization_was_sized_at_the_context_asked_for(world: &mu
 
 #[when("the user asks the CLI about a quantization the repository does not hold")]
 async fn user_asks_about_a_missing_quantization(world: &mut E2eWorld) {
-    run_model_question(world, &["diagnose", "--model", "e2e-owner/e2e-repo:Q8_0"]);
+    run_model_question(
+        world,
+        &[cmd::DIAGNOSE, "--model", "e2e-owner/e2e-repo:Q8_0"],
+    );
 }
 
 #[then("the CLI says nothing matches and lists the model and the projector, marked as a projector")]
@@ -6220,7 +6226,7 @@ async fn simulated_machine_with_a_released_gpu(world: &mut E2eWorld) {
 #[when("the user asks the CLI what that machine's report would carry in machine-readable form")]
 async fn user_asks_for_the_simulated_machines_report(world: &mut E2eWorld) {
     let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["diagnose", "--report", "--json"]);
+        crate::run_rocm_with_scenario_env(world, &[cmd::DIAGNOSE, "--report", "--json"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -6238,7 +6244,7 @@ async fn report_names_the_rocm_version_leading_version(world: &mut E2eWorld) {
         .as_str()
         .unwrap_or_else(|| panic!("the report has no cli_version:\n{report:#}"));
 
-    let (version_out, version_err, version_rc) = crate::run_rocm(world, &["version"]);
+    let (version_out, version_err, version_rc) = crate::run_rocm(world, &[cmd::VERSION]);
     assert_eq!(version_rc, 0, "{version_out}\n{version_err}");
     let first_line = version_out.lines().next().unwrap_or_default().trim();
     let (leading, reference) = first_line
@@ -6371,7 +6377,7 @@ async fn user_diagnoses_with_the_startup_update_check_on(world: &mut E2eWorld) {
     // Through the scenario env, which `run_rocm` ignores: the PATH, the managed
     // Python setting and the cache folder planted above are what make the
     // check say it found no Python.
-    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["diagnose", "--json"]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &[cmd::DIAGNOSE, "--json"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -6498,7 +6504,7 @@ async fn user_diagnoses_planted_machine_with_isa_error(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_unsetting(
         world,
         &[
-            "diagnose",
+            cmd::DIAGNOSE,
             "--top",
             "50",
             "--json",
@@ -6631,7 +6637,7 @@ fn diagnose_planted_desktop(world: &mut E2eWorld, mask: Option<(&'static str, &s
         .collect();
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_unsetting(
         world,
-        &["diagnose", "--top", "50", "--json"],
+        &[cmd::DIAGNOSE, "--top", "50", "--json"],
         &unset,
     );
     world.cli_output = Some(stdout);
@@ -6660,7 +6666,7 @@ async fn user_diagnoses_desktop_with_a_rocblas_paste(world: &mut E2eWorld) {
     let unset: Vec<&str> = DEVICE_MASKS.to_vec();
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_unsetting(
         world,
-        &["diagnose", "--top", "50", "--json", "--symptom", paste],
+        &[cmd::DIAGNOSE, "--top", "50", "--json", "--symptom", paste],
         &unset,
     );
     world.cli_output = Some(stdout);
@@ -6802,7 +6808,7 @@ async fn pasted_missing_tensile_library_error(world: &mut E2eWorld) {
 /// Run `rocm diagnose` with `paste` as the symptom, or with no `--symptom` at
 /// all when it is `None`.
 fn run_diagnose(world: &mut E2eWorld, paste: Option<&str>, json: bool) {
-    let mut args = vec!["diagnose", "--top", "50"];
+    let mut args = vec![cmd::DIAGNOSE, "--top", "50"];
     if let Some(paste) = paste {
         args.extend(["--symptom", paste]);
     }
@@ -6964,7 +6970,7 @@ async fn assert_no_cause_marked_without_a_paste(world: &mut E2eWorld) {
 
 #[when("the user asks how to diagnose this machine")]
 async fn user_asks_for_diagnose_help(world: &mut E2eWorld) {
-    world.cli_output = Some(crate::run_rocm_ok(world, &["diagnose", "--help"]));
+    world.cli_output = Some(crate::run_rocm_ok(world, &[cmd::DIAGNOSE, "--help"]));
 }
 
 #[then(
@@ -7005,7 +7011,7 @@ fn cli_settings_and_installs(world: &E2eWorld) -> Vec<(std::path::PathBuf, Vec<u
         .expect("no isolated root")
         .path();
     let log_dir = root.join("data").join("logs");
-    ["config", "data"]
+    [cmd::CONFIG, cmd::config::DATA]
         .into_iter()
         .map(|folder| root.join(folder))
         .filter(|folder| folder.is_dir())
@@ -7743,7 +7749,7 @@ fn ask_again_on_the_same_planted_machine(
 async fn user_asks_whether_the_cpu_only_recipe_would_run(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = ask_again_on_the_same_planted_machine(
         world,
-        &["diagnose", "--model", CPU_ONLY_MODEL_REF, "--json"],
+        &[cmd::DIAGNOSE, "--model", CPU_ONLY_MODEL_REF, "--json"],
     );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -7756,7 +7762,7 @@ async fn user_asks_whether_the_cpu_only_recipe_would_run(world: &mut E2eWorld) {
 async fn user_asks_whether_the_gpu_copy_would_run(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = ask_again_on_the_same_planted_machine(
         world,
-        &["diagnose", "--model", SMALLEST_MODEL_REF, "--json"],
+        &[cmd::DIAGNOSE, "--model", SMALLEST_MODEL_REF, "--json"],
     );
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -8305,7 +8311,7 @@ async fn apu_whose_kernel_log_cannot_be_read(world: &mut E2eWorld) {
 
 #[when("the user asks the CLI to diagnose that machine's memory limits, in machine-readable form")]
 async fn user_diagnoses_unified_memory(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["diagnose", "--json"]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &[cmd::DIAGNOSE, "--json"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -8406,7 +8412,7 @@ fn plant_device_in_unnameable_group(world: &mut E2eWorld) {
     let path_str = path.to_str().expect("PATH is not UTF-8");
     let (report, _, _) = crate::run_rocm_with_env(
         world,
-        &["examine", "--json"],
+        &[cmd::EXAMINE, "--json"],
         &[("ROCM_CLI_TEST_HOST_ROOT", host_str), ("PATH", path_str)],
     );
     let json: serde_json::Value = serde_json::from_str(&report)
@@ -8442,7 +8448,7 @@ async fn user_diagnoses_device_permission_failure(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
         &[
-            "diagnose",
+            cmd::DIAGNOSE,
             "--symptom",
             DEVICE_PERMISSION_SYMPTOM,
             "--top",
@@ -8699,7 +8705,7 @@ async fn user_diagnoses_the_same_machine_with_the_failure_gone(world: &mut E2eWo
     .expect("failed to rewrite the planted /proc/cmdline");
     restate_planted_machine_env(world);
 
-    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["diagnose", "--json"]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &[cmd::DIAGNOSE, "--json"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -8866,13 +8872,13 @@ async fn user_pastes_into_mixed_vendor_diagnosis(world: &mut E2eWorld, symptom: 
 /// Diagnoses the planted machine, with `symptom` when given, and keeps the
 /// inspection for the premise checks.
 async fn diagnose_mixed_vendor_machine(world: &mut E2eWorld, symptom: Option<&str>) {
-    let mut args = vec!["diagnose", "--json", "--top", "20"];
+    let mut args = vec![cmd::DIAGNOSE, "--json", "--top", "20"];
     let flag = symptom.map(|text| format!("--symptom={text}"));
     if let Some(flag) = &flag {
         args.push(flag);
     }
     let (stdout, stderr, rc) = run_on_the_planted_machine(world, &args, &[]).await;
-    let (examined, _, _) = run_on_the_planted_machine(world, &["examine", "--json"], &[]).await;
+    let (examined, _, _) = run_on_the_planted_machine(world, &[cmd::EXAMINE, "--json"], &[]).await;
     world.cli_output = Some(stdout);
     world.cli_outputs = Some(vec![examined]);
     world.cli_stderr = Some(stderr);
@@ -9035,7 +9041,7 @@ async fn assert_mixed_vendor_text_names_the_fix(world: &mut E2eWorld) {
         .expect("the When step keeps the pasted symptom");
     let flag = format!("--symptom={symptom}");
     let (text, stderr, rc) =
-        run_on_the_planted_machine(world, &["diagnose", "--top", "20", &flag], &[]).await;
+        run_on_the_planted_machine(world, &[cmd::DIAGNOSE, "--top", "20", &flag], &[]).await;
     assert_eq!(rc, 0, "diagnose should exit 0 (it is a query):\n{stderr}");
     assert!(
         text.contains(&format!("Next step: run `rocm fix {MIXED_VENDOR_FIX_ID}`")),
@@ -9048,7 +9054,7 @@ async fn assert_mixed_vendor_gone_once_unset(world: &mut E2eWorld) {
     // What the plan's last note promises, on the same planted machine.
     let (stdout, stderr, rc) = run_on_the_planted_machine(
         world,
-        &["diagnose", "--json", "--top", "20"],
+        &[cmd::DIAGNOSE, "--json", "--top", "20"],
         &["CUDA_VISIBLE_DEVICES"],
     )
     .await;
@@ -9080,12 +9086,12 @@ async fn assert_mixed_vendor_fix_unsets_the_list(world: &mut E2eWorld) {
     // the same of its own entry), so `assert_fix_is_printable_here` cannot be
     // used as it stands.
     let (fix_output, fix_stderr, rc) =
-        run_on_the_planted_machine(world, &["fix", &fix_id], &[]).await;
+        run_on_the_planted_machine(world, &[cmd::FIX, &fix_id], &[]).await;
     assert_eq!(
         rc,
         0,
         "{}",
-        e2e_cucumber::cli_failure_report(&["fix", &fix_id], rc, &fix_output, &fix_stderr)
+        e2e_cucumber::cli_failure_report(&[cmd::FIX, &fix_id], rc, &fix_output, &fix_stderr)
     );
     assert!(
         fix_output.to_lowercase().contains("print-only"),
@@ -9358,7 +9364,7 @@ async fn assert_non_ascii_env_hint_names_the_variable(world: &mut E2eWorld) {
     assert_eq!(
         shlex::split(command),
         Some(
-            ["rocm", "diagnose", "--python", "$VIRTUAL_ENV"]
+            ["rocm", cmd::DIAGNOSE, "--python", "$VIRTUAL_ENV"]
                 .map(str::to_owned)
                 .to_vec()
         ),
@@ -9392,7 +9398,7 @@ async fn user_diagnoses_project_python_env(world: &mut E2eWorld) {
     // `--top 30` so the cause is read wherever the planted machine's other
     // findings rank it.
     let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["diagnose", "--python", &env, "--top", "30"]);
+        crate::run_rocm_with_scenario_env(world, &[cmd::DIAGNOSE, "--python", &env, "--top", "30"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -9427,7 +9433,7 @@ async fn user_activated_project_python_env(world: &mut E2eWorld) {
 async fn user_diagnoses_missing_python_env(world: &mut E2eWorld) {
     let missing = project_python_env(world).display().to_string();
     let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["diagnose", "--python", &missing]);
+        crate::run_rocm_with_scenario_env(world, &[cmd::DIAGNOSE, "--python", &missing]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -9451,7 +9457,7 @@ async fn assert_missing_python_env_refused(world: &mut E2eWorld) {
 async fn user_names_python_env_with(world: &mut E2eWorld, other: String) {
     let missing = project_python_env(world).display().to_string();
     let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["diagnose", "--python", &missing, &other]);
+        crate::run_rocm_with_scenario_env(world, &[cmd::DIAGNOSE, "--python", &missing, &other]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -9529,7 +9535,7 @@ async fn assert_activated_env_hint(world: &mut E2eWorld) {
     assert_eq!(
         shlex::split(command),
         Some(
-            ["rocm", "diagnose", "--python", env.as_str()]
+            ["rocm", cmd::DIAGNOSE, "--python", env.as_str()]
                 .map(str::to_owned)
                 .to_vec()
         ),
@@ -9713,7 +9719,7 @@ async fn user_diagnoses_the_planted_distribution_json(world: &mut E2eWorld) {
     // scenarios running beside it.
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(
         world,
-        &["diagnose", "--distro", PLANTED_DISTRO, "--json"],
+        &[cmd::DIAGNOSE, "--distro", PLANTED_DISTRO, "--json"],
     )
     .await;
     world.cli_output = Some(stdout);

@@ -16,6 +16,7 @@
 //! network too.
 
 use cucumber::{given, then, when};
+use e2e_cucumber::command_words as cmd;
 use e2e_cucumber::loopback_http::LoopbackServer;
 
 use crate::E2eWorld;
@@ -28,7 +29,7 @@ async fn no_managed_runtimes(_world: &mut E2eWorld) {
 
 #[when("the user checks for updates")]
 async fn check_updates(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["update"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::UPDATE]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -36,7 +37,7 @@ async fn check_updates(world: &mut E2eWorld) {
 
 #[when("the user checks for updates as machine-readable JSON")]
 async fn check_updates_json(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["update", "--json"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::UPDATE, "--json"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -44,7 +45,8 @@ async fn check_updates_json(world: &mut E2eWorld) {
 
 #[when("the user checks for updates as machine-readable JSON with a 5 second timeout")]
 async fn check_updates_json_with_timeout(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["update", "--json", "--timeout-secs", "5"]);
+    let (stdout, stderr, rc) =
+        crate::run_rocm(world, &[cmd::UPDATE, "--json", "--timeout-secs", "5"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -120,7 +122,7 @@ async fn json_reports_empty_runtimes(world: &mut E2eWorld) {
 
 #[when("the user previews an update")]
 async fn preview_update(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["update", "--dry-run"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::UPDATE, "--dry-run"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -144,7 +146,7 @@ async fn refuses_no_managed_runtimes(world: &mut E2eWorld) {
 
 #[when("the user requests updating a specific runtime without --apply or --dry-run")]
 async fn update_runtime_without_apply_or_dry_run(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["update", "--runtime", "some-runtime"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::UPDATE, "--runtime", "some-runtime"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -167,7 +169,7 @@ async fn refuses_apply_or_dry_run_required(world: &mut E2eWorld) {
 
 #[when("the user checks for updates as JSON with --dry-run")]
 async fn check_updates_json_with_dry_run(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["update", "--dry-run", "--json"]);
+    let (stdout, stderr, rc) = crate::run_rocm(world, &[cmd::UPDATE, "--dry-run", "--json"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -303,7 +305,7 @@ fn plant_nightly_tarball_runtime(
 async fn check_updates_against_catalog(world: &mut E2eWorld) {
     // `run_rocm` does not forward `command_env`, so the base override would be
     // dropped and the check would hit the real catalog.
-    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["update"]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &[cmd::UPDATE]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);

@@ -9,6 +9,7 @@
 //! classification runs rather than being stated.
 
 use cucumber::{given, then, when};
+use e2e_cucumber::command_words as cmd;
 use e2e_cucumber::fixture_binary::fixture_target_name;
 
 use crate::E2eWorld;
@@ -17,7 +18,7 @@ use crate::E2eWorld;
 async fn user_asks_for_verbose_catalog(world: &mut E2eWorld) {
     // `run_rocm_with_scenario_env` so a `Given` step that armed `command_env`
     // (e.g. a fake-docker PATH) takes effect; it is a no-op otherwise.
-    let (stdout, _, rc) = crate::run_rocm_with_scenario_env(world, &["model", "--verbose"]);
+    let (stdout, _, rc) = crate::run_rocm_with_scenario_env(world, &[cmd::MODEL, "--verbose"]);
     world.cli_output = Some(stdout);
     world.cli_rc = Some(rc);
 }
@@ -29,7 +30,12 @@ fn ask_the_tool_for_the_catalog(world: &mut E2eWorld, args: &[&str]) {
     let arguments = serde_json::json!({ "args": args }).to_string();
     let (stdout, _, rc) = crate::run_rocm(
         world,
-        &["mcp-call", "rocm_command", "--arguments-json", &arguments],
+        &[
+            cmd::MCP_CALL,
+            "rocm_command",
+            "--arguments-json",
+            &arguments,
+        ],
     );
     world.cli_output = Some(stdout);
     world.cli_rc = Some(rc);
@@ -51,12 +57,12 @@ fn catalog_text_from_the_tool(world: &E2eWorld) -> String {
 
 #[when("a tool-using client asks for the model catalog")]
 async fn tool_client_asks_for_catalog(world: &mut E2eWorld) {
-    ask_the_tool_for_the_catalog(world, &["model"]);
+    ask_the_tool_for_the_catalog(world, &[cmd::MODEL]);
 }
 
 #[when("a tool-using client asks for the model catalog in verbose detail")]
 async fn tool_client_asks_for_verbose_catalog(world: &mut E2eWorld) {
-    ask_the_tool_for_the_catalog(world, &["model", "--verbose"]);
+    ask_the_tool_for_the_catalog(world, &[cmd::MODEL, "--verbose"]);
 }
 
 #[then("the client is given the recommended models without the per-recipe diagnostics")]
@@ -529,10 +535,15 @@ async fn assistant_asks_the_same_question(world: &mut E2eWorld) {
         .take()
         .expect("the user's own listing must be captured first");
     plant_gpu_capacity_gib(world, SMALL_GPU_TOTAL_GIB);
-    let arguments = serde_json::json!({ "args": ["model"] }).to_string();
+    let arguments = serde_json::json!({ "args": [cmd::MODEL] }).to_string();
     let (stdout, _, rc) = crate::run_rocm_with_scenario_env(
         world,
-        &["mcp-call", "rocm_command", "--arguments-json", &arguments],
+        &[
+            cmd::MCP_CALL,
+            "rocm_command",
+            "--arguments-json",
+            &arguments,
+        ],
     );
     world.cli_output = Some(stdout);
     world.cli_rc = Some(rc);
@@ -562,7 +573,7 @@ async fn assert_the_assistant_matches_the_user(world: &mut E2eWorld) {
 /// true -- and `model-catalog-09` would pass having compared nothing.
 #[when("the user asks which models are recommended")]
 async fn user_asks_for_recommendations(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["model"]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &[cmd::MODEL]);
     assert_eq!(rc, 0, "`rocm model` failed:\n{stderr}");
     assert!(
         !stdout.trim().is_empty(),

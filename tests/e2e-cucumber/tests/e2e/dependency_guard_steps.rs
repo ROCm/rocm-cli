@@ -10,6 +10,7 @@
 //! be applied without asking. These steps stand in for the package manager so a
 //! scenario can present that exact solution and assert the CLI refuses it.
 
+use e2e_cucumber::command_words as cmd;
 use std::path::{Path, PathBuf};
 
 use cucumber::{given, then, when};
@@ -111,8 +112,8 @@ async fn install_vllm_approving_changes(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_env(
         world,
         &[
-            "engines",
-            "install",
+            cmd::ENGINES,
+            cmd::engines::INSTALL,
             "vllm",
             "--runtime-id",
             RUNTIME_KEY,
