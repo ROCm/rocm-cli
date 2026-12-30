@@ -80,6 +80,7 @@ mod rocm_capture;
 pub mod rocm_install;
 pub mod runtime;
 pub mod runtime_rocdxg;
+pub mod serve_phase;
 pub mod service_hints;
 pub mod service_identity;
 pub mod service_record;

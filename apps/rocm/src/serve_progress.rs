@@ -25,6 +25,10 @@
 //! into the download stall. The server has answered; the exit stays the
 //! deadline.
 //!
+//! Which log lines are downloads is decided by `classify_serve_log_line` in
+//! `rocm-core`'s `serve_phase` module; a meaningful line it does not call a
+//! download is shown as loading.
+//!
 //! A piped serve keeps the fixed status budget (`PIPED_SERVE_STATUS_BUDGET`) and
 //! returns the best readiness instead of this failure. That path has no status line; holding
 //! it for a full model load would block CI and the assistant on a server
@@ -37,6 +41,7 @@ use std::time::{Duration, Instant};
 
 use rocm_core::EndpointReadiness;
 use rocm_core::human_format::truncate_within;
+use rocm_core::serve_phase::{ServeLogPhase, classify_serve_log_line};
 
 use crate::engine_runtime_select::{service_http_inference_answers, service_http_lists_model};
 use crate::service_hints::{service_logs_hint, service_stop_hint};
@@ -347,8 +352,7 @@ fn is_meaningful(line: &str) -> bool {
 }
 
 fn line_is_download(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    lower.contains("download") || lower.contains("fetching ") || lower.contains("pulling ")
+    classify_serve_log_line(line) == Some(ServeLogPhase::Downloading)
 }
 
 /// A download line still in progress. One whose last percent is 100 is a
@@ -1391,6 +1395,41 @@ mod tests {
             decision,
             ServeStartupDecision::BudgetElapsed(EndpointReadiness::Unreachable)
         );
+    }
+
+    /// The status line reads the stage from `rocm_core::serve_phase`, the same
+    /// classifier `rocmd` records the dashboard's startup phase with, so a
+    /// line is a download here exactly when the dashboard shows one.
+    #[test]
+    fn the_status_line_takes_a_download_from_the_shared_classifier() {
+        for (line, phase) in [
+            (
+                "Downloading model.safetensors: 40%",
+                ServeStartupPhase::Downloading,
+            ),
+            ("Fetching 12 files: 40%", ServeStartupPhase::Downloading),
+            ("Pulling fs layer", ServeStartupPhase::Downloading),
+            ("Loading model weights took 3s", ServeStartupPhase::Loading),
+            ("Capturing CUDA graph shapes", ServeStartupPhase::Loading),
+            (
+                "engine args: download_dir=None, load_format=auto",
+                ServeStartupPhase::Loading,
+            ),
+            (
+                "Uvicorn running on http://127.0.0.1:8000",
+                ServeStartupPhase::Loading,
+            ),
+        ] {
+            let mut signals = alive();
+            signals.log_line = Some(line.to_owned());
+            let view = classify("qwen", "vllm", EndpointReadiness::Unreachable, &signals);
+            assert_eq!(view.phase, phase, "{line}");
+            assert_eq!(
+                line_is_download(line),
+                classify_serve_log_line(line) == Some(ServeLogPhase::Downloading),
+                "{line}"
+            );
+        }
     }
 
     #[test]
