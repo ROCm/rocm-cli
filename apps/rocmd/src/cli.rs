@@ -6,7 +6,7 @@
 
 use crate::sandbox_tool::{SandboxToolArg, SandboxToolPolicy};
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use rocm_core::{AppPaths, DEFAULT_LOCAL_HOST};
 use serde::Serialize;
 use serde_json::Value;
@@ -165,6 +165,12 @@ pub async fn run_bin_cli() -> Result<()> {
 /// conflicting or required arguments.
 pub fn parse_args(args: Vec<OsString>) -> std::result::Result<(), clap::Error> {
     Cli::try_parse_from(args).map(|_| ())
+}
+
+/// The `rocmd` clap command, for a caller that reads the tree itself (the
+/// advised-command check looks for hidden names in it).
+pub fn command_tree() -> clap::Command {
+    Cli::command()
 }
 
 pub fn run_from_args(args: Vec<OsString>) -> Result<()> {

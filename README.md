@@ -2174,7 +2174,7 @@ also says which default it sized every row at.
 rocm model [--verbose]
 ```
 
-`rocm model` (alias `rocm models`) lists the recommended local models, grouped by
+`rocm model` lists the recommended local models, grouped by
 the hardware they target. The recommendations are narrowed to the models this
 machine's GPU memory can hold, at most three per hardware group, and the listing
 says how many further curated models also fit. Where none of them fit it says so
@@ -3137,7 +3137,7 @@ non-interactive `--prompt` and piped-input path never reaches this fallback.
 
 ### ComfyUI (preview)
 
-Install and manage ComfyUI for image generation (alias: `rocm comfy`):
+Install and manage ComfyUI for image generation:
 
 ```
 rocm comfyui install    [--runtime-id KEY] [--reinstall] [--dry-run] [--yes]

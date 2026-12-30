@@ -10,8 +10,17 @@
 //! so a renamed flag or a removed subcommand strands users silently. This
 //! module closes that gap mechanically: it walks every user-facing surface,
 //! extracts each invocation it names, substitutes placeholders with values the
-//! advice implies are valid, and routes the result through the same entry
-//! points `run()` uses — the natural-language router, then the real clap tree.
+//! advice implies are valid, and parses the result with the real clap tree
+//! directly (`rocm`'s and `rocmd`'s own), with no routing in front of it.
+//!
+//! A command that parses can still be one the documents must not teach: a name
+//! clap accepts through an alias, a command hidden from `--help`, or a flag
+//! that is an alias or hidden. [`hidden_spellings`] finds them by walking the
+//! tree itself, so a new alias or `hide` attribute is covered without a list
+//! to edit. README, `docs/` and the tapes may not advise one:
+//! [`HIDDEN_NAMES_ALLOWED_IN`] says which documents are exempt and until when,
+//! and [`HIDDEN_NAMES_TAUGHT_IN`] which hidden commands a document is there to
+//! teach (an alias is never one of them).
 //!
 //! Surfaces scanned:
 //! - the long `--help` of every visible command, rendered from the real clap
@@ -67,9 +76,7 @@ use std::path::{Path, PathBuf};
 use clap::FromArgMatches;
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 
-use super::{
-    Cli, cli_command, command_invocation_error, parse_freeform_invocation, should_treat_as_freeform,
-};
+use super::{Cli, cli_command};
 
 /// What kind of text an invocation was found in. It decides whether leaving
 /// out a required value is acceptable.
@@ -103,8 +110,6 @@ pub(crate) enum Verdict {
     /// full command line. Every token it names exists, so it is not a
     /// violation.
     IncompleteReference,
-    /// Sent to the natural-language planner instead of clap.
-    Freeform,
     /// clap rejects it: unknown subcommand or flag, invalid value, conflicting
     /// flags, too many positionals.
     Rejected(String),
@@ -1124,20 +1129,11 @@ fn classify_clap_error(error: &clap::Error) -> Verdict {
     }
 }
 
-/// Route `rocm <args>` exactly as `run()` does: natural-language requests go
-/// to the planner (unless they look like a mistyped command), everything else
-/// through `cli_command()` and `Cli`.
+/// Parse `rocm <args>` with the real command tree and `Cli`, as `parse_cli`
+/// in `main.rs` does, and nothing in front of it: an advised word that is not
+/// a subcommand is rejected here, whatever the natural-language router would
+/// have made of it.
 pub(crate) fn rocm_verdict(args: &[String]) -> Verdict {
-    if args.is_empty() {
-        return Verdict::Parses; // bare `rocm` opens the launcher.
-    }
-    let invocation = parse_freeform_invocation(args);
-    if should_treat_as_freeform(&invocation) {
-        return match command_invocation_error(&invocation.request_args) {
-            Some(error) => Verdict::Rejected(error.to_string()),
-            None => Verdict::Freeform,
-        };
-    }
     let argv = std::iter::once("rocm".to_owned()).chain(args.iter().cloned());
     let parsed = cli_command()
         .try_get_matches_from(argv)
@@ -1167,6 +1163,271 @@ pub(crate) fn verdict(argv: &[String]) -> Verdict {
         Some((program, args)) if program == "rocmd" => rocmd_verdict(args),
         _ => Verdict::Rejected("not a rocm/rocmd invocation".to_owned()),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Hidden spellings: names clap accepts that the help does not teach
+// ---------------------------------------------------------------------------
+
+/// A name in an advised argv that is not a canonical, visible name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HiddenName {
+    /// As the advice spells it: a command with the words before it
+    /// (`rocm mcp-call`), a flag by itself (`--chat-mock`).
+    written: String,
+    /// The canonical name, when `written` is an alias of one; `None` when it
+    /// is the command's or flag's own name and `--help` omits it.
+    alias_of: Option<String>,
+}
+
+impl std::fmt::Display for HiddenName {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.alias_of {
+            Some(canonical) => write!(out, "`{}` is an alias of `{canonical}`", self.written),
+            None => write!(out, "`{}` is hidden from --help", self.written),
+        }
+    }
+}
+
+/// What an advised argv spells that is not a canonical, visible name: a
+/// subcommand or a flag written through an alias, or one that `--help` leaves
+/// out.
+///
+/// It reads the command tree itself and follows the words the way clap does:
+/// a word is a subcommand of the command before it, `--flag[=value]` and `-f`
+/// are flags of the commands so far (a parent's included), and any other word
+/// is a value or a positional and is ignored. A word clap would reject is the
+/// parse verdict's to report, not this function's.
+fn hidden_spellings(argv: &[String]) -> Vec<HiddenName> {
+    let Some((program, args)) = argv.split_first() else {
+        return Vec::new();
+    };
+    let tree = match program.as_str() {
+        "rocm" => cli_command(),
+        "rocmd" => rocmd::command_tree(),
+        _ => return Vec::new(),
+    };
+    hidden_spellings_in(tree, program, args)
+}
+
+/// [`hidden_spellings`] against a given tree, whose program is called
+/// `program` in the findings.
+fn hidden_spellings_in(mut tree: clap::Command, program: &str, args: &[String]) -> Vec<HiddenName> {
+    // Adds the generated `help` and passes a parent's global flags down to its
+    // subcommands, which the flag lookup below has to see.
+    tree.build();
+    let mut chain = vec![&tree];
+    let mut path = vec![program];
+    let mut found = Vec::new();
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let name = long.split_once('=').map_or(long, |(name, _)| name);
+            if let Some((flag, alias)) = flag_spelled(&chain, Spelling::Long(name)) {
+                found.extend(flag_problem(flag, alias));
+            }
+        } else if let Some(shorts) = arg.strip_prefix('-') {
+            for short in shorts.chars() {
+                let Some((flag, alias)) = flag_spelled(&chain, Spelling::Short(short)) else {
+                    break;
+                };
+                found.extend(flag_problem(flag, alias));
+                // The rest of the word is this flag's value.
+                if flag.get_action().takes_values() {
+                    break;
+                }
+            }
+        } else if let Some(sub) = chain
+            .last()
+            .and_then(|command| command.find_subcommand(arg))
+        {
+            if sub.get_name() != arg {
+                found.push(HiddenName {
+                    written: joined(&path, arg),
+                    alias_of: Some(joined(&path, sub.get_name())),
+                });
+            } else if sub.is_hide_set() {
+                found.push(HiddenName {
+                    written: joined(&path, arg),
+                    alias_of: None,
+                });
+            }
+            path.push(sub.get_name());
+            chain.push(sub);
+        }
+    }
+    found
+}
+
+fn joined(path: &[&str], last: &str) -> String {
+    path.iter()
+        .copied()
+        .chain([last])
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// How a flag was written.
+#[derive(Clone, Copy)]
+enum Spelling<'a> {
+    Long(&'a str),
+    Short(char),
+}
+
+impl Spelling<'_> {
+    fn shown(self) -> String {
+        match self {
+            Spelling::Long(name) => format!("--{name}"),
+            Spelling::Short(short) => format!("-{short}"),
+        }
+    }
+}
+
+/// The flag of the innermost command that `spelling` names, and the spelling
+/// as written when it is an alias (`None` when it is the flag's own name).
+fn flag_spelled<'t>(
+    chain: &[&'t clap::Command],
+    spelling: Spelling<'_>,
+) -> Option<(&'t clap::Arg, Option<String>)> {
+    chain.iter().rev().find_map(|command| {
+        command.get_arguments().find_map(|flag| {
+            let (own, alias) = match spelling {
+                Spelling::Long(name) => (
+                    flag.get_long() == Some(name),
+                    flag.get_all_aliases()
+                        .is_some_and(|aliases| aliases.contains(&name)),
+                ),
+                Spelling::Short(short) => (
+                    flag.get_short() == Some(short),
+                    flag.get_all_short_aliases()
+                        .is_some_and(|aliases| aliases.contains(&short)),
+                ),
+            };
+            (own || alias).then(|| (flag, alias.then(|| spelling.shown())))
+        })
+    })
+}
+
+/// The problem with writing `flag` as it was written, if there is one.
+fn flag_problem(flag: &clap::Arg, alias: Option<String>) -> Option<HiddenName> {
+    let canonical = match (flag.get_long(), flag.get_short()) {
+        (Some(long), _) => format!("--{long}"),
+        (None, Some(short)) => format!("-{short}"),
+        (None, None) => return None,
+    };
+    match alias {
+        Some(written) => Some(HiddenName {
+            written,
+            alias_of: Some(canonical),
+        }),
+        None if flag.is_hide_set() => Some(HiddenName {
+            written: canonical,
+            alias_of: None,
+        }),
+        None => None,
+    }
+}
+
+/// Documents that may advise any hidden name, each with why. Everything
+/// else [`must_advise_visible_names`] covers may not. A document leaves this
+/// list when a release ships the canonical names it would advise instead:
+/// until then it is read against the releases users have, whose help still
+/// lists the old names.
+const HIDDEN_NAMES_ALLOWED_IN: &[(&str, &str)] = &[
+    (
+        "skills/rocm-doctor/",
+        "the skill is published from here and read against released CLIs, \
+         which do not have the canonical names yet",
+    ),
+    (
+        "docs/rocm-docs/release-notes.md",
+        "release notes name the spelling a release had when it shipped",
+    ),
+];
+
+/// Hidden commands and flags that a document exists to teach, keyed by
+/// `(document, name as advised)`: a name `--help` omits on purpose, with no
+/// canonical name to advise instead. An alias is never listed here. An entry
+/// whose name no longer occurs in its document fails
+/// `hidden_names_taught_on_purpose_still_occur`.
+const HIDDEN_NAMES_TAUGHT_IN: &[(&str, &str, &str)] = &[
+    (
+        "docs/rocm-docs/agent-interfaces.md",
+        "rocm mcp-call",
+        "describes the hidden tool-call command an agent integration runs",
+    ),
+    (
+        "docs/rocm-docs/agent-interfaces.md",
+        "rocmd mcp-call",
+        "describes the hidden tool-call command an agent integration runs",
+    ),
+    (
+        "docs/rocm-docs/agent-interfaces.md",
+        "rocmd mcp-tools-json",
+        "describes the hidden tool-listing command an agent integration runs",
+    ),
+    (
+        "docs/llm-tool-use.md",
+        "rocm mcp-call",
+        "describes the hidden tool-call command the assistant's tools run through",
+    ),
+    (
+        "docs/manual-testing.md",
+        "rocm mcp-call",
+        "the manual checks of the hidden tool-call command",
+    ),
+    (
+        "docs/manual-testing.md",
+        "rocmd mcp-call",
+        "the manual checks of the hidden tool-call command",
+    ),
+    (
+        "docs/tapes/console.tape",
+        "--chat-mock",
+        "records the console with the mock chat backend, which exists for the recording",
+    ),
+];
+
+/// Whether `item` is in a document that may advise only canonical, visible
+/// names: README, `docs/` and the tapes, but not those in
+/// [`HIDDEN_NAMES_ALLOWED_IN`]. The help text and Rust literals are advice too,
+/// but the commands they name change with the code that prints them.
+fn must_advise_visible_names(item: &Advice) -> bool {
+    matches!(origin(item), Origin::Markdown | Origin::Tape)
+        && !HIDDEN_NAMES_ALLOWED_IN
+            .iter()
+            .any(|(prefix, _)| item.source.starts_with(prefix))
+}
+
+/// Whether `item` may name `name` although `--help` omits it, because its
+/// document is there to teach it ([`HIDDEN_NAMES_TAUGHT_IN`]).
+fn is_taught_on_purpose(item: &Advice, name: &HiddenName) -> bool {
+    name.alias_of.is_none()
+        && HIDDEN_NAMES_TAUGHT_IN.iter().any(|(file, written, _)| {
+            item.source.starts_with(&format!("{file}:")) && *written == name.written
+        })
+}
+
+/// The finding for an advised command that parses but spells a name `--help`
+/// does not list, when `item` may not.
+fn hidden_name_reason(item: &Advice, argv: &[String]) -> Option<String> {
+    if !must_advise_visible_names(item) {
+        return None;
+    }
+    let names: Vec<String> = hidden_spellings(argv)
+        .iter()
+        .filter(|name| !is_taught_on_purpose(item, name))
+        .map(ToString::to_string)
+        .collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "advises a name that `--help` does not list: {}. Advise the canonical, \
+             visible name",
+            names.join("; ")
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1366,27 +1627,22 @@ const NOT_INVOCATIONS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Natural-language examples must reach the planner with a multi-word request:
-/// that is what tells a deliberate example (`rocm "start a local model"`) apart
-/// from a structured command that no longer exists. A single word routed to
-/// the planner (`rocm doctor`) means the advised subcommand is not real — the
-/// user gets a request plan instead of the command they were told about.
-///
-/// The *first* request word must be multi-word *in the advice*: a quoted
-/// request, or a placeholder that names one (`<natural language request>`).
-/// That is the word real routing judges ([`command_invocation_error`] treats a
-/// request as prose only when its first word has whitespace), so a quoted
-/// argument after a single word does not count — `rocm frobnicate "two
-/// words"` names a subcommand. Nor does a value [`placeholder_value`] filled
-/// in — `rocm frobnicate <TEXT>` fills `<TEXT>` with several words, but the
-/// advice names a subcommand.
-fn is_deliberate_natural_language(words: &[Word]) -> bool {
-    let args = values(&words[1..]);
-    let request = parse_freeform_invocation(&args).request_args;
-    // The request is a suffix of the arguments (`--yes` is the only prefix).
-    let request_words = &words[words.len() - request.len()..];
-    request_words
-        .first()
+/// Whether the advice is a quoted request rather than a command, as in
+/// `rocm "start a local model"` or `rocm --yes "start a local model"`. A first
+/// argument with whitespace in it is no subcommand name, so clap could only
+/// reject it: the documents show it as an example of asking in words, which
+/// is not advice to run a command, and it is left to the text that explains
+/// it. Only that first argument counts, as written in the advice: `rocm
+/// frobnicate "two words"` names a subcommand, and `rocm frobnicate <TEXT>`
+/// names one too, although [`placeholder_value`] fills `<TEXT>` with several
+/// words.
+fn is_quoted_request(words: &[Word]) -> bool {
+    let mut request = words.iter().skip(1).peekable();
+    if request.peek().is_some_and(|word| word.advised == "--yes") {
+        request.next();
+    }
+    request
+        .next()
         .is_some_and(|word| word.advised.contains(char::is_whitespace))
 }
 
@@ -1427,19 +1683,23 @@ pub(crate) fn findings(advice: &[Advice]) -> Vec<Finding> {
                 .into_iter()
                 .map(move |words| (command, words))
         }) {
+            if is_quoted_request(&words) {
+                continue;
+            }
             let argv = values(&words);
             let reason = match verdict(&argv) {
-                Verdict::Parses => continue,
-                Verdict::IncompleteReference if may_omit_required_values(item, command) => continue,
-                Verdict::IncompleteReference => "a required argument or subcommand is missing: \
-                                                 this line is meant to be run as written"
-                    .to_owned(),
-                Verdict::Freeform if is_deliberate_natural_language(&words) => continue,
-                Verdict::Freeform => "not a subcommand: `rocm` sends it to the natural-language \
-                                      planner instead of running a command"
-                    .to_owned(),
-                Verdict::Rejected(error) => error,
+                Verdict::Parses => hidden_name_reason(item, &argv),
+                Verdict::IncompleteReference if may_omit_required_values(item, command) => {
+                    hidden_name_reason(item, &argv)
+                }
+                Verdict::IncompleteReference => Some(
+                    "a required argument or subcommand is missing: \
+                     this line is meant to be run as written"
+                        .to_owned(),
+                ),
+                Verdict::Rejected(error) => Some(error),
             };
+            let Some(reason) = reason else { continue };
             out.push(Finding {
                 source: item.source.clone(),
                 raw: item.raw.clone(),
@@ -1712,9 +1972,13 @@ fn checker_rejects_what_users_would_hit() {
         verdict(&argv("rocm install --channel release")),
         Verdict::Rejected(_)
     ));
-    assert_eq!(verdict(&argv("rocm frobnicate")), Verdict::Freeform);
+    // An unknown word is clap's to reject: nothing routes it elsewhere first.
+    assert!(matches!(
+        verdict(&argv("rocm frobnicate")),
+        Verdict::Rejected(_)
+    ));
     let words = |text: &str| command_variants(text).remove(0);
-    assert!(!is_deliberate_natural_language(&words("rocm frobnicate")));
+    assert!(!is_quoted_request(&words("rocm frobnicate")));
     assert!(matches!(
         verdict(&argv("rocm instal sdk")),
         Verdict::Rejected(_)
@@ -1751,7 +2015,7 @@ fn checker_rejects_what_users_would_hit() {
         verdict(&argv("rocmd supervise svc --engine vllm")),
         Verdict::IncompleteReference
     );
-    assert!(is_deliberate_natural_language(&words(
+    assert!(is_quoted_request(&words(
         "rocm --yes \"start a local model\""
     )));
 }
@@ -2588,7 +2852,7 @@ fn an_options_placeholder_stands_for_no_arguments() {
 /// spells one out. A placeholder filled with a multi-word value does not make
 /// `rocm frobnicate <TEXT>` a request: `frobnicate` is a removed subcommand.
 #[test]
-fn only_advised_text_makes_a_request_deliberate() {
+fn only_advised_text_makes_a_request_quoted() {
     // A removed subcommand stays a finding whatever follows it: a filled-in
     // placeholder, or a quoted argument after the single word routing judges.
     for raw in ["rocm frobnicate <TEXT>", "rocm frobnicate \"two words\""] {
@@ -2604,6 +2868,223 @@ fn only_advised_text_makes_a_request_deliberate() {
         let found = findings(&[fixture(raw, Surface::CommandLine)]);
         assert!(found.is_empty(), "{raw}: {}", render_findings(&found));
     }
+}
+
+/// A tree with each kind of name that is not canonical and visible.
+fn tree_with_hidden_names() -> clap::Command {
+    use clap::{Arg, ArgAction, Command};
+    Command::new("tool")
+        .subcommand(
+            Command::new("model")
+                .alias("models")
+                .arg(
+                    Arg::new("engine")
+                        .long("engine")
+                        .alias("backend")
+                        .short('e')
+                        .short_alias('b')
+                        .action(ArgAction::Set),
+                )
+                .arg(
+                    Arg::new("old")
+                        .long("old")
+                        .hide(true)
+                        .action(ArgAction::SetTrue),
+                )
+                .arg(
+                    Arg::new("verbose")
+                        .long("verbose")
+                        .short('v')
+                        .action(ArgAction::SetTrue),
+                ),
+        )
+        .subcommand(
+            Command::new("debug")
+                .hide(true)
+                .subcommand(Command::new("probe")),
+        )
+        .subcommand(
+            Command::new("runtimes")
+                .arg(
+                    Arg::new("yes")
+                        .long("yes")
+                        .global(true)
+                        .alias("force")
+                        .action(ArgAction::SetTrue),
+                )
+                .subcommand(Command::new("list")),
+        )
+}
+
+fn spelled(args: &[&str]) -> Vec<String> {
+    let args: Vec<String> = args.iter().map(|word| (*word).to_owned()).collect();
+    hidden_spellings_in(tree_with_hidden_names(), "tool", &args)
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+#[test]
+fn a_hidden_name_is_found_wherever_the_tree_has_one() {
+    // Canonical, visible names are fine, however they are combined.
+    assert!(spelled(&["model", "--engine", "vllm", "-e", "x", "--verbose", "-v"]).is_empty());
+    assert!(spelled(&["runtimes", "list", "--yes"]).is_empty());
+    // A subcommand alias, and a hidden subcommand with what is under it.
+    assert_eq!(
+        spelled(&["models"]),
+        ["`tool models` is an alias of `tool model`"]
+    );
+    assert_eq!(spelled(&["debug"]), ["`tool debug` is hidden from --help"]);
+    assert_eq!(
+        spelled(&["debug", "probe"]),
+        ["`tool debug` is hidden from --help"]
+    );
+    // A long and a short flag alias, a hidden flag, and a flag of the parent
+    // typed under its subcommand.
+    assert_eq!(
+        spelled(&["model", "--backend", "vllm"]),
+        ["`--backend` is an alias of `--engine`"]
+    );
+    assert_eq!(
+        spelled(&["model", "--backend=vllm"]),
+        ["`--backend` is an alias of `--engine`"]
+    );
+    assert_eq!(
+        spelled(&["model", "-b", "vllm"]),
+        ["`-b` is an alias of `--engine`"]
+    );
+    assert_eq!(
+        spelled(&["model", "--old"]),
+        ["`--old` is hidden from --help"]
+    );
+    assert_eq!(
+        spelled(&["runtimes", "list", "--force"]),
+        ["`--force` is an alias of `--yes`"]
+    );
+    // What follows `--`, a value and an unknown word are not names to judge.
+    assert!(spelled(&["model", "--", "--old"]).is_empty());
+    assert!(spelled(&["model", "--engine", "models"]).is_empty());
+    assert!(spelled(&["frobnicate", "--no-such-flag"]).is_empty());
+}
+
+/// An advised argv for each alias and each hidden command or flag the real
+/// trees define, read from the trees so that nothing here names one.
+fn hidden_names_of_the_real_trees() -> Vec<Vec<String>> {
+    fn walk(command: &clap::Command, path: &[String], names: &mut Vec<Vec<String>>) {
+        let advised = |last: String| path.iter().cloned().chain([last]).collect::<Vec<_>>();
+        for flag in command.get_arguments() {
+            let longs = flag.get_all_aliases().into_iter().flatten();
+            let hidden = flag.get_long().filter(|_| flag.is_hide_set());
+            names.extend(longs.chain(hidden).map(|long| advised(format!("--{long}"))));
+        }
+        for sub in command.get_subcommands() {
+            names.extend(sub.get_all_aliases().map(|alias| advised(alias.to_owned())));
+            if sub.is_hide_set() {
+                names.push(advised(sub.get_name().to_owned()));
+            }
+            let mut here = path.to_vec();
+            here.push(sub.get_name().to_owned());
+            walk(sub, &here, names);
+        }
+    }
+    let mut names = Vec::new();
+    for (program, tree) in [("rocm", cli_command()), ("rocmd", rocmd::command_tree())] {
+        walk(&tree, &[program.to_owned()], &mut names);
+    }
+    names
+}
+
+/// Every alias and every hidden command or flag of the real trees is found
+/// when advised, so a new one is covered the day it is added and a removed one
+/// needs no edit.
+#[test]
+fn every_hidden_name_of_the_real_trees_is_found() {
+    let names = hidden_names_of_the_real_trees();
+    assert!(
+        !names.is_empty(),
+        "the trees have no hidden names to look for"
+    );
+    for argv in names {
+        assert!(
+            !hidden_spellings(&argv).is_empty(),
+            "{argv:?} was not found"
+        );
+    }
+}
+
+/// README, docs and the tapes may not advise a hidden spelling; the doctor
+/// skill and the release notes are exempt (see [`HIDDEN_NAMES_ALLOWED_IN`]);
+/// the help text and Rust literals are not read for it.
+#[test]
+fn only_the_documents_that_must_teach_canonical_names_are_held_to_them() {
+    let hidden = hidden_names_of_the_real_trees().remove(0);
+    let advice = |source: &str| Advice {
+        source: source.to_owned(),
+        raw: hidden.join(" "),
+        surface: Surface::InlineProse,
+    };
+    for source in [
+        "README.md:1",
+        "docs/manual-testing.md:1",
+        "docs/tapes/cli.tape:1",
+    ] {
+        let reason = hidden_name_reason(&advice(source), &hidden);
+        assert!(
+            reason.is_some_and(|reason| reason.contains("--help")),
+            "{source}"
+        );
+    }
+    for source in [
+        "skills/rocm-doctor/SKILL.md:1",
+        "skills/rocm-doctor/reference.md:1",
+        "docs/rocm-docs/release-notes.md:1",
+        "apps/rocm/src/runtimes.rs:1",
+        "`rocm --help`:1",
+    ] {
+        assert_eq!(
+            hidden_name_reason(&advice(source), &hidden),
+            None,
+            "{source}"
+        );
+    }
+}
+
+/// A document that teaches a hidden command on purpose may name it, never an
+/// alias, and an entry of [`HIDDEN_NAMES_TAUGHT_IN`] is kept only while its
+/// document still names what it lists.
+#[test]
+fn hidden_names_taught_on_purpose_still_occur() {
+    let advice = all_advice();
+    for (file, written, reason) in HIDDEN_NAMES_TAUGHT_IN {
+        assert!(!reason.is_empty());
+        let named = advice.iter().any(|item| {
+            item.source.starts_with(&format!("{file}:"))
+                && argv_variants(&item.raw).iter().any(|argv| {
+                    hidden_spellings(argv)
+                        .iter()
+                        .any(|name| name.alias_of.is_none() && name.written == *written)
+                })
+        });
+        assert!(
+            named,
+            "{file} no longer names `{written}`: remove its entry from HIDDEN_NAMES_TAUGHT_IN"
+        );
+    }
+    let alias = HiddenName {
+        written: "rocm mcp-call".to_owned(),
+        alias_of: Some("rocm tool-call".to_owned()),
+    };
+    let item = fixture("rocm mcp-call", Surface::InlineProse);
+    let in_taught_doc = Advice {
+        source: "docs/rocm-docs/agent-interfaces.md:1".to_owned(),
+        ..item
+    };
+    assert!(!is_taught_on_purpose(&in_taught_doc, &alias));
+    let hidden = HiddenName {
+        alias_of: None,
+        ..alias
+    };
+    assert!(is_taught_on_purpose(&in_taught_doc, &hidden));
 }
 
 /// A file declared only as a test module is test code throughout, whatever it

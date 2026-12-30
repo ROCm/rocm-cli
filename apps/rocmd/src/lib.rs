@@ -26,7 +26,7 @@ mod test_support;
 mod watchers;
 mod webhook;
 
-pub use cli::{parse_args, run_bin_cli, run_from_args};
+pub use cli::{command_tree, parse_args, run_bin_cli, run_from_args};
 
 /// Whether the daemon's `rocm_command` tool runs `args` without approval.
 ///
