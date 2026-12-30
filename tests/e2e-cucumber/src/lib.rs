@@ -60,6 +60,8 @@ pub mod stand_in_uname;
 pub mod stray_process;
 pub mod tasklist;
 pub mod terminal_size;
+#[cfg(unix)]
+pub mod terminal_stdin;
 pub mod tls_fixture;
 pub mod torch_alignment_outcome;
 pub mod tree_files;

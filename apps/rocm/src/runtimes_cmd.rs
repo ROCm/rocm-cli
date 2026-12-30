@@ -17,6 +17,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
+use rocm_core::confirm::ask_yes_no;
 use rocm_core::{AppPaths, ConfigLock, RocmCliConfig, require_yes_or_interactive};
 use serde::Serialize;
 
@@ -44,7 +45,7 @@ use crate::runtime_uninstall::{
     confirm_and_revalidate_runtime_uninstall, plan_runtime_uninstall, print_runtime_uninstall_plan,
 };
 use crate::therock;
-use crate::uninstall_plan::confirm_uninstall;
+use crate::uninstall_plan::proceed_question;
 use crate::{
     ROLLBACK_RECOVERY_HINT, RuntimesCommand, cli_report, record_cli_audit_event, runtime_services,
 };
@@ -208,7 +209,9 @@ pub(crate) fn runtimes(command: Option<RuntimesCommand>) -> Result<()> {
             let plan = if require_yes_or_interactive(yes, "runtimes uninstall")? {
                 plan
             } else {
-                match confirm_and_revalidate_runtime_uninstall(&paths, plan, confirm_uninstall)? {
+                match confirm_and_revalidate_runtime_uninstall(&paths, plan, || {
+                    ask_yes_no(&proceed_question("uninstall"))
+                })? {
                     RuntimeUninstallConfirmation::Cancelled => {
                         println!("runtime uninstall cancelled");
                         return Err(crate::declined());

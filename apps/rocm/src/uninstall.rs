@@ -26,13 +26,13 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use rocm_core::confirm::require_yes_or_interactive_with;
+use rocm_core::confirm::{ask_yes_no, require_yes_or_interactive_with};
 use rocm_core::recovery_hint::{advise, with_try};
 use rocm_core::{AppPaths, interactive_terminal};
 
 use crate::uninstall_plan::{
     PlanAudience, PlannedAs, UninstallOptions, UninstallPlan, UninstallPlanEntry,
-    build_uninstall_plan, confirm_uninstall, entry_path, is_rocm_install_entry_name, remove_path,
+    build_uninstall_plan, entry_path, is_rocm_install_entry_name, proceed_question, remove_path,
     render_uninstall_plan,
 };
 
@@ -178,7 +178,9 @@ pub(crate) fn uninstall(options: UninstallOptions) -> Result<()> {
             PlanAudience::for_command(interactive_terminal())
         )
     );
-    run_uninstall_plan(&plan, &options, interactive_terminal, confirm_uninstall)
+    run_uninstall_plan(&plan, &options, interactive_terminal, || {
+        ask_yes_no(&proceed_question("uninstall"))
+    })
 }
 
 /// Everything after the review is printed: refuse, preview, confirm, remove.

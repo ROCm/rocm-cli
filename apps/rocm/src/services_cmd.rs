@@ -7,13 +7,10 @@
 //! `ServicesCommand`, the clap enum `services` matches on, lives in
 //! `cli/subcommands.rs` with the other subcommand enums.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use rocm_core::AppPaths;
-use rocm_core::confirm::{
-    interactive_terminal, print_prompt, read_answer, require_yes_or_interactive_with,
-};
+use rocm_core::confirm::{ask_yes_no, interactive_terminal, require_yes_or_interactive_with};
 use rocm_core::recovery_hint::advise;
-use std::io;
 
 use crate::ServicesCommand;
 use crate::cli_audit::record_cli_audit_event;
@@ -142,7 +139,7 @@ pub(crate) fn run_approved_service_action(
         service_id,
         yes,
         interactive_terminal,
-        confirm_service_action,
+        ask_yes_no,
     )
 }
 
@@ -201,16 +198,9 @@ pub(crate) fn service_action_approved(
         _ => "Stop",
     };
     confirm(&format!(
-        "{question} local server `{service_id}` ({}, {})? [y/N]: ",
+        "{question} local server `{service_id}` ({}, {})?",
         record.engine, record.model_ref
     ))
-}
-
-fn confirm_service_action(prompt: &str) -> Result<bool> {
-    print_prompt(&mut io::stdout(), prompt)
-        .context("failed to write the local server confirmation prompt")?;
-    read_answer(&mut io::stdin().lock(), &mut io::stdout())
-        .context("failed to read the local server confirmation")
 }
 
 /// The text a completed `rocm services <action>` prints, with its audit
@@ -258,6 +248,7 @@ mod tests {
     use super::*;
     use crate::tests::test_paths;
     use rocm_core::ManagedServiceRecord;
+    use rocm_core::confirm::yes_no_prompt;
     use rocm_core::recovery_hint::try_command;
 
     /// A record for `service_id` on a port nothing listens on, so a stop that
@@ -424,8 +415,10 @@ mod tests {
             )
             .unwrap();
             assert!(approved);
+            // The question, then what `ask_yes_no` prints after every question: the
+            // bytes the user sees are the ones this command always printed.
             assert_eq!(
-                prompt,
+                yes_no_prompt(&prompt),
                 format!("{question} local server `svc-qwen` (lemonade, model-ref)? [y/N]: ")
             );
         }

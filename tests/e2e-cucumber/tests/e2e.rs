@@ -1579,6 +1579,39 @@ pub fn run_rocm_with_env_and_unset(
     envs: &[(&str, &str)],
     unset: &[&str],
 ) -> (String, String, i32) {
+    run_rocm_captured(world, args, envs, unset, std::process::Command::output)
+}
+
+/// Like [`run_rocm_with_env`], but with a terminal as the command's stdin.
+///
+/// Its stdout and stderr stay captured: the person at a shell prompt who pipes the
+/// command's output into another. `run_rocm_with_env` gives the command no
+/// terminal at all, so a command that asks "can I prompt here?" of stdin alone
+/// answers the same for both.
+#[cfg(unix)]
+pub fn run_rocm_with_terminal_stdin(
+    world: &E2eWorld,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> (String, String, i32) {
+    run_rocm_captured(
+        world,
+        args,
+        envs,
+        &[],
+        e2e_cucumber::terminal_stdin::output_with_terminal_stdin,
+    )
+}
+
+/// Builds the isolated `rocm` command for `args`, runs it with `run`, records it
+/// and returns its stdout, stderr and exit code.
+fn run_rocm_captured(
+    world: &E2eWorld,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    unset: &[&str],
+    run: impl FnOnce(&mut std::process::Command) -> std::io::Result<std::process::Output>,
+) -> (String, String, i32) {
     let binary = rocm_binary();
     let mut cmd = std::process::Command::new(&binary);
     cmd.args(args);
@@ -1589,9 +1622,7 @@ pub fn run_rocm_with_env_and_unset(
     for (key, value) in envs {
         cmd.env(key, value);
     }
-    let output = cmd
-        .output()
-        .unwrap_or_else(|e| panic!("failed to run {binary}: {e}"));
+    let output = run(&mut cmd).unwrap_or_else(|e| panic!("failed to run {binary}: {e}"));
     let rc = output.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     record_command(world.current_scenario.as_deref(), args, rc, &stdout);

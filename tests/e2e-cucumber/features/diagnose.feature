@@ -226,12 +226,13 @@ Feature: Diagnosing failures and listing fixes
     When the user asks the CLI to apply the approved fix
     Then the CLI reports the command failure on stderr with exit code 4
 
-  # diagnose-08 proves the non-interactive refusal (piped stdin, `is_terminal()`
-  # false); this proves the sibling branch on a real terminal — the CLI must
-  # print the confirmation prompt, read the typed answer, and, on anything but
-  # y/yes, decline the same way. That branch has no piped-stdin equivalent: a
-  # real TTY is required to reach it at all, so this is the one scenario in the
-  # suite driven through the pseudo-terminal harness instead of piped stdin.
+  # diagnose-08 proves the non-interactive refusal (nothing is a terminal, so
+  # `interactive_terminal()`, which needs stdin and stdout both, is false); this
+  # proves the sibling branch on a real terminal — the CLI must print the
+  # confirmation prompt, read the typed answer, and, on anything but y/yes,
+  # decline the same way. That branch has no piped-stdin equivalent: a real TTY
+  # is required to reach it at all, so this is the one scenario in the suite
+  # driven through the pseudo-terminal harness instead of piped stdin.
   # Linux-only for the same reason diagnose-08 is: the recipe under test
   # (`fix-9-igpu-dgpu`) only appends a shell rc file on Linux.
   #
@@ -2185,3 +2186,18 @@ Feature: Diagnosing failures and listing fixes
     When the user diagnoses that distribution in machine-readable form
     Then the diagnosis completes and does not refuse the inspection
     And the diagnosis reports the distribution's release as below the supported floor
+
+  # diagnose-08 has no terminal on any stream and diagnose-16 has one on all
+  # three; this is the one between them, a person at a terminal who pipes the
+  # command's output into another (`rocm fix ... | tee fix.log`). The question
+  # would go into the pipe where nobody reads it, so the fix is refused the way
+  # it is for a script, with the same exit code, and nothing is asked. It is the
+  # one prompting command that used to ask here: every other one already refused.
+  # Linux-only and @requires-bare-metal for the reasons diagnose-08 gives.
+  @id:diagnose-fix-refuses-when-its-output-is-piped @requires-os:linux @requires-bare-metal
+  Scenario: diagnose-142 - A fix run from a terminal with its output piped is refused rather than asked about
+    Given a user who has chosen a fix that would change the machine
+    When the user asks the CLI to apply it from a terminal with its output piped, without agreeing to the change
+    Then the CLI refuses and explains that it needs agreement
+    And the CLI did not ask for confirmation
+    And the file the fix would have changed is untouched

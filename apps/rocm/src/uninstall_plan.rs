@@ -23,17 +23,17 @@
 //! next, building the plan (`build_uninstall_plan`, `build_uninstall_plan_for_home`,
 //! `plan_installed_binaries`, and the installed-binary/shared-cache
 //! discovery helpers behind them), rendering it (`render_uninstall_dry_run`,
-//! `render_uninstall_plan`), the `[y/N]` confirmation prompt
-//! (`confirm_uninstall`, and `confirm_proceeding_with`, which names the action
-//! it asks about), and the filesystem removal primitive both
-//! `uninstall.rs` and `storage.rs` call to carry a plan out (`remove_path`,
+//! `render_uninstall_plan`), the question the `[y/N]` confirmation asks
+//! (`proceed_question`, which names the action it asks about), and the
+//! filesystem removal primitive both `uninstall.rs` and `storage.rs` call to
+//! carry a plan out (`remove_path`,
 //! and the entry-resolution helpers behind it). `uninstall.rs` calls into it
 //! for `PlanAudience`/`UninstallOptions`/`UninstallPlan`/`UninstallPlanEntry`/
-//! `PlannedAs`/`build_uninstall_plan`/`confirm_uninstall`/`entry_path`/
+//! `PlannedAs`/`build_uninstall_plan`/`proceed_question`/`entry_path`/
 //! `is_rocm_install_entry_name`/`measure_plan_sizes_with_spinner`/`remove_path`/
 //! `render_uninstall_plan`; `storage.rs` calls into it for
-//! `UninstallPlan`/`UninstallPlanEntry`/`confirm_proceeding_with`; `runtimes_cmd.rs`
-//! calls into it for `confirm_uninstall` (the same `[y/N]` prompt, reused for
+//! `UninstallPlan`/`UninstallPlanEntry`/`proceed_question`; `runtimes_cmd.rs`
+//! calls into it for `proceed_question` (the same question, reused for
 //! `rocm runtimes uninstall`); `chat/mcp_bridge.rs` calls into it for
 //! `render_uninstall_dry_run` (the deterministic uninstall-preview tool
 //! result, which renders for `PlanAudience::Assistant` itself and so does not
@@ -1258,21 +1258,12 @@ fn env_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-pub(crate) fn confirm_uninstall() -> Result<bool> {
-    confirm_proceeding_with("uninstall")
-}
-
-/// Ask `Proceed with <action>? [y/N]: ` on the terminal, so a command that
-/// reuses this plan names what it is about to do rather than an uninstall.
-pub(crate) fn confirm_proceeding_with(action: &str) -> Result<bool> {
-    rocm_core::confirm::print_prompt(&mut io::stdout(), &proceed_prompt(action))
-        .context("failed to write the confirmation prompt")?;
-    rocm_core::confirm::read_answer(&mut io::stdin().lock(), &mut io::stdout())
-        .context("failed to read the confirmation")
-}
-
-fn proceed_prompt(action: &str) -> String {
-    format!("Proceed with {action}? [y/N]: ")
+/// The question `Proceed with <action>?` that a command asks before it does
+/// `action`, so a command that reuses this plan names what it is about to do rather
+/// than an uninstall. Asked with `rocm_core::confirm::ask_yes_no`, which adds the
+/// `[y/N]`.
+pub(crate) fn proceed_question(action: &str) -> String {
+    format!("Proceed with {action}?")
 }
 
 fn collect_installed_binary_candidates(current_exe: &Path) -> Result<Vec<PathBuf>> {
@@ -1417,6 +1408,7 @@ pub(crate) fn remove_path(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::tests::{ScopedTestEnv, test_paths};
+    use rocm_core::confirm::yes_no_prompt;
     use serde_json::json;
 
     fn plan_with_a_binary() -> UninstallPlan {
@@ -2106,7 +2098,7 @@ mod tests {
         super::build_uninstall_plan_for_home(&paths, &sources, &options, None).unwrap()
     }
 
-    /// The prompt names the action it is asked for, and an uninstall's own text
+    /// The question names the action it is asked for, and an uninstall's own text
     /// stays what it was. This pins the wording only; `uninstall-07`, `-13`, `-14`
     /// and `-15` wait for that exact prompt on a terminal, and the scenarios in
     /// `storage.feature` that answer `remove-downloads`' and `remove-old-installs`'
@@ -2115,11 +2107,11 @@ mod tests {
     #[test]
     fn the_confirmation_prompt_names_the_action_it_asks_about() {
         assert_eq!(
-            proceed_prompt("uninstall"),
+            yes_no_prompt(&proceed_question("uninstall")),
             "Proceed with uninstall? [y/N]: "
         );
         assert_eq!(
-            proceed_prompt("removing old ROCm installs"),
+            yes_no_prompt(&proceed_question("removing old ROCm installs")),
             "Proceed with removing old ROCm installs? [y/N]: "
         );
     }
