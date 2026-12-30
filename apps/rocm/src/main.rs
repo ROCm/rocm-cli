@@ -348,12 +348,18 @@ fn run() -> Result<()> {
     // Held for the whole process lifetime: dropping it flushes and stops the
     // non-blocking file writer, so an early drop would silently truncate the
     // log. A failed/missing `AppPaths::discover()` degrades to no logging
-    // rather than a startup failure.
+    // rather than a startup failure. The logger gate reads the parsed command;
+    // the parse outcome, including a clap error, is only reported where it
+    // always was, after the freeform routing below.
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let _log_guard = logging::is_enabled_for(&raw_args)
-        .then(AppPaths::discover)
-        .and_then(Result::ok)
-        .and_then(|paths| logging::init(&paths));
+    let parsed = parse_cli();
+    let _log_guard = logging::is_enabled_for(
+        parsed.as_ref().ok().and_then(|cli| cli.command.as_ref()),
+        &raw_args,
+    )
+    .then(AppPaths::discover)
+    .and_then(Result::ok)
+    .and_then(|paths| logging::init(&paths));
 
     maybe_migrate_legacy_dashboard_config();
 
@@ -382,7 +388,7 @@ fn run() -> Result<()> {
         );
     }
 
-    dispatch(parse_cli()?)
+    dispatch(parsed.map_err(clap_exit_code)?)
 }
 
 /// Build the root `rocm` command with its top-level subcommands ordered
@@ -417,15 +423,17 @@ fn cli_command() -> clap::Command {
 /// builds from `Cli::command()` directly and therefore cannot pick up either
 /// override.
 ///
-/// Returns a [`ClapExitCode`]-carrying error instead of calling
-/// `clap::Error::exit()` directly, so `run()`'s caller can unwrap the code
-/// after `_log_guard` has dropped rather than mid-stack. This covers both
-/// places clap can fail here: `try_get_matches()` for an ordinary argv parse
-/// error (a bad flag, `--help`, a missing required argument — the common
-/// case), and `from_arg_matches()` for the derive step below it.
-fn parse_cli() -> Result<Cli> {
-    let matches = cli_command().try_get_matches().map_err(clap_exit_code)?;
-    Cli::from_arg_matches(&matches).map_err(clap_exit_code)
+/// Returns clap's error without printing it or exiting, so `run()` can decide
+/// from the parsed command whether the logger starts and still report a
+/// failure, `--help` or `--version` where it always did, through
+/// [`clap_exit_code`] so the exit code reaches the caller after `_log_guard`
+/// has dropped rather than mid-stack. clap can fail in both places here:
+/// `try_get_matches()` for an ordinary argv parse error (a bad flag, `--help`,
+/// a missing required argument — the common case), and `from_arg_matches()`
+/// for the derive step below it.
+fn parse_cli() -> Result<Cli, clap::Error> {
+    let matches = cli_command().try_get_matches()?;
+    Cli::from_arg_matches(&matches)
 }
 
 /// What every version-reporting surface (`-V`/`--version`, `rocm version`, and
@@ -1320,7 +1328,7 @@ pub(crate) mod tests {
         assert_eq!(super::exit_code_for(Err(err)), ExitCode::from(2));
     }
 
-    /// `run()`'s mistyped-subcommand branch and `parse_cli()` both route a
+    /// `run()`'s mistyped-subcommand branch and its parse-error exit both route a
     /// real `clap::Error` through the production `clap_exit_code` helper
     /// (not a hand-built `ClapExitCode`), so this calls that same helper on a
     /// real parse failure to exercise the actual
