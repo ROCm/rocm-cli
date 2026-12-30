@@ -184,6 +184,21 @@ pub struct AppState {
     pub chat_input: String,
     /// True while a chat request is in flight (drives a spinner / disables send).
     pub chat_sending: bool,
+    /// Index into [`chat`](Self::chat) of the turn the in-flight reply is being
+    /// written into, once the first piece has arrived. `None` before that and
+    /// after the request ends, so every dispatch site gets a fresh one without
+    /// clearing it.
+    ///
+    /// An INDEX rather than a bool, because the question both the delta and the
+    /// reply handler have to answer is "is this turn the one THIS stream
+    /// opened", and "the last turn happens to be an Agent turn" cannot answer
+    /// it: four reducers push an Agent turn of their own whatever the in-flight
+    /// state is (`on_slash_tool_reply`, `on_plan_ready`, `set_detect_result`,
+    /// `on_approval_result`), so one landing mid-stream would otherwise be
+    /// extended and then overwritten by someone else's reply. Read through
+    /// [`streamed_turn`](AppState::streamed_turn) — the one predicate — never
+    /// directly.
+    pub chat_stream_turn: Option<usize>,
     /// Edge flag: set by `submit_chat`, consumed once by `event_loop` to spawn
     /// the agent round-trip. Keeps `apply_action` I/O-free (it only mutates).
     pub chat_dispatch: bool,
@@ -509,6 +524,7 @@ impl AppState {
             chat: Vec::new(),
             chat_input: String::new(),
             chat_sending: false,
+            chat_stream_turn: None,
             chat_dispatch: false,
             chat_focused: false,
             chat_scroll: 0,

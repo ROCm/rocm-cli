@@ -26,6 +26,7 @@ use ratatui::backend::TestBackend;
 use rocm_dash_core::metrics::{GpuMetrics, GpuSystemInfo, Snapshot, SystemMetrics};
 use rocm_dash_core::protocol::Event;
 use rocm_dash_tui::app::{ActiveTab, AppState, ChatRole, ConnState};
+use rocm_dash_tui::llm::LlmConfig;
 use rocm_dash_tui::ui;
 
 fn synthetic_snapshot() -> Snapshot {
@@ -218,6 +219,71 @@ fn journey_mouse_capture_toggle_is_reflected_in_the_footer() {
     assert!(
         off_screen.contains("mouse off"),
         "footer should say mouse capture is off once it's released:\n{off_screen}"
+    );
+}
+
+/// Journey: the answer is readable while it is still being written.
+///
+/// This is the acceptance criterion the ticket is actually about, so it is
+/// asserted where the user meets it — on the painted screen, BEFORE the reply
+/// that finalises the turn arrives. A transcript assertion alone would stay
+/// green if the turn were built correctly but never drawn until the end.
+#[test]
+fn journey_a_reply_is_on_screen_while_it_is_still_arriving() {
+    let mut s = connected();
+    s.active_tab = ActiveTab::Chat;
+    // The transcript only paints for an accepted endpoint; a remote one keeps
+    // the in-flight panel on its generic wording rather than a liveness note.
+    s.set_chat_config(
+        Some(LlmConfig {
+            base_url: "https://gateway.example.com/v1".into(),
+            model: "m".into(),
+            model_named: true,
+            api_key: None,
+            auth_header: None,
+        }),
+        true,
+    );
+
+    s.chat_input = "what gpu do i have?".into();
+    s.submit_chat();
+    let waiting = render(&mut s, 160, 44);
+    assert!(
+        waiting.contains("waiting for the agent"),
+        "precondition: the dashboard says it is waiting before anything arrives:\n{waiting}"
+    );
+
+    // The model starts answering. Nothing has finalised the turn yet.
+    s.on_chat_delta("You have an ".into());
+    s.on_chat_delta("Instinct MI300X".into());
+
+    let mid_stream = render(&mut s, 160, 44);
+    assert!(
+        s.chat_sending,
+        "precondition: the request is still in flight, so this frame is mid-stream"
+    );
+    assert!(
+        mid_stream.contains("You have an Instinct MI300X"),
+        "the partial answer must be readable before the reply lands:\n{mid_stream}"
+    );
+    assert!(
+        !mid_stream.contains("waiting for the agent"),
+        "and the dashboard must stop claiming it is waiting:\n{mid_stream}"
+    );
+
+    // The finished reply replaces the streamed text with the annotated whole.
+    s.on_chat_reply("You have an Instinct MI300X.\n⚙ via: gpu_status".into());
+    assert!(!s.chat_sending, "in-flight flag cleared on reply");
+    assert_eq!(s.chat.len(), 2, "the streamed answer stayed one turn");
+
+    let finished = render(&mut s, 160, 44);
+    assert!(
+        finished.contains("You have an Instinct MI300X."),
+        "the finished answer is on screen:\n{finished}"
+    );
+    assert!(
+        finished.contains("via: gpu_status"),
+        "and so is the annotation only the finished reply carries:\n{finished}"
     );
 }
 

@@ -122,6 +122,13 @@ fn openai_chat_request_body_with_stream(
     if let Some(top_p) = request.top_p {
         body["top_p"] = serde_json::json!(top_p);
     }
+    // Tools only on a non-streaming request. Not an engine constraint — the
+    // dash TUI streams the same provider family WITH tools attached (see
+    // `run_agent_request` in `crates/rocm-dash-tui/src/agent/clients.rs`) — but
+    // one of this client: `parse_openai_sse_line` below reads only
+    // `delta.content` and `message.content`, so a tool call arriving as
+    // `delta.tool_calls` would be dropped and the user would see an empty
+    // answer. Sending `tools` here would invite exactly that.
     if request.rocm_tools && !stream {
         body["tools"] = serde_json::Value::Array(rocm_openai_tool_definitions());
         body["tool_choice"] = serde_json::json!("auto");

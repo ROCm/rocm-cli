@@ -2321,9 +2321,14 @@ mod tests {
         assert!(s.chat_sending);
         // Simulate event_loop: run the agent over the history, deliver the reply.
         let snapshot = s.state_snapshot();
-        let reply = crate::agent::AgentClient::complete(&agent, &s.chat, snapshot)
-            .await
-            .expect("mock reply");
+        let reply = crate::agent::AgentClient::complete(
+            &agent,
+            &s.chat,
+            snapshot,
+            crate::agent::DISCARD_DELTAS,
+        )
+        .await
+        .expect("mock reply");
         s.on_chat_reply(reply);
         assert_eq!(s.chat.last().unwrap().role, ChatRole::Agent);
         assert_eq!(s.chat.last().unwrap().content, "GPU-2: 87% util, 71°C");
@@ -2400,9 +2405,14 @@ mod tests {
         s.chat_input = "hi".into();
         apply_action(&mut s, KeyAction::ChatSubmit);
         let snapshot = s.state_snapshot();
-        let err = crate::agent::AgentClient::complete(&agent, &s.chat, snapshot)
-            .await
-            .unwrap_err();
+        let err = crate::agent::AgentClient::complete(
+            &agent,
+            &s.chat,
+            snapshot,
+            crate::agent::DISCARD_DELTAS,
+        )
+        .await
+        .unwrap_err();
         s.on_chat_error(err.to_string());
         assert_eq!(s.chat.last().unwrap().role, ChatRole::Error);
         assert!(!s.chat_sending);
