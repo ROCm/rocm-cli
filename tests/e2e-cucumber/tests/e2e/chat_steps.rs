@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Steps for the chat scenarios: a served mock model, the service listing, and chat
-//! requests through the API and the `rocm chat` CLI.
+//! Steps for the chat scenarios: the service listing and chat requests through the
+//! API and the `rocm chat` CLI.
 
 use cucumber::{given, then, when};
 use e2e_cucumber::mock_server::{
@@ -25,22 +25,9 @@ const PIPED_PROMPT_SENT: &str = "    Hello, indented and trailing-spaced ";
 
 // ── Given ──────────────────────────────────────────────────────────
 
-#[given("a model is being served")]
-async fn setup_model_server(world: &mut E2eWorld) {
-    let mock = MockServer::start("TestModel/E2E-1B").await;
-    world.endpoint = Some(mock.base_url());
-    world.model_name = Some("TestModel/E2E-1B".to_string());
-    world.mock = Some(mock);
-}
-
-#[given("the model is registered with the CLI")]
-async fn register_model_with_cli(world: &mut E2eWorld) {
-    world.register_mock_service();
-}
-
 #[given("a model is being served locally")]
 async fn setup_localhost_model(world: &mut E2eWorld) {
-    setup_model_server(world).await;
+    crate::e2e::serving_steps::setup_model_server(world).await;
 }
 
 // ── When ───────────────────────────────────────────────────────────
@@ -123,32 +110,6 @@ async fn user_pipes_oneshot_chat(world: &mut E2eWorld) {
 }
 
 // ── Then ───────────────────────────────────────────────────────────
-
-#[then("the served model is listed")]
-async fn assert_model_listed(world: &mut E2eWorld) {
-    let output = world
-        .cli_output
-        .as_ref()
-        .expect("no services query was run");
-    let model = world.model_name.as_deref().expect("no model name set");
-    assert!(
-        output.contains(model),
-        "served model {model} not found in services list:\n{output}"
-    );
-}
-
-#[then("the served model endpoint is listed")]
-async fn assert_model_endpoint_listed(world: &mut E2eWorld) {
-    let output = world
-        .cli_output
-        .as_ref()
-        .expect("no services query was run");
-    let port = world.mock.as_ref().expect("no mock server running").port();
-    assert!(
-        output.contains(&port.to_string()),
-        "served model endpoint (port {port}) not found in services list:\n{output}"
-    );
-}
 
 #[then("the chat response is successful")]
 async fn assert_chat_successful(world: &mut E2eWorld) {

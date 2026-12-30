@@ -208,9 +208,9 @@ fn model_recipe_summaries_on(
             let unavailable_reason =
                 recipe_unavailable_reason(&r, windows, configured_default_engine);
             ModelRecipeSummary {
-                // Same rule as the chat planner: a host-gated AIM first choice is
-                // not pre-selected when the recipe lists another engine.
-                preferred_engine: crate::freeform_planner::planner_recipe_engine(&r)
+                // A host-gated AIM first choice is not pre-selected when the
+                // recipe lists another engine.
+                preferred_engine: crate::serve_engine_select::recipe_leading_engine(&r)
                     .map(str::to_owned),
                 unavailable_reason,
                 id: r.canonical_model_id,

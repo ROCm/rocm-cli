@@ -124,15 +124,6 @@ reason = "Every engine crate depends on rocm-engine-protocol; the --gpu value pa
 
 [[group]]
 kind = "clone"
-name = "parse_http_endpoint"
-locations = [
-  "apps/rocm/src/providers/local_http.rs",
-  "crates/rocm-core/src/net.rs",
-]
-reason = "rocm-core exports parse_http_endpoint; apps/rocm has a declared dependency on rocm-core and keeps an identical copy in providers/local_http.rs."
-
-[[group]]
-kind = "clone"
 name = "posix_shell_quote, quote_display_arg"
 locations = [
   "crates/rocm-core/src/quoting.rs",
