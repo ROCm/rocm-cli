@@ -6,9 +6,10 @@
 //!
 //! Produces the release artifacts from one cross-platform command:
 //!
-//! * a top-level `<dist>/` directory holding `bin/rocm[.exe]`, `bin/rocmd[.exe]`,
-//!   `README.md`, `LICENSE.TXT`, `THIRD_PARTY_NOTICES.txt`, and the platform
-//!   installer (`install.sh` on Unix, `install.ps1` on Windows);
+//! * a top-level `<dist>/` directory holding `bin/<binary>[.exe]` for each
+//!   binary named by `--binary` (`rocm` and `rocmd` by default), `README.md`,
+//!   `LICENSE.TXT`, `THIRD_PARTY_NOTICES.txt`, and the platform installer
+//!   (`install.sh` on Unix, `install.ps1` on Windows);
 //! * an archive of that directory — `<dist>.tar.gz` on Unix, `<dist>.zip` on
 //!   Windows — with the bundle directory as the single top-level entry;
 //! * a `<archive>.sha256` sidecar in `sha256sum`/`Get-FileHash` syntax
@@ -46,11 +47,67 @@ const PLATFORM_INSTALLER: &str = "install.ps1";
 #[cfg(not(windows))]
 const PLATFORM_INSTALLER: &str = "install.sh";
 
+/// The binaries a bundle holds unless `--binary` names others. `verify-dist`
+/// checks a bundle for the same list, so both commands read it from here.
+pub(crate) const DEFAULT_BINARIES: [&str; 2] = ["rocm", "rocmd"];
+
+/// The artifact name `verify-dist` expects in a release asset name unless
+/// `--artifact-name` gives another: `rocm-cli-<version>-linux-amd64.tar.gz`.
+pub(crate) const DEFAULT_ARTIFACT_NAME: &str = "rocm-cli";
+
+/// Whether `name` is usable as one path component and one regex literal: ASCII
+/// letters, digits, `_`, `-` and `.`, starting with a letter or digit. Both
+/// `--binary` and `--artifact-name` become part of a file name, so a separator
+/// or `..` must not get in.
+fn is_plain_name(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && !name.contains("..")
+}
+
+/// Refuse a `--binary` list that is empty, repeats a name or holds one that is
+/// not a plain file name.
+pub(crate) fn validate_binaries(binaries: &[String]) -> Result<()> {
+    if binaries.is_empty() {
+        bail!("at least one --binary is required");
+    }
+    for (index, binary) in binaries.iter().enumerate() {
+        if !is_plain_name(binary) {
+            bail!(
+                "--binary must be a plain file name (letters, digits, `_`, `-`, `.`): {binary:?}"
+            );
+        }
+        if binaries[..index].contains(binary) {
+            bail!("--binary {binary} is given more than once");
+        }
+    }
+    Ok(())
+}
+
+/// Refuse an `--artifact-name` that is not a plain name.
+pub(crate) fn validate_artifact_name(name: &str) -> Result<()> {
+    if !is_plain_name(name) {
+        bail!("--artifact-name must be a plain name (letters, digits, `_`, `-`, `.`): {name:?}");
+    }
+    Ok(())
+}
+
 /// Package the release binaries under `dist_name` into `output_dir`.
 ///
 /// `output_dir` is resolved against the workspace root when relative.
 /// `target_triple` selects `target/<triple>/release` binaries when set.
-pub fn run(dist_name: &str, output_dir: &Path, target_triple: Option<&str>) -> Result<()> {
+/// `binaries` are the names (without `.exe`) copied into the bundle's `bin/`.
+pub fn run(
+    dist_name: &str,
+    output_dir: &Path,
+    target_triple: Option<&str>,
+    binaries: &[String],
+) -> Result<()> {
+    validate_binaries(binaries)?;
     let root = workspace_root()?;
     let output_root = if output_dir.is_absolute() {
         output_dir.to_path_buf()
@@ -59,7 +116,7 @@ pub fn run(dist_name: &str, output_dir: &Path, target_triple: Option<&str>) -> R
     };
     let bin_dir = release_binary_dir(&root, target_triple);
 
-    let plan = BundlePlan::new(&root, &output_root, &bin_dir, dist_name);
+    let plan = BundlePlan::new(&root, &output_root, &bin_dir, dist_name, binaries);
     plan.stage()?;
     let archive = plan.archive()?;
     let checksum = write_checksum(&archive)?;
@@ -80,6 +137,8 @@ struct BundlePlan {
     bin_dir: PathBuf,
     /// Distribution name — the bundle directory name and archive stem.
     dist_name: String,
+    /// The binaries copied into the bundle's `bin/`, without `.exe`.
+    binaries: Vec<String>,
     /// The bundle directory: `<output_root>/<dist_name>`.
     bundle_dir: PathBuf,
     /// The archive path: `<output_root>/<dist_name>.<ext>`.
@@ -87,7 +146,13 @@ struct BundlePlan {
 }
 
 impl BundlePlan {
-    fn new(root: &Path, output_root: &Path, bin_dir: &Path, dist_name: &str) -> Self {
+    fn new(
+        root: &Path,
+        output_root: &Path,
+        bin_dir: &Path,
+        dist_name: &str,
+        binaries: &[String],
+    ) -> Self {
         let bundle_dir = output_root.join(dist_name);
         let archive_path = output_root.join(format!("{dist_name}{}", archive_suffix()));
         Self {
@@ -95,6 +160,7 @@ impl BundlePlan {
             output_root: output_root.to_path_buf(),
             bin_dir: bin_dir.to_path_buf(),
             dist_name: dist_name.to_string(),
+            binaries: binaries.to_vec(),
             bundle_dir,
             archive_path,
         }
@@ -125,9 +191,11 @@ impl BundlePlan {
         fs::create_dir_all(&bundle_bin)
             .with_context(|| format!("failed to create {}", bundle_bin.display()))?;
 
-        for binary in ["rocm", "rocmd"] {
+        for binary in &self.binaries {
             let file = binary_name(binary);
-            copy_required(&self.bin_dir.join(&file), &bundle_bin.join(&file))?;
+            let staged = bundle_bin.join(&file);
+            copy_required(&self.bin_dir.join(&file), &staged)?;
+            ensure_executable(&staged)?;
         }
         for file in SHARED_TOP_LEVEL_FILES {
             copy_required(&self.root.join(file), &self.bundle_dir.join(file))?;
@@ -167,6 +235,30 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
         .unwrap_or_default();
     name.push(suffix);
     path.with_file_name(name)
+}
+
+/// Give a staged binary execute bits when it has none, and leave its other bits
+/// alone, so a binary that came through a workflow artifact (which keeps no execute
+/// bit) is bundled as executable as one straight from cargo, which already is.
+/// `verify-dist` refuses a Linux bundle whose binary is not executable. A Windows
+/// file has no such bit.
+fn ensure_executable(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = fs::metadata(path)
+            .with_context(|| format!("failed to read the mode of {}", path.display()))?
+            .permissions()
+            .mode();
+        if mode & 0o111 == 0 {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o111))
+                .with_context(|| format!("failed to make {} executable", path.display()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 /// Copy `source` to `destination`, failing with a clear message if the source
@@ -441,12 +533,13 @@ pub(crate) fn build_signed_test_bundle(
     scratch: &Path,
     output_root: &Path,
     dist_name: &str,
+    binaries: &[String],
     private_pem: &str,
 ) -> PathBuf {
     let root = scratch.join("ws");
     let bin_dir = root.join("target/release");
     fs::create_dir_all(&bin_dir).expect("bin dir");
-    for binary in ["rocm", "rocmd"] {
+    for binary in binaries {
         let path = bin_dir.join(binary_name(binary));
         fs::write(&path, format!("{binary}-bytes")).expect("write binary");
         mark_executable(&path);
@@ -458,7 +551,7 @@ pub(crate) fn build_signed_test_bundle(
     fs::write(&installer, "installer-content").expect("write installer");
     mark_executable(&installer);
 
-    let plan = BundlePlan::new(&root, output_root, &bin_dir, dist_name);
+    let plan = BundlePlan::new(&root, output_root, &bin_dir, dist_name, binaries);
     plan.stage().expect("stage");
     let archive = plan.archive().expect("archive");
     write_checksum(&archive).expect("checksum");
@@ -468,17 +561,34 @@ pub(crate) fn build_signed_test_bundle(
     archive
 }
 
-/// A Linux-shaped bundle (`bin/rocm`, `bin/rocmd`, the shared files and `install.sh`,
-/// the executables marked) archived by [`targz_bundle`], the function that writes the
+/// The default binary list as the owned strings the commands take.
+#[cfg(test)]
+pub(crate) fn default_binaries() -> Vec<String> {
+    DEFAULT_BINARIES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect()
+}
+
+/// A Linux-shaped bundle (`bin/<binary>` for each of `binaries`, the shared files and
+/// `install.sh`, the executables marked) archived by [`targz_bundle`], the function that writes the
 /// `.tar.gz` of a Linux release, on whatever host the test runs. [`BundlePlan`] picks
 /// the archive format by host, so on Windows it would write a zip; this is the seam
 /// that lets a test judge the tar headers there too. On Windows `mark_executable` does
 /// nothing, so the archive has no execute bits.
 #[cfg(test)]
-pub(crate) fn tar_bundle_from_package_code(output_root: &Path, dist_name: &str) -> PathBuf {
+pub(crate) fn tar_bundle_from_package_code(
+    output_root: &Path,
+    dist_name: &str,
+    binaries: &[String],
+) -> PathBuf {
     let bundle = output_root.join(dist_name);
-    for relative in ["bin/rocm", "bin/rocmd", "install.sh"] {
-        let path = bundle.join(relative);
+    let files = binaries
+        .iter()
+        .map(|binary| format!("bin/{binary}"))
+        .chain(["install.sh".to_owned()]);
+    for relative in files {
+        let path = bundle.join(&relative);
         fs::create_dir_all(path.parent().expect("parent")).expect("bundle dir");
         fs::write(&path, format!("{relative}-bytes")).expect("write file");
         mark_executable(&path);
@@ -630,7 +740,7 @@ mod tests {
         let root = dir.path().join("ws");
         let bin_dir = root.join("target/release");
         fs::create_dir_all(&bin_dir).expect("bin dir");
-        for name in ["rocm", "rocmd"] {
+        for name in DEFAULT_BINARIES {
             fs::write(bin_dir.join(name), format!("{name}-bytes")).expect("write binary");
         }
         for name in [
@@ -644,7 +754,7 @@ mod tests {
 
         let output_root = dir.path().join("out");
         let dist = "rocm-cli-round-trip-amd64";
-        let plan = BundlePlan::new(&root, &output_root, &bin_dir, dist);
+        let plan = BundlePlan::new(&root, &output_root, &bin_dir, dist, &default_binaries());
         plan.stage().expect("stage");
         // Staged layout matches the shipped bundle.
         assert!(output_root.join(dist).join("bin/rocm").is_file());
@@ -672,6 +782,103 @@ mod tests {
         let signature_bytes = fs::read(&signature).expect("read signature");
         verify_rsa_pkcs1_sha256_signature(&public_pem, &payload, &signature_bytes, "archive")
             .expect("signature verifies");
+    }
+
+    /// The bundle holds the binaries named, and only those: a `rocm` that sits in
+    /// the binary directory is left out of a `rocm-dash` bundle, and a named binary
+    /// that is not there stops the packaging.
+    #[test]
+    fn stage_copies_the_named_binaries_and_only_those() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("ws");
+        let bin_dir = root.join("target/release");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        for name in ["rocm", "rocm-dash"] {
+            fs::write(bin_dir.join(binary_name(name)), format!("{name}-bytes"))
+                .expect("write binary");
+        }
+        for name in SHARED_TOP_LEVEL_FILES.iter().chain(&[PLATFORM_INSTALLER]) {
+            fs::write(root.join(name), format!("{name}-content")).expect("write top-level");
+        }
+        let output_root = dir.path().join("out");
+
+        let dash = vec!["rocm-dash".to_owned()];
+        let plan = BundlePlan::new(&root, &output_root, &bin_dir, "rocm-dash-test", &dash);
+        plan.stage().expect("stage");
+        let bundle_bin = output_root.join("rocm-dash-test/bin");
+        assert!(bundle_bin.join(binary_name("rocm-dash")).is_file());
+        assert!(!bundle_bin.join(binary_name("rocm")).exists());
+
+        let missing = vec!["rocm-dash".to_owned(), "rocmd".to_owned()];
+        let plan = BundlePlan::new(&root, &output_root, &bin_dir, "rocm-dash-test", &missing);
+        let error = plan.stage().expect_err("rocmd is not built");
+        assert!(
+            format!("{error:#}").contains("required file not found"),
+            "{error:#}"
+        );
+    }
+
+    /// A binary that arrives without execute bits, as one downloaded from a workflow
+    /// artifact does, is bundled executable; one that already has any is not touched.
+    #[cfg(unix)]
+    #[test]
+    fn stage_gives_a_binary_without_execute_bits_its_execute_bits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("ws");
+        let bin_dir = root.join("target/release");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        for (name, mode) in [("rocm", 0o644), ("rocmd", 0o700)] {
+            let path = bin_dir.join(name);
+            fs::write(&path, format!("{name}-bytes")).expect("write binary");
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("chmod");
+        }
+        for name in SHARED_TOP_LEVEL_FILES.iter().chain(&[PLATFORM_INSTALLER]) {
+            fs::write(root.join(name), format!("{name}-content")).expect("write top-level");
+        }
+        let output_root = dir.path().join("out");
+        let plan = BundlePlan::new(&root, &output_root, &bin_dir, "d", &default_binaries());
+        plan.stage().expect("stage");
+
+        let mode = |name: &str| {
+            fs::metadata(output_root.join("d/bin").join(name))
+                .expect("staged binary")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode("rocm"), 0o755);
+        assert_eq!(mode("rocmd"), 0o700);
+    }
+
+    #[test]
+    fn the_binary_list_must_be_plain_file_names_without_repeats() {
+        let list = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>()
+        };
+        validate_binaries(&list(&["rocm", "rocmd"])).expect("the default list");
+        validate_binaries(&list(&["rocm-dash", "a_b.c"])).expect("other plain names");
+        for bad in [
+            list(&[]),
+            list(&[""]),
+            list(&["../rocm"]),
+            list(&["bin/rocm"]),
+            list(&["rocm\\rocmd"]),
+            list(&["rocm.exe", ".."]),
+            list(&["-rocm"]),
+            list(&["rocm", "rocm"]),
+        ] {
+            assert!(validate_binaries(&bad).is_err(), "{bad:?}");
+        }
+        validate_artifact_name("rocm-cli").expect("the default name");
+        validate_artifact_name("rocm-dash").expect("another plain name");
+        for bad in ["", "a/b", "..", "a b", "-x"] {
+            assert!(validate_artifact_name(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

@@ -251,6 +251,11 @@ pub(crate) enum Command {
         /// `target/<triple>/release` binaries instead of `target/release`.
         #[arg(long)]
         target: Option<String>,
+        /// A binary to put in the bundle's `bin/`, without `.exe`. Repeat for
+        /// several; `rocm` and `rocmd` when none is given. `verify-dist --binary`
+        /// checks a bundle for the same list.
+        #[arg(long = "binary", value_name = "NAME", default_values = package::DEFAULT_BINARIES)]
+        binaries: Vec<String>,
     },
     /// Build the release `rocm` binary and run the cucumber-rs E2E suite.
     ///
@@ -518,7 +523,8 @@ fn run() -> Result<()> {
             dist_name,
             output_dir,
             target,
-        } => package::run(&dist_name, &output_dir, target.as_deref())?,
+            binaries,
+        } => package::run(&dist_name, &output_dir, target.as_deref(), &binaries)?,
         Command::E2e { args } => e2e::run(&args)?,
         Command::E2ePrewarm {
             channel,
@@ -768,6 +774,35 @@ mod tests {
         assert!(
             Cli::try_parse_from(["xtask", "bump-pins"]).is_err(),
             "a mode is required"
+        );
+    }
+
+    /// `package` bundles `rocm` and `rocmd` unless told otherwise, which is what every
+    /// caller that predates `--binary` relies on, and takes the list repeated.
+    #[test]
+    fn package_bundles_rocm_and_rocmd_unless_binaries_are_named() {
+        let binaries = |args: &[&str]| {
+            let Command::Package { binaries, .. } = Cli::try_parse_from(args)
+                .expect("the arguments parse")
+                .command
+            else {
+                panic!("expected package");
+            };
+            binaries
+        };
+        assert_eq!(
+            binaries(&["xtask", "package", "rocm-cli-pr-linux-amd64"]),
+            ["rocm", "rocmd"]
+        );
+        assert_eq!(
+            binaries(&[
+                "xtask",
+                "package",
+                "rocm-dash-v1-linux-amd64",
+                "--binary",
+                "rocm-dash",
+            ]),
+            ["rocm-dash"]
         );
     }
 
