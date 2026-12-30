@@ -13,6 +13,11 @@
 //! and to an error the caller only relays by [`advise_on_untrusted_issuer`],
 //! so the advice always follows the same decision the caller relied on.
 //!
+//! A `uv` step run with its output on the terminal, which keeps `uv`'s progress
+//! display, leaves the CLI no text to classify. It gets
+//! [`with_conditional_uv_certificate_guidance`], worded as applying only if the
+//! output already shown reports an untrusted certificate.
+//!
 //! Only `UnknownIssuer` qualifies. An expired certificate or one issued for
 //! another name is not cleared by trusting an extra root, so advising
 //! `SSL_CERT_FILE` for those would be wrong.
@@ -48,20 +53,25 @@ const fn guidance_opening(client: CertificateClient) -> &'static str {
     }
 }
 
-/// Whether `text` already contains the guidance of either client, so a caller
-/// that relays a failure text does not append a second copy.
+/// The opening words of [`conditional_uv_certificate_guidance`], which
+/// [`carries_untrusted_certificate_guidance`] also looks for.
+const CONDITIONAL_UV_OPENING: &str =
+    "If uv's output above reports an untrusted certificate (UnknownIssuer),";
+
+/// Whether `text` already contains the guidance of either client, or the
+/// conditional hint for `uv`, so a caller that relays a failure text does not
+/// append a second copy.
 pub fn carries_untrusted_certificate_guidance(text: &str) -> bool {
     [CertificateClient::Uv, CertificateClient::RocmCli]
         .into_iter()
         .any(|client| text.contains(guidance_opening(client)))
+        || text.contains(CONDITIONAL_UV_OPENING)
 }
 
-/// Instructions for trusting the organization's root certificate, for `client`.
-///
-/// `windows` selects PowerShell syntax over `export`; it is a parameter so
-/// both forms are testable on any platform.
-pub fn untrusted_certificate_guidance(client: CertificateClient, windows: bool) -> String {
-    let (bundle_line, system_store_line) = if windows {
+/// The platform's spelling of the two settings the `uv` advice names: a CA
+/// bundle file, and `uv` trusting the operating system's store.
+const fn uv_setting_examples(windows: bool) -> (&'static str, &'static str) {
+    if windows {
         (
             r#"  $env:SSL_CERT_FILE = "C:\path\to\bundle.pem""#,
             r#"  $env:UV_SYSTEM_CERTS = "true""#,
@@ -71,26 +81,47 @@ pub fn untrusted_certificate_guidance(client: CertificateClient, windows: bool) 
             "  export SSL_CERT_FILE=/path/to/bundle.pem",
             "  export UV_SYSTEM_CERTS=true",
         )
-    };
+    }
+}
+
+/// The part of the `uv` advice that names the two settings, the same wherever
+/// the advice is shown.
+const fn uv_settings_lines(
+    bundle_line: &'static str,
+    system_store_line: &'static str,
+) -> [&'static str; 7] {
+    [
+        "SSL_CERT_FILE names a PEM file with your system's CA bundle plus your organization's root",
+        "certificate; it replaces the certificates uv trusts:",
+        bundle_line,
+        "",
+        "UV_SYSTEM_CERTS makes uv trust the operating system's certificate store, where that root is",
+        "usually installed (uv older than 0.11: UV_NATIVE_TLS=true):",
+        system_store_line,
+    ]
+}
+
+/// Instructions for trusting the organization's root certificate, for `client`.
+///
+/// `windows` selects PowerShell syntax over `export`; it is a parameter so
+/// both forms are testable on any platform.
+pub fn untrusted_certificate_guidance(client: CertificateClient, windows: bool) -> String {
+    let (bundle_line, system_store_line) = uv_setting_examples(windows);
     let opening = guidance_opening(client);
     let first_line = match client {
         CertificateClient::Uv => format!("{opening} A proxy or security product on your"),
         CertificateClient::RocmCli => format!("{opening} A proxy or security"),
     };
-    let lines = match client {
-        CertificateClient::Uv => vec![
+    let lines: Vec<&str> = match client {
+        CertificateClient::Uv => [
             first_line.as_str(),
             "network is probably re-signing HTTPS traffic with its own root certificate. Run the command again",
             "with one of these set.",
             "",
-            "SSL_CERT_FILE names a PEM file with your system's CA bundle plus your organization's root",
-            "certificate; it replaces the certificates uv trusts:",
-            bundle_line,
-            "",
-            "UV_SYSTEM_CERTS makes uv trust the operating system's certificate store, where that root is",
-            "usually installed (uv older than 0.11: UV_NATIVE_TLS=true):",
-            system_store_line,
-        ],
+        ]
+        .into_iter()
+        .chain(uv_settings_lines(bundle_line, system_store_line))
+        .collect(),
         CertificateClient::RocmCli => vec![
             first_line.as_str(),
             "product on your network is probably re-signing HTTPS traffic with its own root certificate.",
@@ -102,6 +133,36 @@ pub fn untrusted_certificate_guidance(client: CertificateClient, windows: bool) 
         ],
     };
     lines.join("\n")
+}
+
+/// Advice for a `uv` step whose output went straight to the terminal.
+///
+/// The CLI never saw that output, so it cannot tell whether `uv` failed on an
+/// untrusted certificate. The advice applies only if `uv`'s own output, already
+/// on screen, reports one, and says so. Keeping `uv`'s output on the terminal is
+/// what keeps its progress display.
+pub fn conditional_uv_certificate_guidance(windows: bool) -> String {
+    let (bundle_line, system_store_line) = uv_setting_examples(windows);
+    let first_line = format!("{CONDITIONAL_UV_OPENING} a proxy or security");
+    [
+        first_line.as_str(),
+        "product on your network is probably re-signing HTTPS traffic with its own root certificate.",
+        "Run the command again with one of these set.",
+        "",
+    ]
+    .into_iter()
+    .chain(uv_settings_lines(bundle_line, system_store_line))
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+/// `message` followed by a blank line and [`conditional_uv_certificate_guidance`],
+/// for a failed `uv` step whose output the CLI did not capture.
+pub fn with_conditional_uv_certificate_guidance(message: String) -> String {
+    format!(
+        "{message}\n\n{}",
+        conditional_uv_certificate_guidance(cfg!(windows))
+    )
 }
 
 /// `message` followed by a blank line and the guidance, when `text` reports an
@@ -294,6 +355,58 @@ mod tests {
         assert!(!carries_untrusted_certificate_guidance(
             "tls connection init failed: invalid peer certificate: UnknownIssuer"
         ));
+    }
+
+    #[test]
+    fn the_conditional_hint_is_short_names_both_settings_and_claims_nothing() {
+        for windows in [false, true] {
+            let hint = conditional_uv_certificate_guidance(windows);
+            assert!(
+                hint.starts_with("If "),
+                "windows={windows}: a hint written for output the CLI never read must open as a condition: {hint}"
+            );
+            for line in hint.lines() {
+                assert!(
+                    line.chars().count() <= 100,
+                    "windows={windows}: a hint line is over 100 characters: {line}"
+                );
+                assert!(
+                    !line.contains(" #"),
+                    "windows={windows}: a hint line has a trailing comment"
+                );
+            }
+            assert!(hint.contains("SSL_CERT_FILE"), "windows={windows}");
+            assert!(hint.contains("UV_SYSTEM_CERTS"), "windows={windows}");
+            assert!(hint.contains("UV_NATIVE_TLS=true"), "windows={windows}");
+            assert_eq!(hint.contains("export "), !windows, "windows={windows}");
+            assert!(
+                !reports_untrusted_certificate(&hint),
+                "windows={windows}: a message carrying the hint must not read as a certificate failure itself"
+            );
+        }
+    }
+
+    #[test]
+    fn the_conditional_hint_names_the_same_settings_as_the_certain_advice() {
+        for windows in [false, true] {
+            let certain = untrusted_certificate_guidance(CertificateClient::Uv, windows);
+            let hint = conditional_uv_certificate_guidance(windows);
+            let settings = |text: &str| {
+                text.lines()
+                    .skip_while(|line| !line.starts_with("SSL_CERT_FILE names"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            assert_eq!(settings(&certain), settings(&hint), "windows={windows}");
+            assert!(!settings(&hint).is_empty(), "windows={windows}");
+        }
+    }
+
+    #[test]
+    fn a_message_with_the_conditional_hint_is_not_given_more_guidance() {
+        let hinted = with_conditional_uv_certificate_guidance("install step failed".to_owned());
+        assert!(hinted.starts_with("install step failed\n\nIf uv's output above"));
+        assert!(carries_untrusted_certificate_guidance(&hinted));
     }
 
     #[test]

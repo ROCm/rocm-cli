@@ -19,9 +19,10 @@ use super::source::SourceLayout;
 use super::venv_python_path;
 use anyhow::{Context, Result, bail};
 use rocm_core::{
-    AppPaths, ManagedToolConfig, RocmCliConfig, ensure_uv_binary, managed_tools_dir,
-    normalize_runtime_path_for_host, runtime_is_windows, runtime_os_name, runtime_path_list_split,
-    unix_time_millis, uv_command_env, uv_venv_args,
+    AppPaths, CertificateClient, ManagedToolConfig, RocmCliConfig, ensure_uv_binary,
+    managed_tools_dir, normalize_runtime_path_for_host, runtime_is_windows, runtime_os_name,
+    runtime_path_list_split, unix_time_millis, uv_command_env, uv_venv_args,
+    with_conditional_uv_certificate_guidance, with_untrusted_certificate_guidance,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -511,8 +512,9 @@ fn ensure_managed_python(
     }
 
     progress_line(format!("Installing Python {version} via uv..."));
+    let suppressed = progress_output_suppressed();
     let install_stdio = || {
-        if progress_output_suppressed() {
+        if suppressed {
             Stdio::piped()
         } else {
             Stdio::inherit()
@@ -534,10 +536,21 @@ fn ensure_managed_python(
         let status = install_output.status;
         let stderr = String::from_utf8_lossy(&install_output.stderr);
         let stderr = stderr.trim();
-        if stderr.is_empty() {
-            bail!("uv python install {version} failed with {status}");
+        let message = if stderr.is_empty() {
+            format!("uv python install {version} failed with {status}")
+        } else {
+            format!("uv python install {version} failed with {status}: {stderr}")
+        };
+        // With progress suppressed `uv`'s stderr was piped and is in hand, so the
+        // advice follows what it said. Otherwise it went to the terminal, where it
+        // keeps its progress bars, and the CLI never read it.
+        if suppressed {
+            bail!(
+                "{}",
+                with_untrusted_certificate_guidance(message, stderr, CertificateClient::Uv)
+            );
         }
-        bail!("uv python install {version} failed with {status}: {stderr}");
+        bail!("{}", with_conditional_uv_certificate_guidance(message));
     }
 
     progress_line(format!("Finding Python {version}..."));
@@ -2823,6 +2836,90 @@ exit 1
         );
         write_fake_executable(&uv, script)?;
         Ok(())
+    }
+
+    /// A stand-in `uv` that prints `stderr_line` to stderr and fails
+    /// `python install`, planted where `plant_fake_uv` plants its own. Every other
+    /// command succeeds: `ensure_uv_binary` runs the planted binary to judge it
+    /// usable, and one that fails that is replaced by a download.
+    #[cfg(unix)]
+    fn plant_failing_fake_uv(paths: &AppPaths, stderr_line: &str) -> Result<()> {
+        use rocm_core::fake_executable::write_fake_executable;
+        let dir = managed_tools_dir(&paths.data_dir)
+            .join("uv")
+            .join(rocm_core::DEFAULT_UV_VERSION);
+        fs::create_dir_all(&dir)?;
+        write_fake_executable(
+            &dir.join(rocm_core::uv_binary_name()),
+            format!(
+                "#!/bin/sh\nif [ \"$1 $2\" = \"python install\" ]; then echo '{stderr_line}' >&2; exit 1; fi\nexit 0\n"
+            ),
+        )?;
+        Ok(())
+    }
+
+    /// The failure text of the managed Python install, from a stand-in `uv` that
+    /// fails with `stderr_line`, with `uv`'s stderr piped (`suppressed`, which
+    /// `rocm update` sets) or on the terminal.
+    #[cfg(unix)]
+    fn managed_python_install_failure(name: &str, stderr_line: &str, suppressed: bool) -> String {
+        let (root, paths) = test_paths(name);
+        plant_failing_fake_uv(&paths, stderr_line).unwrap();
+        let requirement = python_requirement(SourceLayout::Canonical);
+        let _quiet = suppressed.then(super::super::process::SuppressProgressOutput::new);
+        // `PythonLauncher` is not `Debug`, so `expect_err` is unavailable.
+        let Err(error) =
+            ensure_managed_python(&paths, requirement, managed_python_version(requirement))
+        else {
+            panic!("a uv that fails every command must fail the install");
+        };
+        fs::remove_dir_all(root).ok();
+        format!("{error:#}")
+    }
+
+    /// Whether the managed Python install's failure ends with advice for an
+    /// untrusted certificate follows whether the CLI could read what `uv` said.
+    /// Piped, it did: a certificate failure gets the advice as fact and any other
+    /// failure none. On the terminal, where `uv` keeps its progress bars, it did
+    /// not, so the advice is the conditional hint. Reverting either branch fails
+    /// the half that uses it. That the settings named clear the failure is shown
+    /// by `runtime_setup.feature`'s
+    /// `runtime-install-sdk-untrusted-certificate-names-the-fix`.
+    #[cfg(unix)]
+    #[test]
+    fn the_managed_python_failure_advice_follows_whether_uv_was_read() {
+        if current_platform_wheel_tags().is_err() {
+            return;
+        }
+        let _guard = PROCESS_ENV_TEST_LOCK.lock().unwrap();
+        let certificate = "Caused by: invalid peer certificate: UnknownIssuer";
+
+        let piped = managed_python_install_failure("python-advice-piped-cert", certificate, true);
+        assert!(piped.contains(certificate), "{piped}");
+        assert!(
+            piped.ends_with(&rocm_core::untrusted_certificate_guidance(
+                CertificateClient::Uv,
+                cfg!(windows)
+            )),
+            "{piped}"
+        );
+
+        let other =
+            managed_python_install_failure("python-advice-piped-other", "No space left", true);
+        assert!(other.ends_with(": No space left"), "{other}");
+        assert!(!other.contains("SSL_CERT_FILE"), "{other}");
+
+        let terminal = managed_python_install_failure("python-advice-terminal", certificate, false);
+        assert!(
+            terminal.ends_with(&rocm_core::conditional_uv_certificate_guidance(cfg!(
+                windows
+            ))),
+            "{terminal}"
+        );
+        assert!(
+            !terminal.contains("could not verify a server's certificate"),
+            "output the CLI never read must not be reported as a certificate failure: {terminal}"
+        );
     }
 
     /// A config.json `load` rejects, holding settings that must survive.
