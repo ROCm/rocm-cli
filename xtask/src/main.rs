@@ -368,12 +368,14 @@ pub(crate) enum Command {
         /// `cargo xtask e2e-report` (reused as-is, not regenerated).
         #[arg(long)]
         e2e_report: PathBuf,
-        /// The calling workflow's own nightly Linux build job result
-        /// (`needs.nightly.result`).
+        /// The calling workflow's nightly Linux result: the first
+        /// non-success of its build job (`needs.nightly.result`), signing job
+        /// and staging job.
         #[arg(long)]
         nightly_result: String,
-        /// The calling workflow's own nightly Windows build job result
-        /// (`needs.windows-nightly.result`).
+        /// The calling workflow's nightly Windows result: the first
+        /// non-success of its build job (`needs.windows-nightly.result`) and
+        /// signing job.
         #[arg(long)]
         windows_result: String,
         /// The calling workflow's `e2e-report-nightly` job result (`needs.e2e-report-nightly.result`).

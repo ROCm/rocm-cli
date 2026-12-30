@@ -53,11 +53,13 @@ env:
   ROCM_CLI_MODEL_RECIPE_INDEX_PUBLIC_KEY_PATH: ${{ vars.ROCM_CLI_MODEL_RECIPE_INDEX_PUBLIC_KEY_PATH }}
 
 jobs:
+  # Building and signing are separate jobs. The signing key is only reachable
+  # from `sign-release-linux` and `sign-release-windows`, which run in the
+  # `release-signing` environment and do nothing but package and sign; the build
+  # jobs hand them the binaries as workflow artifacts and never see the key.
+  # `draft-release` then publishes the signed assets and never sees the key.
   release:
-    # Creates, uploads and deletes releases; the workflow default is read-only.
-    permissions:
-      contents: write
-    name: Build Linux release assets
+    name: Build Linux release binaries
     runs-on: ubuntu-24.04 # one LTS: the assets are built in the manylinux container, not on the image
     outputs:
       version: ${{ steps.version.outputs.value }}
@@ -71,8 +73,8 @@ jobs:
 
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
-          # No rust-cache restore/save: this job holds publishing credentials,
-          # so it builds from a clean tree rather than a restorable cache.
+          # No rust-cache restore/save: the shipped binaries come from a clean
+          # tree rather than a restorable cache.
           cache: false
 
       - name: Verify pinned keys match the signing key
@@ -182,84 +184,21 @@ jobs:
           fi
           echo "release binary reports: ${OUTPUT}"
 
-      - name: Package release bundle
-        env:
-          ROCM_CLI_SIGNING_PRIVATE_KEY_PEM: ${{ secrets.ROCM_CLI_SIGNING_PRIVATE_KEY_PEM }}
-          ROCM_CLI_REQUIRE_SIGNATURE: "1"
-          STEPS_VERSION_OUTPUTS_VALUE: ${{ steps.version.outputs.value }}
-        run: |
-          VERSION="${STEPS_VERSION_OUTPUTS_VALUE}"
-          DIST="rocm-cli-${VERSION}-linux-amd64"
+      # Handed to `sign-release-linux`, which packages and signs them. Only the
+      # two binaries the bundle ships travel; nothing here sees the signing key.
+      - name: Upload the Linux binaries for signing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux-binaries
+          path: |
+            target/release/rocm
+            target/release/rocmd
+          if-no-files-found: error
+          retention-days: 1
 
-          chmod +x install.sh
-          cargo xtask package "${DIST}"
-
-          cp "dist/${DIST}.tar.gz" dist/rocm-cli-linux-amd64.tar.gz
-          (cd dist && sha256sum rocm-cli-linux-amd64.tar.gz > rocm-cli-linux-amd64.tar.gz.sha256)
-          if [ -f "dist/${DIST}.tar.gz.sig" ]; then
-            cp "dist/${DIST}.tar.gz.sig" dist/rocm-cli-linux-amd64.tar.gz.sig
-          else
-            echo "release signature was not produced" >&2
-            exit 1
-          fi
-          cargo xtask verify-dist \
-            --dist dist \
-            --require-signatures \
-            --require-rocm-asset-names \
-            --require-exact-assets \
-            --asset "${DIST}.tar.gz" \
-            --asset rocm-cli-linux-amd64.tar.gz
-
-      - name: Create or update release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          STEPS_VERSION_OUTPUTS_VALUE: ${{ steps.version.outputs.value }}
-        run: |
-          VERSION="${STEPS_VERSION_OUTPUTS_VALUE}"
-          NOTES="$(cat <<EOF
-          Install the latest stable release on Linux x86_64:
-
-          \`\`\`bash
-          curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | sh
-          \`\`\`
-
-          Install the latest stable release on Windows x86_64 from PowerShell:
-
-          \`\`\`powershell
-          \$script = "\$env:TEMP\install-rocm-cli.ps1"; irm https://raw.githubusercontent.com/${{ github.repository }}/main/install.ps1 -OutFile \$script; powershell -ExecutionPolicy Bypass -File \$script
-          \`\`\`
-
-          Install a specific tagged release:
-
-          \`\`\`bash
-          curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | sh -s -- ${VERSION}
-          \`\`\`
-          EOF
-          )"
-          if gh release view "${VERSION}" >/dev/null 2>&1; then
-            EXISTING_BODY="$(gh release view "${VERSION}" --json body -q .body)"
-            if [[ "${EXISTING_BODY}" != *"Install the latest stable release on Linux x86_64"* ]]; then
-              if [ -n "${EXISTING_BODY}" ]; then
-                COMBINED_NOTES="${EXISTING_BODY}"$'\n\n'"${NOTES}"
-                gh release edit "${VERSION}" --notes "${COMBINED_NOTES}"
-              else
-                gh release edit "${VERSION}" --notes "${NOTES}"
-              fi
-            fi
-            gh release upload "${VERSION}" dist/*.tar.gz dist/*.tar.gz.sha256 dist/*.sig --clobber
-            exit 0
-          fi
-          gh release create "${VERSION}" \
-            --draft \
-            --title "rocm-cli ${VERSION}" \
-            --notes "${NOTES}" \
-            dist/*.tar.gz dist/*.tar.gz.sha256 dist/*.sig
-
-      # The wheel steps run after the release upload, so the release asset set
-      # is settled before anything lands under dist/wheels. The wheel is built
-      # from the exact target/release binaries that were just packaged and
-      # signed: nothing is rebuilt, so its payload is byte-identical to the
-      # copy inside the signed archive.
+      # The wheel is built from the exact target/release binaries that
+      # `sign-release-linux` packages and signs: nothing is rebuilt, so its
+      # payload is byte-identical to the copy inside the signed archive.
       - name: Build Python wheel
         id: wheel
         # The wheel channel is dormant (see publish-pypi), so a wheel problem
@@ -378,10 +317,7 @@ jobs:
         run: echo "::warning title=Python wheel not staged::the Linux wheel was not built, did not pass its checks or was not uploaded; see the Python wheel steps above. The release itself is not affected and publish-pypi stays skipped."
 
   windows-release:
-    # Creates, uploads and deletes releases; the workflow default is read-only.
-    permissions:
-      contents: write
-    name: Build and upload Windows release
+    name: Build Windows release binaries
     runs-on: windows-latest
     needs: release
     outputs:
@@ -424,48 +360,18 @@ jobs:
           }
           Write-Host "release binary reports: $output"
 
-      - name: Package Windows bundle
-        shell: pwsh
-        env:
-          ROCM_CLI_SIGNING_PRIVATE_KEY_PEM: ${{ secrets.ROCM_CLI_SIGNING_PRIVATE_KEY_PEM }}
-          ROCM_CLI_REQUIRE_SIGNATURE: "1"
-          NEEDS_RELEASE_OUTPUTS_VERSION: ${{ needs.release.outputs.version }}
-        run: |
-          $version = "$env:NEEDS_RELEASE_OUTPUTS_VERSION"
-          $dist = "rocm-cli-$version-windows-amd64"
-          cargo xtask package $dist
-          Copy-Item "dist\$dist.zip" "dist\rocm-cli-windows-amd64.zip"
-          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath "dist\rocm-cli-windows-amd64.zip").Hash.ToLowerInvariant()
-          Set-Content -LiteralPath "dist\rocm-cli-windows-amd64.zip.sha256" -Value "$hash  rocm-cli-windows-amd64.zip" -Encoding ascii
-          if (Test-Path "dist\$dist.zip.sig") {
-            Copy-Item "dist\$dist.zip.sig" "dist\rocm-cli-windows-amd64.zip.sig"
-          } else {
-            throw "release signature was not produced"
-          }
-          cargo xtask verify-dist `
-            --dist dist `
-            --require-signatures `
-            --require-rocm-asset-names `
-            --require-exact-assets `
-            --asset "$dist.zip" `
-            --asset rocm-cli-windows-amd64.zip
+      # Handed to `sign-release-windows`, which packages and signs them.
+      - name: Upload the Windows binaries for signing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows-binaries
+          path: |
+            target/release/rocm.exe
+            target/release/rocmd.exe
+          if-no-files-found: error
+          retention-days: 1
 
-      - name: Upload Windows release assets
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          NEEDS_RELEASE_OUTPUTS_VERSION: ${{ needs.release.outputs.version }}
-        run: |
-          $version = "$env:NEEDS_RELEASE_OUTPUTS_VERSION"
-          # `dist\*` plus -Include, never -Recurse: with -Recurse this glob also
-          # matches the wheel checksum sidecars under dist\wheels, which are not
-          # release assets. Without a path wildcard, -Include silently matches
-          # nothing at all.
-          $assets = Get-ChildItem dist\* -File -Include *.zip,*.sha256,*.sig | ForEach-Object { $_.FullName }
-          gh release upload $version @assets --clobber
-
-      # The wheel steps run after the release upload, for the reason the Linux
-      # job gives. See its "Build Python wheel" step.
+      # See the Linux job's "Build Python wheel" step.
       - name: Build Python wheel
         id: wheel
         continue-on-error: true # see "Build Python wheel" in the Linux job
@@ -573,6 +479,215 @@ jobs:
         shell: pwsh
         run: Write-Host "::warning title=Python wheel not staged::the Windows wheel was not built, did not pass its checks or was not uploaded; see the Python wheel steps above. The release itself is not affected and publish-pypi stays skipped."
 
+  sign-release-linux:
+    name: Sign Linux release bundle
+    runs-on: ubuntu-24.04 # one LTS: packaging and signing only
+    timeout-minutes: 30
+    needs: release
+    # The only job that reads ROCM_CLI_SIGNING_PRIVATE_KEY_PEM on Linux. The
+    # environment's deployment rules decide which tags and branches may sign a
+    # release.
+    environment: release-signing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          # No rust-cache restore/save: this job holds the signing key, so it
+          # builds from a clean tree rather than a restorable cache.
+          cache: false
+
+      - name: Download the Linux binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-linux-binaries
+          path: target/release
+
+      # The packaging tool is built here from the checkout, in a step that does
+      # not reference the key: nothing the build job produced is executed
+      # while the key is in the environment. Artifacts do not keep the
+      # executable bit.
+      - name: Build the packaging tool
+        run: |
+          chmod +x target/release/rocm target/release/rocmd
+          cargo build --release -p xtask
+
+      - name: Package release bundle
+        env:
+          ROCM_CLI_SIGNING_PRIVATE_KEY_PEM: ${{ secrets.ROCM_CLI_SIGNING_PRIVATE_KEY_PEM }}
+          ROCM_CLI_REQUIRE_SIGNATURE: "1"
+          NEEDS_RELEASE_OUTPUTS_VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          VERSION="${NEEDS_RELEASE_OUTPUTS_VERSION}"
+          DIST="rocm-cli-${VERSION}-linux-amd64"
+
+          chmod +x install.sh
+          cargo xtask package "${DIST}"
+
+          cp "dist/${DIST}.tar.gz" dist/rocm-cli-linux-amd64.tar.gz
+          (cd dist && sha256sum rocm-cli-linux-amd64.tar.gz > rocm-cli-linux-amd64.tar.gz.sha256)
+          if [ -f "dist/${DIST}.tar.gz.sig" ]; then
+            cp "dist/${DIST}.tar.gz.sig" dist/rocm-cli-linux-amd64.tar.gz.sig
+          else
+            echo "release signature was not produced" >&2
+            exit 1
+          fi
+          cargo xtask verify-dist \
+            --dist dist \
+            --require-signatures \
+            --require-rocm-asset-names \
+            --require-exact-assets \
+            --asset "${DIST}.tar.gz" \
+            --asset rocm-cli-linux-amd64.tar.gz
+
+      - name: Upload the signed Linux assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux-dist
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+            dist/*.sig
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-release-windows:
+    name: Sign Windows release bundle
+    runs-on: windows-latest
+    timeout-minutes: 30
+    needs:
+      - release
+      - windows-release
+    # The only job that reads ROCM_CLI_SIGNING_PRIVATE_KEY_PEM on Windows. See
+    # sign-release-linux.
+    environment: release-signing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          # See sign-release-linux: no restorable cache in the job that holds
+          # the signing key.
+          cache: false
+
+      - name: Download the Windows binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-windows-binaries
+          path: target/release
+
+      # See the Linux job's "Build the packaging tool" step.
+      - name: Build the packaging tool
+        shell: pwsh
+        run: cargo build --release -p xtask
+
+      - name: Package Windows bundle
+        shell: pwsh
+        env:
+          ROCM_CLI_SIGNING_PRIVATE_KEY_PEM: ${{ secrets.ROCM_CLI_SIGNING_PRIVATE_KEY_PEM }}
+          ROCM_CLI_REQUIRE_SIGNATURE: "1"
+          NEEDS_RELEASE_OUTPUTS_VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          $version = "$env:NEEDS_RELEASE_OUTPUTS_VERSION"
+          $dist = "rocm-cli-$version-windows-amd64"
+          cargo xtask package $dist
+          Copy-Item "dist\$dist.zip" "dist\rocm-cli-windows-amd64.zip"
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath "dist\rocm-cli-windows-amd64.zip").Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "dist\rocm-cli-windows-amd64.zip.sha256" -Value "$hash  rocm-cli-windows-amd64.zip" -Encoding ascii
+          if (Test-Path "dist\$dist.zip.sig") {
+            Copy-Item "dist\$dist.zip.sig" "dist\rocm-cli-windows-amd64.zip.sig"
+          } else {
+            throw "release signature was not produced"
+          }
+          cargo xtask verify-dist `
+            --dist dist `
+            --require-signatures `
+            --require-rocm-asset-names `
+            --require-exact-assets `
+            --asset "$dist.zip" `
+            --asset rocm-cli-windows-amd64.zip
+
+      - name: Upload the signed Windows assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows-dist
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+            dist/*.sig
+          if-no-files-found: error
+          retention-days: 1
+
+  # Creates or updates the draft release with both platforms' signed assets,
+  # once both are signed. It holds `contents: write` and never the signing key.
+  draft-release:
+    # Creates, uploads and deletes releases; the workflow default is read-only.
+    permissions:
+      contents: write
+    name: Draft release
+    runs-on: ubuntu-24.04 # one LTS: drafting only
+    needs:
+      - release
+      - sign-release-linux
+      - sign-release-windows
+    steps:
+      - name: Download the signed assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*-dist
+          merge-multiple: true
+          path: dist
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NEEDS_RELEASE_OUTPUTS_VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          VERSION="${NEEDS_RELEASE_OUTPUTS_VERSION}"
+          NOTES="$(cat <<EOF
+          Install the latest stable release on Linux x86_64:
+
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | sh
+          \`\`\`
+
+          Install the latest stable release on Windows x86_64 from PowerShell:
+
+          \`\`\`powershell
+          \$script = "\$env:TEMP\install-rocm-cli.ps1"; irm https://raw.githubusercontent.com/${{ github.repository }}/main/install.ps1 -OutFile \$script; powershell -ExecutionPolicy Bypass -File \$script
+          \`\`\`
+
+          Install a specific tagged release:
+
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | sh -s -- ${VERSION}
+          \`\`\`
+          EOF
+          )"
+          if gh release view "${VERSION}" >/dev/null 2>&1; then
+            EXISTING_BODY="$(gh release view "${VERSION}" --json body -q .body)"
+            if [[ "${EXISTING_BODY}" != *"Install the latest stable release on Linux x86_64"* ]]; then
+              if [ -n "${EXISTING_BODY}" ]; then
+                COMBINED_NOTES="${EXISTING_BODY}"$'\n\n'"${NOTES}"
+                gh release edit "${VERSION}" --notes "${COMBINED_NOTES}"
+              else
+                gh release edit "${VERSION}" --notes "${NOTES}"
+              fi
+            fi
+            gh release upload "${VERSION}" dist/*.tar.gz dist/*.zip dist/*.sha256 dist/*.sig --clobber
+            exit 0
+          fi
+          gh release create "${VERSION}" \
+            --draft \
+            --title "rocm-cli ${VERSION}" \
+            --notes "${NOTES}" \
+            dist/*.tar.gz dist/*.zip dist/*.sha256 dist/*.sig
+
   publish-release:
     # Creates, uploads and deletes releases; the workflow default is read-only.
     permissions:
@@ -582,6 +697,7 @@ jobs:
     needs:
       - release
       - windows-release
+      - draft-release
     steps:
       - name: Publish draft release
         env:

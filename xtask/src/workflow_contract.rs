@@ -887,8 +887,9 @@ trigger-a-workflow#triggering-a-workflow-from-a-workflow"
 
     #[test]
     fn shipped_release_builds_pin_the_vendored_aws_lc_opt_out() {
-        // The Linux and the Windows bundle build of each workflow.
-        for (workflow, expected_steps) in [("release.yml", 2), ("nightly.yml", 2), ("ci.yml", 2)] {
+        // The Linux and the Windows bundle build of each workflow. release.yml
+        // and nightly.yml add the packaging-tool build of their two signing jobs.
+        for (workflow, expected_steps) in [("release.yml", 4), ("nightly.yml", 4), ("ci.yml", 2)] {
             let violations =
                 aws_lc_opt_out_violations(workflow, &read_workflow(workflow), expected_steps);
             assert!(violations.is_empty(), "{}", violations.join("\n\n"));
@@ -1156,6 +1157,238 @@ jobs:
                 (10, "os: [ubuntu-24.04, ubuntu-latest]".to_owned()),
             ]
         );
+    }
+
+    /// The one place each workflow may read the release signing private key: its
+    /// signing jobs, in this protected environment. `nightly.yml` signs the
+    /// unattended nightly, `release.yml` the releases.
+    const SIGNING_KEY_ENVIRONMENTS: [(&str, &str); 2] = [
+        (".github/workflows/nightly.yml", "nightly-signing"),
+        (".github/workflows/release.yml", "release-signing"),
+    ];
+
+    /// What the key-holding jobs of one file get wrong, as messages.
+    ///
+    /// `files` are `(path, text)` pairs of every workflow and local action. A
+    /// file may name the signing key only within jobs that run in the
+    /// environment listed for it (in practice the `env:` of a signing step; the
+    /// scan checks the job, not the key's position inside it), and those jobs
+    /// must have no other duties: no build of the shipped binaries, no release
+    /// write access, no `gh release`.
+    /// Nothing may pass secrets on wholesale: `secrets: inherit` and
+    /// `toJSON(secrets)` hand the key to a job that never names it.
+    fn signing_key_violations(files: &[(String, String)]) -> Vec<String> {
+        const KEY: &str = "secrets.ROCM_CLI_SIGNING_PRIVATE_KEY";
+        let code = |text: &str| -> Vec<String> {
+            without_comments(text)
+                .lines()
+                .map(|line| strip_comment(line).to_owned())
+                .collect()
+        };
+        let mut violations = Vec::new();
+        for (path, text) in files {
+            let lines = code(text);
+            for line in &lines {
+                let squashed = line.replace(' ', "").to_ascii_lowercase();
+                if squashed.contains("secrets:inherit") || squashed.contains("tojson(secrets)") {
+                    violations.push(format!(
+                        "{path}: `{}` hands every secret, the signing key included, to a job \
+                         that never names it",
+                        line.trim()
+                    ));
+                }
+            }
+            let total = lines.iter().filter(|line| line.contains(KEY)).count();
+            if total == 0 {
+                continue;
+            }
+            let Some((_, environment)) = SIGNING_KEY_ENVIRONMENTS
+                .iter()
+                .find(|(file, _)| path == file)
+            else {
+                violations.push(format!(
+                    "{path} reads the signing key, which only the signing jobs of nightly.yml \
+                     and release.yml may"
+                ));
+                continue;
+            };
+            let mut in_jobs = 0;
+            for job in job_ids(text) {
+                let block = job_block(text, &job);
+                let block_lines = code(block);
+                let refs = block_lines.iter().filter(|line| line.contains(KEY)).count();
+                if refs == 0 {
+                    continue;
+                }
+                in_jobs += refs;
+                let declared = block_lines
+                    .iter()
+                    .find(|line| indent_of(line) == 4 && line.trim().starts_with("environment:"))
+                    .map(|line| line.trim().trim_start_matches("environment:").trim());
+                if declared != Some(environment) {
+                    violations.push(format!(
+                        "{path}: job `{job}` reads the signing key, so it must declare \
+                         `environment: {environment}` (found {declared:?}); the environment's \
+                         deployment rules are what keep the key off other branches"
+                    ));
+                }
+                for (needle, why) in [
+                    (
+                        "contents: write",
+                        "release write access belongs to a job that never holds the key",
+                    ),
+                    (
+                        "gh release",
+                        "creating or editing releases belongs to a job that never holds the key",
+                    ),
+                    (
+                        "-p rocm",
+                        "building the shipped binaries belongs to a job that never holds the key",
+                    ),
+                ] {
+                    if block_lines.iter().any(|line| line.contains(needle)) {
+                        violations.push(format!(
+                            "{path}: job `{job}` holds the signing key and also contains \
+                             `{needle}`: {why}"
+                        ));
+                    }
+                }
+            }
+            if in_jobs != total {
+                violations.push(format!(
+                    "{path} names the signing key outside any job ({} of {total} references), \
+                     which every job would inherit",
+                    total - in_jobs
+                ));
+            }
+        }
+        violations
+    }
+
+    /// The release signing key is read only by jobs that run in a protected
+    /// environment and do nothing else (ROCMAI-2019).
+    ///
+    /// A repository secret is readable by every job of every workflow that
+    /// names it, on any branch a workflow runs from. An environment secret is
+    /// readable only by a job that declares the environment, and only on the
+    /// branches and tags the environment allows. The nightly signs on a daily
+    /// schedule with nobody watching, so the environment's branch rule is what
+    /// stops a branch from signing; the signing jobs hold nothing else of value
+    /// so a compromised build or publish job cannot reach the key.
+    #[test]
+    fn the_signing_key_is_only_read_by_environment_bound_signing_jobs() {
+        let files = all_workflows_and_actions();
+        let violations = signing_key_violations(&files);
+        assert!(violations.is_empty(), "{}", violations.join("\n"));
+        // The scan must see the jobs, or an empty list proves nothing.
+        for (path, _) in SIGNING_KEY_ENVIRONMENTS {
+            let text = &files
+                .iter()
+                .find(|(name, _)| name == path)
+                .unwrap_or_else(|| panic!("{path} is among the scanned files"))
+                .1;
+            assert!(
+                text.lines()
+                    .any(|line| line.contains("secrets.ROCM_CLI_SIGNING_PRIVATE_KEY_PEM")),
+                "{path} no longer signs anything with the key; update this test with it"
+            );
+        }
+    }
+
+    /// A failed signing job must stop the release being drafted or published.
+    /// `release.yml` has no always-run readiness job to fold results, so this
+    /// rests on the default `success()` gate of `needs:`: each link below
+    /// needs the one before it, and none overrides the gate with a job-level
+    /// `if:` (`always()`, `!cancelled()`), which would let a failed signing
+    /// job through (ROCMAI-2019).
+    #[test]
+    fn a_failed_release_signing_job_stops_the_draft_and_the_publish() {
+        let release = read_workflow("release.yml");
+        let needs_of = |job: &str| job_needs(job_block(&release, job));
+        assert_eq!(needs_of("sign-release-linux"), ["release"]);
+        assert_eq!(
+            needs_of("sign-release-windows"),
+            ["release", "windows-release"]
+        );
+        let draft = needs_of("draft-release");
+        for signer in ["sign-release-linux", "sign-release-windows"] {
+            assert!(
+                draft.iter().any(|need| need == signer),
+                "draft-release must need {signer}: {draft:?}"
+            );
+        }
+        assert!(
+            needs_of("publish-release")
+                .iter()
+                .any(|need| need == "draft-release"),
+            "publish-release must need draft-release"
+        );
+        for job in [
+            "sign-release-linux",
+            "sign-release-windows",
+            "draft-release",
+            "publish-release",
+        ] {
+            assert!(
+                !job_block(&release, job)
+                    .lines()
+                    .any(|line| indent_of(line) == 4 && line.trim_start().starts_with("if:")),
+                "{job} must keep the default success() gate on its needs, so a failed signing \
+                 job stops it"
+            );
+        }
+    }
+
+    #[test]
+    fn signing_key_check_flags_each_way_the_key_can_leak() {
+        let file = |text: &str| vec![(".github/workflows/nightly.yml".to_owned(), text.to_owned())];
+        let ok = "\
+jobs:
+  build:
+    runs-on: x
+    steps:
+      - run: cargo build --release -p rocm
+  sign:
+    environment: nightly-signing
+    steps:
+      - env:
+          ROCM_CLI_SIGNING_PRIVATE_KEY_PEM: ${{ secrets.ROCM_CLI_SIGNING_PRIVATE_KEY_PEM }}
+        run: cargo xtask package x # secrets.ROCM_CLI_SIGNING_PRIVATE_KEY_PEM
+";
+        assert!(signing_key_violations(&file(ok)).is_empty());
+
+        let no_environment = ok.replace("    environment: nightly-signing\n", "");
+        assert_eq!(signing_key_violations(&file(&no_environment)).len(), 1);
+
+        let wrong_environment = ok.replace("nightly-signing", "release-signing");
+        assert_eq!(signing_key_violations(&file(&wrong_environment)).len(), 1);
+
+        let builds = ok.replace("cargo xtask package x", "cargo build --release -p rocm");
+        assert_eq!(signing_key_violations(&file(&builds)).len(), 1);
+
+        let writes = ok.replace(
+            "    environment:",
+            "    permissions:\n      contents: write\n    environment:",
+        );
+        assert_eq!(signing_key_violations(&file(&writes)).len(), 1);
+
+        let second_reader = format!(
+            "{ok}  other:\n    steps:\n      - env:\n          K: ${{{{ secrets.ROCM_CLI_SIGNING_PRIVATE_KEY_PEM }}}}\n"
+        );
+        assert_eq!(signing_key_violations(&file(&second_reader)).len(), 1);
+
+        let workflow_level =
+            format!("env:\n  K: ${{{{ secrets.ROCM_CLI_SIGNING_PRIVATE_KEY_PEM }}}}\n{ok}");
+        assert_eq!(signing_key_violations(&file(&workflow_level)).len(), 1);
+
+        let inherit =
+            format!("{ok}  reuse:\n    uses: ./.github/workflows/x.yml\n    secrets: inherit\n");
+        assert_eq!(signing_key_violations(&file(&inherit)).len(), 1);
+
+        let other_file = vec![(".github/workflows/ci.yml".to_owned(), ok.to_owned())];
+        assert_eq!(signing_key_violations(&other_file).len(), 1);
+        let action = vec![(".github/actions/a/action.yml".to_owned(), ok.to_owned())];
+        assert_eq!(signing_key_violations(&action).len(), 1);
     }
 
     /// The `ci.yml` jobs that run on both Ubuntu LTS images, with the name each
@@ -2979,7 +3212,7 @@ jobs:
         );
         assert_eq!(
             job_needs(job_block(&nightly, "publish-nightly")),
-            ["nightly", "windows-nightly"]
+            ["nightly", "windows-nightly", "stage-nightly"]
         );
     }
 
@@ -7479,7 +7712,13 @@ exit "$rc"
         // The `needs.<job>.result` expressions below read an empty string for a
         // job that is not listed here, which every night would read as a failed
         // build.
-        for build in ["nightly", "windows-nightly"] {
+        for build in [
+            "nightly",
+            "windows-nightly",
+            "sign-nightly-linux",
+            "sign-nightly-windows",
+            "stage-nightly",
+        ] {
             assert!(
                 needs.contains(&build.to_string()),
                 "release-readiness-nightly must list `{build}` in needs, or its result \
@@ -7504,17 +7743,163 @@ exit "$rc"
             "release-readiness-nightly's xtask invocation must pass e2e-report-nightly's result \
              as --e2e-report-job-result"
         );
+        // Building and signing are separate jobs, so each platform's gate reads
+        // the results of the build job and of the signing job that follows it
+        // (and, for Linux, of the job that stages both platforms' assets). The
+        // inputs below are what the step folds into `--nightly-result` and
+        // `--windows-result`; a failed signing job must fail the gate too.
+        for (var, job_id) in [
+            ("NIGHTLY_RESULT", "nightly"),
+            ("SIGN_LINUX_RESULT", "sign-nightly-linux"),
+            ("STAGE_RESULT", "stage-nightly"),
+            ("WINDOWS_RESULT", "windows-nightly"),
+            ("SIGN_WINDOWS_RESULT", "sign-nightly-windows"),
+        ] {
+            let line = format!("{var}: ${{{{ needs.{job_id}.result }}}}");
+            assert!(
+                job.contains(&line),
+                "release-readiness-nightly must read `{job_id}`'s result as `{line}`, \
+                 not a hard-coded value -- otherwise a failed job never fails the gate: {job}"
+            );
+        }
         assert!(
-            job.contains("--nightly-result \"${{ needs.nightly.result }}\""),
-            "release-readiness-nightly must read --nightly-result from needs.nightly.result, \
-             not a hard-coded value -- otherwise a failed Linux nightly build never fails the \
-             gate: {job}"
+            job.contains("--nightly-result \"$nightly_result\"")
+                && job.contains(
+                    "nightly_result=\"$(first_failure \"$NIGHTLY_RESULT\" \"$SIGN_LINUX_RESULT\" \
+                     \"$STAGE_RESULT\")\""
+                ),
+            "release-readiness-nightly must derive --nightly-result from the Linux build, \
+             signing and staging results: {job}"
         );
         assert!(
-            job.contains("--windows-result \"${{ needs.windows-nightly.result }}\""),
-            "release-readiness-nightly must read --windows-result from \
-             needs.windows-nightly.result, not needs.nightly.result (the Linux build's own \
-             result) -- otherwise a failed Windows nightly build never fails the gate"
+            job.contains("--windows-result \"$windows_result\"")
+                && job.contains(
+                    "windows_result=\"$(first_failure \"$WINDOWS_RESULT\" \"$SIGN_WINDOWS_RESULT\")\""
+                ),
+            "release-readiness-nightly must derive --windows-result from the Windows build and \
+             signing results, not the Linux build's -- otherwise a failed Windows nightly \
+             never fails the gate: {job}"
+        );
+    }
+
+    /// Run the readiness step's own `first_failure` shell function and the two
+    /// assignments that call it, with the given results, and return
+    /// `(nightly_result, windows_result)`.
+    ///
+    /// The script is cut out of the workflow, so the test runs the shell the
+    /// workflow runs rather than a copy of it.
+    #[cfg(unix)]
+    fn run_readiness_result_folding(
+        job: &str,
+        build: &str,
+        sign_linux: &str,
+        stage: &str,
+        windows: &str,
+        sign_windows: &str,
+    ) -> (String, String) {
+        let lines: Vec<&str> = job.lines().collect();
+        let start = lines
+            .iter()
+            .position(|l| l.trim() == "first_failure() {")
+            .expect("the readiness step defines `first_failure`");
+        let indent = lines[start].len() - lines[start].trim_start().len();
+        let end = lines[start..]
+            .iter()
+            .position(|l| l.trim() == "}" && l.len() - l.trim_start().len() == indent)
+            .expect("`first_failure` ends with a closing brace")
+            + start;
+        let mut script = lines[start..=end].join("\n");
+        for prefix in ["nightly_result=", "windows_result="] {
+            let call = lines
+                .iter()
+                .find(|l| l.trim_start().starts_with(prefix))
+                .unwrap_or_else(|| panic!("the readiness step assigns `{prefix}`"));
+            script.push('\n');
+            script.push_str(call.trim());
+        }
+        script.push_str("\necho \"$nightly_result $windows_result\"\n");
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .env("NIGHTLY_RESULT", build)
+            .env("SIGN_LINUX_RESULT", sign_linux)
+            .env("STAGE_RESULT", stage)
+            .env("WINDOWS_RESULT", windows)
+            .env("SIGN_WINDOWS_RESULT", sign_windows)
+            .output()
+            .expect("running the readiness result folding");
+        assert!(
+            out.status.success(),
+            "the folding script failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let (nightly, windows) = text
+            .trim()
+            .split_once(' ')
+            .unwrap_or_else(|| panic!("two results on one line, got `{text}`"));
+        (nightly.to_string(), windows.to_string())
+    }
+
+    /// A signing failure must fail the readiness gate. The staging job that
+    /// follows a failed signing job is skipped by GitHub's default `success()`
+    /// condition, so the gate has to read the signing job's own result: this
+    /// runs the step's folding with each combination of results a platform can
+    /// end in and pins what `--nightly-result` / `--windows-result` receive.
+    #[test]
+    #[cfg(unix)]
+    fn release_readiness_nightly_folds_build_signing_and_staging_results() {
+        let nightly = read_workflow("nightly.yml");
+        let job = job_block(&nightly, "release-readiness-nightly");
+        let fold = |build, sign_linux, stage, windows, sign_windows| {
+            run_readiness_result_folding(job, build, sign_linux, stage, windows, sign_windows)
+        };
+        let s = |a: &str, b: &str| (a.to_string(), b.to_string());
+
+        assert_eq!(
+            fold("success", "success", "success", "success", "success"),
+            s("success", "success"),
+            "every job succeeded"
+        );
+        assert_eq!(
+            fold("success", "failure", "skipped", "success", "success"),
+            s("failure", "success"),
+            "a failed Linux signing job is reported even though staging is skipped behind it"
+        );
+        assert_eq!(
+            fold("success", "success", "success", "success", "failure"),
+            s("success", "failure"),
+            "a failed Windows signing job fails the Windows gate and not the Linux one"
+        );
+        assert_eq!(
+            fold("success", "success", "failure", "success", "success"),
+            s("failure", "success"),
+            "a failed staging job fails the Linux gate"
+        );
+        assert_eq!(
+            fold("failure", "skipped", "skipped", "failure", "skipped"),
+            s("failure", "failure"),
+            "a failed build is reported although its signing and staging jobs were skipped"
+        );
+        assert_eq!(
+            fold("success", "cancelled", "skipped", "success", "cancelled"),
+            s("cancelled", "cancelled"),
+            "a cancelled signing job is reported as cancelled"
+        );
+        assert_eq!(
+            fold("success", "success", "success", "cancelled", "skipped"),
+            s("success", "cancelled"),
+            "a cancelled Windows build is reported as cancelled"
+        );
+        assert_eq!(
+            fold("skipped", "skipped", "skipped", "skipped", "skipped"),
+            s("skipped", "skipped"),
+            "when nothing ran the gate reports the build job's own result"
+        );
+        assert_eq!(
+            fold("success", "failure", "failure", "success", "success"),
+            s("failure", "success"),
+            "the first failing result is the one reported"
         );
     }
 

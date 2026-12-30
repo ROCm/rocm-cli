@@ -31,6 +31,17 @@ fails if no signing key is configured or the `.sig` is not produced. They then
 run the dist verifier, `cargo xtask verify-dist --require-signatures`, before
 anything is uploaded, so neither workflow publishes an unsigned bundle archive.
 
+In CI the private key is a secret of two GitHub environments, not of the
+repository: `nightly-signing` (deployment branch `main`, no required reviewers,
+because the nightly runs unattended) and `release-signing` (release tags and the
+branches a release is dispatched from). Only the signing jobs read it
+(`sign-nightly-linux`, `sign-nightly-windows`, `sign-release-linux` and
+`sign-release-windows`), each declaring its environment and doing nothing but
+packaging, signing and verifying the binaries the build jobs hand over as
+workflow artifacts. The jobs that build, stage and publish never see it, and a
+contract test in [workflow_contract.rs](../xtask/src/workflow_contract.rs) fails
+if the key appears anywhere else.
+
 `--require-signatures` requires signatures that *verify*, not merely exist, and
 it never falls back to checking that a `.sig` file is present: a sidecar made
 with the wrong key, truncated or corrupted would pass that check. A run that

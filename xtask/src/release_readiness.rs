@@ -140,10 +140,12 @@ fn assemble_facts(
     // `skipped` is a legitimate outcome on a no-op night (e.g.
     // windows-nightly's own skip flag), not a failure to gate on.
     if !matches!(nightly_result, "success" | "skipped") {
-        failing_gates.push(format!("nightly build ({nightly_result})"));
+        failing_gates.push(format!(
+            "nightly build, signing or staging ({nightly_result})"
+        ));
     }
     if !matches!(windows_result, "success" | "skipped") {
-        failing_gates.push(format!("windows build ({windows_result})"));
+        failing_gates.push(format!("windows build or signing ({windows_result})"));
     }
     match e2e_fail_total {
         None => failing_gates.push("E2E (report unreadable)".to_string()),
@@ -560,7 +562,7 @@ pub(crate) fn render_table(facts: &Facts) -> String {
     out.push_str("| Area | Evidence | Status |\n|---|---|:--:|\n");
     let _ = writeln!(
         out,
-        "| Build (Linux + Windows nightly) | nightly / windows-nightly jobs | {} |",
+        "| Build (Linux + Windows nightly) | nightly and windows-nightly build, signing and staging jobs | {} |",
         if facts.failing_gates.iter().any(|g| g.contains("build")) {
             "❌"
         } else if facts.build_skipped {
@@ -1129,7 +1131,10 @@ mod tests {
             "success",
         );
         assert_eq!(facts.verdict, Verdict::NoGo);
-        assert_eq!(facts.failing_gates, vec!["windows build (failure)"]);
+        assert_eq!(
+            facts.failing_gates,
+            vec!["windows build or signing (failure)"]
+        );
     }
 
     #[test]
@@ -1176,7 +1181,10 @@ mod tests {
             "success",
         );
         assert_eq!(facts.verdict, Verdict::NoGo);
-        assert_eq!(facts.failing_gates, vec!["nightly build (failure)"]);
+        assert_eq!(
+            facts.failing_gates,
+            vec!["nightly build, signing or staging (failure)"]
+        );
     }
 
     #[test]
@@ -1299,7 +1307,7 @@ mod tests {
         let table = render_table(&facts);
         assert!(
             table.contains(
-                "| Build (Linux + Windows nightly) | nightly / windows-nightly jobs | ❌ |"
+                "| Build (Linux + Windows nightly) | nightly and windows-nightly build, signing and staging jobs | ❌ |"
             )
         );
     }
@@ -1317,7 +1325,7 @@ mod tests {
         );
         let table = render_table(&facts);
         assert!(table.contains(
-            "| Build (Linux + Windows nightly) | nightly / windows-nightly jobs | not run |"
+            "| Build (Linux + Windows nightly) | nightly and windows-nightly build, signing and staging jobs | not run |"
         ));
     }
 
@@ -1339,6 +1347,27 @@ mod tests {
         assert!(table.contains("| E2E | 0 failure(s) across all platforms | ❌ |"));
         assert!(table.contains("Failing gates:"));
         assert!(table.contains("- E2E (lane report check: cancelled)"));
+    }
+
+    #[test]
+    fn render_table_names_signing_and_staging_when_a_folded_result_fails() {
+        // The workflow folds each platform's build, signing and (Linux)
+        // staging results into the two `--*-result` values, so a failed
+        // signing or staging job arrives here as a plain `failure`. The page
+        // must not send the reader to "the build" alone.
+        let facts = assemble_facts(
+            "v1.0.0",
+            CommitBuckets::default(),
+            vec![],
+            Some(0),
+            "failure",
+            "failure",
+            "success",
+        );
+        let table = render_table(&facts);
+        assert!(table.contains("build, signing and staging jobs | ❌ |"));
+        assert!(table.contains("- nightly build, signing or staging (failure)"));
+        assert!(table.contains("- windows build or signing (failure)"));
     }
 
     #[test]
@@ -1561,7 +1590,10 @@ mod tests {
             "success",
         );
         assert_eq!(facts.verdict, Verdict::NoGo);
-        assert_eq!(facts.failing_gates, vec!["nightly build (cancelled)"]);
+        assert_eq!(
+            facts.failing_gates,
+            vec!["nightly build, signing or staging (cancelled)"]
+        );
     }
 
     #[test]
@@ -1576,7 +1608,10 @@ mod tests {
             "success",
         );
         assert_eq!(facts.verdict, Verdict::NoGo);
-        assert_eq!(facts.failing_gates, vec!["nightly build (timed_out)"]);
+        assert_eq!(
+            facts.failing_gates,
+            vec!["nightly build, signing or staging (timed_out)"]
+        );
     }
 
     #[test]
@@ -1591,7 +1626,10 @@ mod tests {
             "success",
         );
         assert_eq!(facts.verdict, Verdict::NoGo);
-        assert_eq!(facts.failing_gates, vec!["windows build (cancelled)"]);
+        assert_eq!(
+            facts.failing_gates,
+            vec!["windows build or signing (cancelled)"]
+        );
     }
 
     #[test]
@@ -1606,6 +1644,9 @@ mod tests {
             "success",
         );
         assert_eq!(facts.verdict, Verdict::NoGo);
-        assert_eq!(facts.failing_gates, vec!["windows build (timed_out)"]);
+        assert_eq!(
+            facts.failing_gates,
+            vec!["windows build or signing (timed_out)"]
+        );
     }
 }
