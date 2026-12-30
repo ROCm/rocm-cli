@@ -926,7 +926,7 @@ rocm logs --search error timeout")]
     ///     mode, queues a request to stop a served model for your review
     ///   - opens no webhook listener: that exists only when `rocmd run` is
     ///     started directly with `--local-webhook-port`, which `rocm daemon`
-    ///     does not pass. The driver-plan and artifact-prefetch watchers react
+    ///     does not pass. The `driver-upgrade` and `cache-warm` watchers react
     ///     only to webhook events, so they do not run under `rocm daemon`
     ///
     /// The dashboard does not need it: `rocm dash` has its own embedded daemon.
@@ -1233,8 +1233,10 @@ mod tests {
     // `event_collector_emits_schedule_tick_for_due_update` (only the
     // `therock-update` watcher is tick-driven),
     // `therock_update_contained_mode_runs_read_only_check_without_queueing` (the
-    // check runs in `contained` mode), `local_webhook_requires_enabled_automation_loop`
-    // (the webhook listener is separate from `rocm daemon`),
+    // check runs in `contained` mode), and `daemon_run_argv()` in
+    // `engine_runtime_select.rs` (what `rocm daemon` runs is `rocmd run
+    // --automations-enabled`, with no `--local-webhook-port`, so no webhook
+    // listener),
     // `contained_recovery_survives_a_failed_restart_and_backs_off` (`contained`
     // restarts) and `server_recover_propose_mode_queues_restart_proposal`
     // (`propose` queues a request), and
@@ -1257,7 +1259,7 @@ mod tests {
             "in `observe` mode it only records that",
             "queues a restart request for your review",
             "queues a request to stop a served model for your review",
-            "react only to webhook events, so they do not run under `rocm daemon`",
+            "The `driver-upgrade` and `cache-warm` watchers react only to webhook events, so they do not run under `rocm daemon`",
         ] {
             assert!(flat.contains(claim), "missing {claim:?} in:\n{help}");
         }

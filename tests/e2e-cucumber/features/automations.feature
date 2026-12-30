@@ -6,7 +6,8 @@ Feature: Automation watchers
   # no approve/reject controls; reviewing is done from the dashboard or `rocm
   # mcp-call proposal_action`. This feature
   # pins the enable/disable/mode-confirmation slice, the proposal-history
-  # listing's unit formatting, the bare listing's tolerance of a torn
+  # listing's unit formatting, that the listing prints no approve/reject
+  # controls for a pending proposal, the bare listing's tolerance of a torn
   # audit-log tail, how the next write repairs one, and how the audit log
   # and proposal history are kept
   # bounded, and that a repeated GPU thermal alert does not queue a second stop
