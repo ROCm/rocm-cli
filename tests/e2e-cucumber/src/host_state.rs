@@ -207,6 +207,11 @@ fn claimed_block_note_for(block: PortBlock) -> String {
 const TIME_WAIT: &str = "TIME-WAIT";
 
 /// The state a `/proc/net/tcp` row's `st` column (hex) stands for.
+///
+/// This, `socket_address` and `sockets_where` below are a copy of the parser in
+/// `rocm_core::port_sockets`, which cannot be a dependency of this library; the test
+/// `the_rocm_core_parser_reads_the_same_rows_as_this_one` holds the two equal for
+/// every state code and for the rows of its fixtures.
 fn tcp_state_name(code: &str) -> &'static str {
     match code {
         "01" => "ESTAB",
@@ -220,6 +225,7 @@ fn tcp_state_name(code: &str) -> &'static str {
         "09" => "LAST-ACK",
         "0A" => "LISTEN",
         "0B" => "CLOSING",
+        "0C" => "NEW-SYN-RECV",
         _ => "UNKNOWN",
     }
 }
@@ -291,10 +297,16 @@ fn sockets_where(proc_net: &str, watch: &dyn Fn(u16) -> bool) -> Vec<String> {
 ///
 /// Anything else (empty, a different layout, a sandboxed `/proc`) is not a table
 /// that was read and found empty.
+///
+/// A copy of `rocm_core::port_sockets::is_socket_table`, held equal to it by
+/// `the_rocm_core_parser_reads_the_same_rows_as_this_one`.
 fn is_proc_net_table(text: &str) -> bool {
-    text.lines()
-        .next()
-        .is_some_and(|header| header.contains("local_address"))
+    text.lines().next().is_some_and(|header| {
+        header
+            .split_whitespace()
+            .take(2)
+            .eq(["sl", "local_address"])
+    })
 }
 
 /// The sockets of both address families, read through `read`.
@@ -987,6 +999,96 @@ mod tests {
   sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 00000000000000000000000001000000:2CEC 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 66666 1 0000000000000000 100 0 0 10 0
 ";
+
+    /// `rocm_core::port_sockets` reads the same two files for the service log and
+    /// keeps its own parser, because outside its tests this crate may not depend on
+    /// `rocm-core` (`xtask/src/crate_edges.rs`) and states are spelled the way `ss`
+    /// spells them here. This holds the two equal on the rows both read: the same
+    /// rows for each port, with the same addresses, state and inode. The `states`
+    /// table has a row for every two-digit state code, so a code that one parser
+    /// names and the other leaves `UNKNOWN` fails here whichever code it is, and
+    /// the `words` table has IPv6 addresses whose words all differ, so a parser that
+    /// reads some of them reversed or out of order fails here too.
+    #[test]
+    fn the_rocm_core_parser_reads_the_same_rows_as_this_one() {
+        let ports = [
+            11_435, 11_436, 8_001, 22, 11_500, 11_536, 41_753, 9_999, 12_000, 12_001,
+        ];
+        let header = TCP.lines().next().unwrap_or_default();
+        // A row whose address is neither an IPv4 nor an IPv6 length is skipped by both.
+        let bad = format!(
+            "{header}\n   0: 0100007F0:2CAB 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1 0\n",
+        );
+        // Every state code the `st` column can hold, on port 9999 (0x270F).
+        let states: String = std::iter::once(format!("{header}\n"))
+            .chain((0..=0xFF_u8).map(|code| {
+                format!(
+                    "{code:4}: 0100007F:270F 00000000:0000 {code:02X} 00000000:00000000 00:00000000 00000000     0        0 {} 1 0\n",
+                    1_000 + u32::from(code)
+                )
+            }))
+            .collect();
+        assert_eq!(
+            rocm_core::port_sockets::parse_proc_net_tcp(&states, 9_999).len(),
+            256,
+            "the states table is read in full, so the comparison below is not vacuous"
+        );
+        // IPv6 rows whose four words all differ, and an IPv4-mapped one, on ports
+        // 12000 and 12001: a parser that reverses only some words, or reads them out
+        // of order, gets a different address from the other one.
+        let words = format!(
+            "{header}\n\
+   0: B80D0120020001000400030006000500:2EE0 0000000000000000FFFF00000100007F:0000 0A 00000000:00000000 00:00000000 00000000     0        0 31 1 0\n\
+   1: 0000000000000000FFFF00000100007F:2EE1 B80D0120000000000000000001000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 32 1 0\n"
+        );
+        assert_eq!(
+            rocm_core::port_sockets::parse_proc_net_tcp(&words, 12_000).len(),
+            1,
+            "the words table is read, so the comparison below is not vacuous"
+        );
+        for table in [TCP, TCP6, bad.as_str(), states.as_str(), words.as_str()] {
+            assert!(is_proc_net_table(table), "{table}");
+        }
+        for text in [
+            "",
+            "\n",
+            header,
+            "sl local_address",
+            "  sl  local_address rem_address",
+            "x local_address",
+            "sl rem_address local_address",
+            "local_address sl",
+            "# local_address",
+            "sl\tlocal_address",
+            "Inter-|   Receive\n sl local_address",
+        ] {
+            assert_eq!(
+                is_proc_net_table(text),
+                rocm_core::port_sockets::is_socket_table(text),
+                "{text:?}"
+            );
+        }
+        for table in [TCP, TCP6, bad.as_str(), states.as_str(), words.as_str()] {
+            for port in ports {
+                let ours = sockets_where(table, &|p| p == port);
+                let theirs = rocm_core::port_sockets::parse_proc_net_tcp(table, port);
+                assert_eq!(
+                    ours.len(),
+                    theirs.len(),
+                    "port {port}: {ours:?} / {theirs:?}"
+                );
+                for (line, row) in ours.iter().zip(&theirs) {
+                    // This parser says `ESTAB` and `TIME-WAIT`, as `ss` does.
+                    let state = row.state.replace('_', "-").replace("ESTABLISHED", "ESTAB");
+                    assert!(
+                        line.starts_with(&format!("{state} {} peer {} ", row.local, row.remote))
+                            && line.ends_with(&format!(" inode={}", row.inode)),
+                        "{line} / {row:?}"
+                    );
+                }
+            }
+        }
+    }
 
     /// A real `ps -eo pid,ppid,stat,etimes,args` shape. Two rows are zombies of an
     /// engine that exited and was not reaped, which `ps` still prints under the

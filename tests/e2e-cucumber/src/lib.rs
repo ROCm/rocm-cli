@@ -64,6 +64,7 @@ pub mod tls_fixture;
 pub mod torch_alignment_outcome;
 pub mod tree_files;
 pub mod usermod_groups;
+pub mod vllm_port_evidence;
 pub mod vllm_server_env;
 pub mod vt_transcript;
 

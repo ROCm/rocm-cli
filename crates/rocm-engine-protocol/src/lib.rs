@@ -57,6 +57,18 @@ pub const DEFAULT_LOG_TAIL_LINES: usize = 80;
 /// (e.g. a loopback bind).
 pub const ENDPOINT_API_KEY_FILE_ENV: &str = "ROCM_SERVE_API_KEY_FILE";
 
+/// The CLI's port snapshot for the vLLM adapter, as log lines.
+///
+/// `rocm serve` hands the vLLM engine's internal `__engine-serve-http` child, on a
+/// first launch on Linux, a snapshot of the sockets on the engine's port, taken as the CLI
+/// let go of the port and before it spawned the child. The vLLM adapter writes it
+/// as the first lines of the service log, which it starts afresh, so a server that
+/// then fails to bind the port leaves what held the port beside its own error. No
+/// other engine reads it, so `rocm serve` sets it for no other. A restart and
+/// `rocmd`'s recovery respawn do not set it. It is diagnostic text only: nothing
+/// may fail on its absence or content.
+pub const HANDOVER_PORT_SNAPSHOT_ENV: &str = "ROCM_CLI_HANDOVER_PORT_SNAPSHOT";
+
 /// Resolve the endpoint API key an engine adapter must enforce, if any.
 ///
 /// Reads the key file named by [`ENDPOINT_API_KEY_FILE_ENV`]. Returns `None` when
