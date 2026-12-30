@@ -6,20 +6,26 @@ SPDX-License-Identifier: MIT
 
 # Engine Plugins
 
-rocm-cli discovers serving engine adapters as executable files.
+The first-party engines are compiled into `rocm` and run in-process (see
+[architecture.md](architecture.md)). No `rocm-engine-<engine>` binary is packaged or
+installed today (see "Shipped Binaries" in [MANIFEST.md](../MANIFEST.md)).
 
-Adapters are searched for in `<data_dir>/engines/plugins`, then
-`<data_dir>/engines`, then beside the `rocm` binary, under the name
-`rocm-engine-<engine>` (`.exe` on Windows). The first directory is the
-preferred location for external adapters. `rocm engines list` shows the exact
-directories for the current host. The directories are owned by
+The engine code still looks for an optional external adapter, an executable named
+`rocm-engine-<engine>` (`.exe` on Windows), in `<data_dir>/engines/plugins`, then
+`<data_dir>/engines`, and then beside the `rocm` binary. The first directory
+is the preferred location for external adapters: when the same adapter name is
+found in both data-dir directories, the one in `<data_dir>/engines/plugins`
+wins, and the copy beside the `rocm` binary is used only when neither data-dir
+directory has one. No `rocm` command installs one there, so this applies only
+to an adapter someone built and placed. `rocm engines
+list` shows the data-dir directories for the current host. They are owned by
 `engine_plugin_dirs` in [paths.rs](../crates/rocm-core/src/paths.rs), and the
 sibling lookup by [binary_paths.rs](../crates/rocm-core/src/binary_paths.rs).
 
 The engine-selecting commands accept only the built-in engines listed in
-`SUPPORTED_ENGINES` in [cli.rs](../apps/rocm/src/cli.rs). Discovery still lists
-external plugins, but selecting one by name from the CLI is not supported while
-the engine set is limited to the built-ins.
+`SUPPORTED_ENGINES` in [cli.rs](../apps/rocm/src/cli.rs). An external adapter
+cannot be selected by name from the CLI while the engine set is limited to the
+built-ins.
 
 GPU-required adapters fail explicitly where they are not supported, such as
 `vllm` and `aim` on native Windows, instead of selecting a CPU fallback.

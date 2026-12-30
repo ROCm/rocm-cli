@@ -193,13 +193,6 @@ pub(crate) fn render_automations_text(paths: &AppPaths, config: &RocmCliConfig) 
                     "      effect: show a driver plan only; no driver install"
                 );
             }
-            if proposal.status == "pending" {
-                let _ = writeln!(
-                    output,
-                    "      controls: /automations approve {} | /automations reject {}",
-                    proposal.proposal_id, proposal.proposal_id
-                );
-            }
         }
     }
     if !recent_audit_events.is_empty() {
@@ -652,9 +645,8 @@ mod tests {
         assert!(rendered.contains("proposal-file [waiting for review] Prepare a model file"));
         assert!(rendered.contains("model file: tiny/model#gguf"));
         assert!(rendered.contains("download: approved up to 1.0 MiB"));
-        assert!(rendered.contains(
-            "controls: /automations approve proposal-plain | /automations reject proposal-plain"
-        ));
+        assert!(!rendered.contains("/automations approve"));
+        assert!(!rendered.contains("/automations reject"));
         assert!(rendered.contains("recent background activity:"));
         assert!(rendered.contains("A review request changed status."));
         assert!(!rendered.contains("queue_restart_proposal"));

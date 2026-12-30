@@ -56,9 +56,9 @@ Tooling and tests:
 
 A new subcommand or subsystem gets its own file from day one. It does not grow inside `main.rs` or `lib.rs` awaiting a later extraction.
 
-- **`apps/rocm`.** [main.rs](../apps/rocm/src/main.rs) declares the modules as private `mod`s. A domain module is reached by qualified path (`comfyui::run`), and the `use crate::x::{...}` block in `main.rs` re-imports the handlers reached unqualified.
+- **`apps/rocm`.** [main.rs](../apps/rocm/src/main.rs) declares the modules as private `mod`s. A domain module is reached by qualified path (`storage::storage`), and the `use crate::x::{...}` block in `main.rs` re-imports the handlers reached unqualified.
 - **Clap definitions.** The root `Cli` and `Command` are in [cli.rs](../apps/rocm/src/cli.rs), the nested verb enums in [cli/subcommands.rs](../apps/rocm/src/cli/subcommands.rs) and the value enums behind arguments such as `--provider` in [cli_args.rs](../apps/rocm/src/cli_args.rs). Declaration order sets the order of the help lists. [bootstrap.rs](../apps/rocm/src/bootstrap.rs) and [remote/mod.rs](../apps/rocm/src/remote/mod.rs) own their enum and its dispatch instead.
-- **Dispatch.** The top-level `dispatch()` in `main.rs` is the match over `Command`. Most arms hand the parsed command to the domain module (`comfyui::run`) or to a `*_cmd.rs` sibling (`engines()` in [engines_cmd.rs](../apps/rocm/src/engines_cmd.rs)); a few short arms have inline bodies.
+- **Dispatch.** The top-level `dispatch()` in `main.rs` is the match over `Command`. Most arms hand the parsed command to the domain module (`storage::storage`) or to a `*_cmd.rs` sibling (`engines()` in [engines_cmd.rs](../apps/rocm/src/engines_cmd.rs)); a few short arms have inline bodies.
 - **Library crates.** A new subsystem in `rocm-core` is a module declared in [lib.rs](../crates/rocm-core/src/lib.rs): a `pub mod x;`, or a private `mod x;` plus a `pub use x::{...};` of the names callers use.
 - **Size.** Source file size is limited and owned by `cargo xtask check-module-size`. A change that would cross the limit splits the file in the same change.
 - **Property tests.** A `proptest!` block's saved failure cases are keyed by its source file, so moving the block leaves them behind unless they move in the same commit; [property-tests.md](testing/property-tests.md#saved-failure-cases) says how.

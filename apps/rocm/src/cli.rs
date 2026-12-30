@@ -892,16 +892,24 @@ rocm logs --search error timeout")]
     /// Run the background supervisor that runs enabled automation watchers.
     ///
     /// The daemon runs enabled automation watchers, and only while at least one
-    /// is enabled (all are off by default). While running it:
-    ///   - executes the enabled watchers (update checks, driver-plan checks,
-    ///     artifact prefetch) on a 5s tick in a sandboxed subprocess
-    ///   - health-checks and auto-recovers managed local model servers
-    ///     (Lemonade, vLLM) when the `server-recover` watcher is enabled
-    ///   - records GPU metrics roughly every 60s when the `gpu-metrics` or
-    ///     `gpu-thermal-protect` watcher is enabled
+    /// is enabled (all are off by default). Every 5s it checks which enabled
+    /// watchers are due. While running it:
+    ///   - runs the TheRock update check every 6h when the `therock-update`
+    ///     watcher is in `contained` mode, as an ordinary `rocm update` child
+    ///     process (no sandbox)
+    ///   - health-checks managed local model servers when the `server-recover`
+    ///     watcher is enabled and, in `contained` mode, restarts one that
+    ///     needs recovery; in `observe` mode it only records that, and in
+    ///     `propose` mode it queues a restart request for your review
+    ///   - reads the GPU roughly every 60s when the `gpu-metrics` or
+    ///     `gpu-thermal-protect` watcher is enabled: `gpu-metrics` records the
+    ///     readings, and `gpu-thermal-protect` watches GPU temperature and
+    ///     memory pressure and, outside `observe` mode, queues a request to
+    ///     stop a served model for your review
     ///   - opens no webhook listener: that exists only when `rocmd run` is
     ///     started directly with `--local-webhook-port`, which `rocm daemon`
-    ///     does not pass
+    ///     does not pass. The `driver-upgrade` and `cache-warm` watchers react
+    ///     only to webhook events, so they do not run under `rocm daemon`
     ///
     /// The dashboard does not need it: `rocm dash` has its own embedded daemon.
     ///
@@ -1200,6 +1208,51 @@ mod tests {
         assert!(
             flat.contains("quitting leaves external servers running"),
             "{help}"
+        );
+    }
+
+    // Secondary pin of the help wording. Scenario
+    // `@id:automations-daemon-help-scopes-each-watcher` (automations-14) is the
+    // end-to-end check that runs `rocm daemon --help` through the compiled
+    // binary; this test keeps the wording from drifting at unit level. The
+    // behavior is proven in `rocmd`:
+    // `event_collector_emits_schedule_tick_for_due_update` (only the
+    // `therock-update` watcher is tick-driven),
+    // `therock_update_contained_mode_runs_read_only_check_without_queueing` (the
+    // check runs in `contained` mode), and `daemon_run_argv()` in
+    // `engine_runtime_select.rs` (what `rocm daemon` runs is `rocmd run
+    // --automations-enabled`, with no `--local-webhook-port`, so no webhook
+    // listener),
+    // `contained_recovery_survives_a_failed_restart_and_backs_off` (`contained`
+    // restarts) and `server_recover_propose_mode_queues_restart_proposal`
+    // (`propose` queues a request), and
+    // `gpu_thermal_protect_contained_still_queues_reviewed_stop`
+    // (`gpu-thermal-protect` asks before stopping a served model). No test
+    // covers `server-recover`'s `observe` branch; that clause is read from
+    // `handle_server_recover_event_with_record`.
+    #[test]
+    fn daemon_help_scopes_each_watcher_to_what_the_daemon_runs() {
+        let help = Cli::command()
+            .find_subcommand_mut("daemon")
+            .expect("daemon subcommand")
+            .render_long_help()
+            .to_string();
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for claim in [
+            "every 6h when the `therock-update` watcher is in `contained` mode",
+            "as an ordinary `rocm update` child process (no sandbox)",
+            "in `contained` mode, restarts one that needs recovery",
+            "in `observe` mode it only records that",
+            "queues a restart request for your review",
+            "`gpu-metrics` records the readings",
+            "queues a request to stop a served model for your review",
+            "The `driver-upgrade` and `cache-warm` watchers react only to webhook events, so they do not run under `rocm daemon`",
+        ] {
+            assert!(flat.contains(claim), "missing {claim:?} in:\n{help}");
+        }
+        assert!(
+            !flat.contains("auto-recovers"),
+            "server-recover restarts only in contained mode:\n{help}"
         );
     }
 

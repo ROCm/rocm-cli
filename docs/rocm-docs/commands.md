@@ -56,8 +56,9 @@ A request in plain words, such as `rocm "what is the comfyui status"`, is [answe
      of its last line; edit it and the README together. -->
 Show or change ROCm CLI's saved settings: the default engine and runtime,
 which runtime each engine prefers, [the local GPU telemetry mode](agent-interfaces.md#telemetry), and the
-provider used for chat, automations, and ambiguous natural-language plans
-(including enabling providers and storing their API keys). The settings you
+provider used for ambiguous natural-language plans, and which cloud assistant
+providers are enabled for `rocm chat --prompt` and planning (including storing
+their API keys). The settings you
 change with environment variables instead are listed, with their defaults, in
 [Environment variables](environment-variables.md).
 

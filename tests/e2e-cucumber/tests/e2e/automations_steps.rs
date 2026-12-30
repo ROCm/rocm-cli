@@ -16,7 +16,8 @@
 //! listing's unit formatting, the bare listing's tolerance of a torn
 //! audit-log tail, the repair of one by the next audited command, and the
 //! size cap on the audit log and compaction of the
-//! proposal history (ROCMAI-729). One scenario (automations-12) starts a real
+//! proposal history (ROCMAI-729), and the `rocm daemon --help` text that
+//! scopes each watcher to what the daemon runs (automations-14). One scenario (automations-12) starts a real
 //! `rocmd run` and feeds it GPU thermal alerts through its loopback webhook; the
 //! rest of the watcher/daemon trigger behaviour is covered separately.
 
@@ -708,6 +709,78 @@ async fn reports_binary_units(world: &mut E2eWorld) {
     assert!(
         !out.contains("1.0 MB"),
         "expected a binary MiB label, not a decimal-looking MB one:\n{out}"
+    );
+}
+
+#[then("the CLI shows no approve or reject controls for the proposal")]
+async fn shows_no_review_controls(world: &mut E2eWorld) {
+    let out = ok_output(world);
+    assert!(
+        out.contains("[waiting for review]"),
+        "the pending proposal must still be listed, only without controls:\n{out}"
+    );
+    assert!(
+        !out.contains("/automations approve") && !out.contains("/automations reject"),
+        "no `/automations approve|reject` command exists, so the listing must not print one:\n{out}"
+    );
+}
+
+/// `rocm daemon --help` with the whitespace collapsed: clap wraps the help at
+/// the terminal width, and a claim can straddle the break.
+fn flat_daemon_help(world: &E2eWorld) -> String {
+    let out = world.cli_output.clone().unwrap_or_default();
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[when("the user asks for daemon help")]
+async fn ask_daemon_help(world: &mut E2eWorld) {
+    let stdout = crate::run_rocm_ok(world, &["daemon", "--help"]);
+    world.cli_output = Some(stdout);
+}
+
+#[then(
+    "the help says the update check runs every 6h in contained mode as an ordinary child process with no sandbox"
+)]
+async fn daemon_help_states_update_check(world: &mut E2eWorld) {
+    let flat = flat_daemon_help(world);
+    for claim in [
+        "every 6h when the `therock-update` watcher is in `contained` mode",
+        "as an ordinary `rocm update` child process (no sandbox)",
+    ] {
+        assert!(
+            flat.contains(claim),
+            "`rocm daemon --help` is missing {claim:?}:\n{flat}"
+        );
+    }
+}
+
+#[then("the help says server recovery restarts only in contained mode")]
+async fn daemon_help_states_server_recover_modes(world: &mut E2eWorld) {
+    let flat = flat_daemon_help(world);
+    for claim in [
+        "in `contained` mode, restarts one that needs recovery",
+        "in `observe` mode it only records that",
+        "queues a restart request for your review",
+    ] {
+        assert!(
+            flat.contains(claim),
+            "`rocm daemon --help` is missing {claim:?}:\n{flat}"
+        );
+    }
+    assert!(
+        !flat.contains("auto-recovers"),
+        "server-recover restarts only in contained mode:\n{flat}"
+    );
+}
+
+#[then("the help says driver-upgrade and cache-warm do not run under the daemon")]
+async fn daemon_help_states_webhook_only_watchers(world: &mut E2eWorld) {
+    let flat = flat_daemon_help(world);
+    assert!(
+        flat.contains(
+            "The `driver-upgrade` and `cache-warm` watchers react only to webhook events, so they do not run under `rocm daemon`"
+        ),
+        "`rocm daemon --help` does not scope the webhook-only watchers:\n{flat}"
     );
 }
 
