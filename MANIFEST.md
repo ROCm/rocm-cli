@@ -651,9 +651,9 @@ No pre-built binaries are bundled in this repository. All binaries are built
 from the workspace source. The user-facing binaries are:
 
 - `rocm` (`apps/rocm`) — the main CLI binary; user-facing commands for SDK
-  install, engine management, configuration, and the TUI dashboard. The three
-  first-party serving engines (`lemonade`, `vllm`, `aim`) are compiled into it
-  and run in-process
+  install, engine management, configuration, and the TUI dashboard. The
+  first-party serving engines are compiled into it and run in-process (see
+  [docs/architecture.md](docs/architecture.md))
 - `rocmd` (`apps/rocmd`) — the background daemon; `rocm` starts it on demand by
   re-running itself as `rocm daemon`, and the standalone `rocmd` binary runs the
   same code. It runs the enabled automation watchers and supervises and

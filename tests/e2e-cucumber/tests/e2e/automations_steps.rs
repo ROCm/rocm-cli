@@ -715,6 +715,10 @@ async fn reports_binary_units(world: &mut E2eWorld) {
 async fn shows_no_review_controls(world: &mut E2eWorld) {
     let out = ok_output(world);
     assert!(
+        out.contains("[waiting for review]"),
+        "the pending proposal must still be listed, only without controls:\n{out}"
+    );
+    assert!(
         !out.contains("/automations approve") && !out.contains("/automations reject"),
         "no `/automations approve|reject` command exists, so the listing must not print one:\n{out}"
     );

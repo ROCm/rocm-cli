@@ -916,8 +916,10 @@ rocm logs --search error timeout")]
     ///   - runs the TheRock update check every 6h when the `therock-update`
     ///     watcher is in `contained` mode, as an ordinary `rocm update` child
     ///     process (no sandbox)
-    ///   - health-checks and auto-recovers managed local model servers when
-    ///     the `server-recover` watcher is enabled
+    ///   - health-checks managed local model servers when the `server-recover`
+    ///     watcher is enabled and, in `contained` mode, restarts one that
+    ///     needs recovery; in `observe` mode it only records that, and in
+    ///     `propose` mode it queues a restart request for your review
     ///   - records GPU metrics roughly every 60s when the `gpu-metrics` or
     ///     `gpu-thermal-protect` watcher is enabled; `gpu-thermal-protect` also
     ///     watches GPU temperature and memory pressure and, outside `observe`
@@ -1224,6 +1226,40 @@ mod tests {
         assert!(
             flat.contains("quitting leaves external servers running"),
             "{help}"
+        );
+    }
+
+    // Pins the help wording only. The behavior is proven in `rocmd`:
+    // `event_collector_emits_schedule_tick_for_due_update` (only the
+    // `therock-update` watcher is tick-driven),
+    // `therock_update_contained_mode_runs_read_only_check_without_queueing` (the
+    // check runs in `contained` mode), `local_webhook_requires_enabled_automation_loop`
+    // (the webhook listener is separate from `rocm daemon`),
+    // `server_recover_propose_mode_queues_restart_proposal` and
+    // `contained_recovery_survives_a_failed_restart_and_backs_off` (the modes of
+    // `server-recover`), and `gpu_thermal_protect_contained_still_queues_reviewed_stop`
+    // (`gpu-thermal-protect` asks before stopping a served model).
+    #[test]
+    fn daemon_help_scopes_each_watcher_to_what_the_daemon_runs() {
+        let help = Cli::command()
+            .find_subcommand_mut("daemon")
+            .expect("daemon subcommand")
+            .render_long_help()
+            .to_string();
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for claim in [
+            "every 6h when the `therock-update` watcher is in `contained` mode",
+            "as an ordinary `rocm update` child process (no sandbox)",
+            "in `contained` mode, restarts one that needs recovery",
+            "in `observe` mode it only records that",
+            "queues a restart request for your review",
+            "react only to webhook events, so they do not run under `rocm daemon`",
+        ] {
+            assert!(flat.contains(claim), "missing {claim:?} in:\n{help}");
+        }
+        assert!(
+            !flat.contains("auto-recovers"),
+            "server-recover restarts only in contained mode:\n{help}"
         );
     }
 
