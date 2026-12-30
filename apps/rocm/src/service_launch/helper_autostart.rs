@@ -226,6 +226,7 @@ mod tests {
     use super::*;
     use crate::test_support::{runtime_state, set_helper_facts};
     use crate::tests::test_paths;
+    use rocm_core::ManagedServiceRecord;
     use std::fs;
 
     /// ROCMAI-827: `rocm serve` started the background daemon on every launch,
@@ -350,28 +351,44 @@ mod tests {
         );
     }
 
-    fn stop_result() -> serde_json::Value {
-        serde_json::json!({"output": {"result": {
-            "service": {"service_id": "svc-a", "status": "stopped"},
-            "signaled_pids": [1]
-        }}})
+    fn stop_report() -> crate::services_text::ServiceStopReport {
+        crate::services_text::ServiceStopReport {
+            signaled_pids: vec![1],
+            ..crate::services_text::ServiceStopReport::confirmed_for_test("svc-a")
+        }
     }
 
     /// `rocm services stop` prints the note for a stop only, and only the variant
     /// that matches the state.
     #[test]
     fn stop_output_carries_the_helper_note_that_matches_the_state() {
-        use crate::services_text::render_service_action_result_with_helper_note as render;
+        use crate::services_cmd::{finish_service_restart, finish_service_stop};
 
         let (root, paths) = test_paths("stop-helper-note");
         paths.ensure().expect("create app dirs");
+        let restarted = ManagedServiceRecord::new(
+            &paths,
+            "svc-a",
+            "lemonade",
+            "model-ref",
+            "canonical/model",
+            "127.0.0.1",
+            11435,
+            "managed",
+            999_999_999,
+            None,
+            None,
+            None,
+        );
+        let stop =
+            || finish_service_stop(&paths, "svc-a", &stop_report()).expect("a confirmed stop");
         set_helper_facts(&paths, false, false);
-        let quiet = render(&paths, "stop_server", &stop_result());
+        let quiet = stop();
         set_helper_facts(&paths, true, true);
-        let outlives = render(&paths, "stop_server", &stop_result());
-        let restart = render(&paths, "restart_server", &stop_result());
+        let outlives = stop();
+        let restart = finish_service_restart(&paths, "svc-a", &restarted);
         set_helper_facts(&paths, true, false);
-        let not_running = render(&paths, "stop_server", &stop_result());
+        let not_running = stop();
         let _ = fs::remove_dir_all(&root);
 
         assert!(!quiet.contains("background automation helper"), "{quiet}");

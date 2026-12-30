@@ -10,7 +10,7 @@
 //! lists, so a reorder is a visible change. The dispatch over `Command` is in
 //! `main.rs`.
 
-pub(crate) use crate::cli_args::{DevicePolicyArg, InstallFormat, Provider, SandboxToolArg};
+pub(crate) use crate::cli_args::{DevicePolicyArg, InstallFormat, Provider};
 use crate::cli_args::{DiagnoseEngineArg, FrameworkArg};
 use crate::{bootstrap, chat, remote};
 use clap::{Parser, Subcommand};

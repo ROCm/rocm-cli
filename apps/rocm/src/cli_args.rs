@@ -145,21 +145,6 @@ impl DevicePolicyArg {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SandboxToolArg {
-    RestartServer,
-    StopServer,
-}
-
-impl SandboxToolArg {
-    pub(crate) const fn as_cli_value(self) -> &'static str {
-        match self {
-            Self::RestartServer => "restart_server",
-            Self::StopServer => "stop_server",
-        }
-    }
-}
-
 impl TelemetryModeArg {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {

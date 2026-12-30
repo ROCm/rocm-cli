@@ -860,8 +860,8 @@ mod tests {
         assert!(rendered.contains("Qwen/Qwen2.5-7B-Instruct"));
         assert!(rendered.contains("180 ms"));
         assert!(rendered.contains("42.1 tok/s"));
-        // The printed hint must be the exact, directly-runnable command: `main.rs`'s
-        // `service_actions_require_yes_and_render_sandbox_result` proves this exact
+        // The printed hint must be the exact, directly-runnable command: `services_cmd.rs`'s
+        // `service_actions_require_yes_outside_a_terminal` proves this exact
         // form (`rocm services stop <id> --yes`) is the one the approval gate itself
         // recommends. That running this form actually stops the service is proven
         // by `@id:service-stop-yes-stops-a-running-service`

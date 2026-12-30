@@ -734,13 +734,11 @@ fn run_stop_server_tool(world: &mut E2eWorld, rocmd: PathBuf) {
 
 // ── Then ───────────────────────────────────────────────────────────
 
-// `render_service_action_result` prints the `service:` and `status:` lines for
-// `stop_server`'s flat `service_id`/`status` result as well as for the nested
-// `service` object `restart_server` returns (unit-tested by
-// `service_stop_render_prints_the_in_process_stop_report_shape`); `endpoint:`
-// still prints only for the nested shape. This step asserts the headline and the
-// two lines naming the service and its status; the on-disk status below is what
-// proves the stop itself.
+// A confirmed stop prints the `service:` and `status:` lines (unit-tested by
+// `a_confirmed_stop_prints_the_service_its_status_and_the_processes_it_signalled`);
+// only a restart prints an `endpoint:` line. This step asserts the headline and
+// the two lines naming the service and its status; the on-disk status below is
+// what proves the stop itself.
 #[then("the CLI reports the service as stopped")]
 async fn reports_stopped(world: &mut E2eWorld) {
     assert_succeeded(world);

@@ -144,8 +144,8 @@ use crate::bridge_snapshot::{
 use crate::chat_cmd::run_chat_command;
 use crate::cli::{
     AutomationsCommand, BenchCommand, Cli, Command, ConfigCommand, DevicePolicyArg, EnginesCommand,
-    InstallFormat, InstallTarget, Provider, RuntimesCommand, SandboxToolArg, ServicesCommand,
-    SetupCommand, StorageCommand,
+    InstallFormat, InstallTarget, Provider, RuntimesCommand, ServicesCommand, SetupCommand,
+    StorageCommand,
 };
 // Reached only as `super::SUPPORTED_ENGINES` from `advised_commands.rs`'s test,
 // so a non-test build does not carry it.

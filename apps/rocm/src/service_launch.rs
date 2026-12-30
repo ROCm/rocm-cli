@@ -7,7 +7,7 @@
 //!
 //! The attached path reaches the stop action only through `AttachOutcome::Stop`,
 //! and the stop is passed into `run_attached_service` by `serve_cmd.rs`
-//! (`service_control.rs`'s `run_internal_sandbox_tool`), so this module does not
+//! (`service_control.rs`'s `stop_internal_managed_service`), so this module does not
 //! import `service_control.rs`, which imports it. The port allocation
 //! transaction reads live services through `managed_service_status.rs`'s
 //! `existing_live_managed_service_in`.

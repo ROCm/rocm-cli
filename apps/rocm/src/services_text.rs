@@ -3,11 +3,11 @@
 // SPDX-License-Identifier: MIT
 
 //! Local-server log rendering and the `rocm services` status/log surfaces,
-//! plus the managed-service record reads and the `stop_server` answer shape the
-//! stop and restart paths build on.
+//! plus the managed-service record reads and the stop report the stop and
+//! restart paths build on.
 //!
-//! The process-control cluster (stop, restart and the internal sandbox-tool
-//! runner) lives in `service_control.rs`, and the `--follow` tail
+//! The process-control cluster (stop and restart) lives in
+//! `service_control.rs`, and the `--follow` tail
 //! (`follow_service_logs`, `FollowCursor`, `FollowFooter`) in
 //! `service_log_follow.rs`. The log *views* here read a bounded tail
 //! (`rocm_core::LogTail`), which is not what a `FollowCursor` does.
@@ -22,13 +22,13 @@ use anyhow::{Context, Result, bail};
 use rocm_core::{AppPaths, ManagedServiceRecord};
 use rocm_engine_protocol::DEFAULT_LOG_TAIL_LINES;
 
+use crate::cli_lifecycle_log_path;
 use crate::engine_ipc::fetch_service_devices;
 use crate::managed_service_status::{
     load_managed_services, local_server_sidebar_status, managed_service_is_live,
     managed_service_sidebar_counts, refresh_managed_service_runtime_liveness,
 };
-use crate::service_hints::{self, PruneHint, service_action_past_tense};
-use crate::{SandboxToolArg, cli_lifecycle_log_path};
+use crate::service_hints::{self, PruneHint};
 
 pub(crate) fn render_logs_text(paths: &AppPaths) -> String {
     render_logs_browser_text(paths, None)
@@ -600,75 +600,96 @@ fn render_service_logs_text_with_options(
     Ok(output)
 }
 
-/// [`render_service_action_result`], plus — for a stop — the note about the
-/// background automation helper when it outlives the stopped service.
-pub(crate) fn render_service_action_result_with_helper_note(
+/// What a stop of a managed service did, as `stop_internal_managed_service`
+/// (`service_control.rs`) reports it to `rocm services stop`, to the Ctrl-C stop
+/// of an attached `rocm serve`, and to a restart, which only goes on to spawn
+/// once it reads `stopped`.
+#[derive(Debug)]
+pub(crate) struct ServiceStopReport {
+    pub(crate) service_id: String,
+    /// The record's own status once the stop wrote it. Not the verdict: a record
+    /// a liveness refresh already read as `stopped` keeps that status through a
+    /// stop that confirmed nothing, which is what [`Self::stopped`] is for.
+    pub(crate) status: String,
+    /// Why the engine's own `Stop` request failed, when it did.
+    pub(crate) engine_stop_error: Option<String>,
+    /// Every PID that received a signal, including one that then outlived the
+    /// deadline.
+    pub(crate) signaled_pids: Vec<u32>,
+    pub(crate) pid_outcomes: Vec<rocm_core::RecordedPidStop>,
+    /// The record named different processes by the time the stop finished, so
+    /// the verdict says nothing about them.
+    pub(crate) record_changed: bool,
+    /// A container engine is confirmed stopped by its own `Stop`; when that
+    /// failed, the stop is unconfirmed whatever the PIDs did.
+    pub(crate) engine_stop_unconfirmed: bool,
+    /// An unconfirmed stop left a usable endpoint key on disk.
+    pub(crate) endpoint_key_kept: bool,
+    /// Whether every recorded process this stop handled is confirmed gone, the
+    /// record still names them, and, for a container engine, the engine's own
+    /// `Stop` succeeded. The same verdict `rocmd`'s MCP `stop_server` reports,
+    /// and the one that decided what the stop wrote to the record.
+    pub(crate) stopped: bool,
+}
+
+#[cfg(test)]
+impl ServiceStopReport {
+    /// A confirmed stop of `service_id` that signalled nothing, for a test to
+    /// change the fields it is about.
+    pub(crate) fn confirmed_for_test(service_id: &str) -> Self {
+        Self {
+            service_id: service_id.to_owned(),
+            status: "stopped".to_owned(),
+            engine_stop_error: None,
+            signaled_pids: Vec::new(),
+            pid_outcomes: Vec::new(),
+            record_changed: false,
+            engine_stop_unconfirmed: false,
+            endpoint_key_kept: false,
+            stopped: true,
+        }
+    }
+}
+
+/// [`render_service_stop_result`], plus the note about the background
+/// automation helper when it outlives the stopped service.
+pub(crate) fn render_service_stop_result_with_helper_note(
     paths: &AppPaths,
-    tool: &str,
-    value: &serde_json::Value,
+    report: &ServiceStopReport,
 ) -> String {
-    let mut text = render_service_action_result(tool, value);
-    if tool == "stop_server"
-        && let Some(note) = crate::background_helper::background_helper_note(paths)
-    {
+    let mut text = render_service_stop_result(report);
+    if let Some(note) = crate::background_helper::background_helper_note(paths) {
         let _ = writeln!(text, "  note: {}", note.text);
     }
     text
 }
 
-pub(crate) fn render_service_action_result(tool: &str, value: &serde_json::Value) -> String {
-    let output = value.get("output").unwrap_or(value);
-    if tool == "stop_server" && service_stop_unconfirmed(value) {
-        return render_unconfirmed_service_stop(output);
+/// What `rocm services stop` prints for a stop: the confirmed stop, or the
+/// report of one that could not confirm.
+pub(crate) fn render_service_stop_result(report: &ServiceStopReport) -> String {
+    if !report.stopped {
+        return render_unconfirmed_service_stop(report);
     }
-    let action = service_action_past_tense(tool);
-    // Restart nests the record under `service`; the in-process stop report
-    // ([`stop_internal_managed_service`]) is itself the record's summary, with
-    // `service_id` and `status` directly on `result`.
-    let service = output
-        .get("service")
-        .or_else(|| {
-            output
-                .get("result")
-                .and_then(|result| result.get("service"))
-        })
-        .or_else(|| {
-            output
-                .get("result")
-                .filter(|result| result.get("service_id").is_some())
-        });
     let mut text = String::new();
-    let _ = writeln!(text, "Local server {action}");
-    if let Some(service) = service {
-        if let Some(service_id) = service
-            .get("service_id")
-            .and_then(serde_json::Value::as_str)
-        {
-            let _ = writeln!(text, "  service: {service_id}");
-        }
-        if let Some(status) = service.get("status").and_then(serde_json::Value::as_str) {
-            let _ = writeln!(text, "  status: {status}");
-        }
-        if let Some(endpoint) = service
-            .get("endpoint_url")
-            .and_then(serde_json::Value::as_str)
-        {
-            let _ = writeln!(text, "  endpoint: {endpoint}");
-        }
-    }
-    if let Some(result) = output.get("result")
-        && let Some(count) = result
-            .get("signaled_pids")
-            .and_then(serde_json::Value::as_array)
-            .map(Vec::len)
-    {
-        let _ = writeln!(text, "  stopped processes: {count}");
-    }
+    let _ = writeln!(text, "Local server stopped");
+    let _ = writeln!(text, "  service: {}", report.service_id);
+    let _ = writeln!(text, "  status: {}", report.status);
+    let _ = writeln!(text, "  stopped processes: {}", report.signaled_pids.len());
     text
 }
 
-/// A `stop_server` answer whose stop could not confirm that every recorded
-/// process is gone. The stop kept the record's processes, its stop request and
+/// What `rocm services restart` prints for the record the restart published.
+pub(crate) fn render_service_restart_result(record: &ManagedServiceRecord) -> String {
+    let mut text = String::new();
+    let _ = writeln!(text, "Local server restarted");
+    let _ = writeln!(text, "  service: {}", record.service_id);
+    let _ = writeln!(text, "  status: {}", record.status);
+    let _ = writeln!(text, "  endpoint: {}", record.endpoint_url);
+    text
+}
+
+/// A stop that could not confirm that every recorded process is gone. The stop
+/// kept the record's processes, its stop request and
 /// any endpoint key (see `stop_internal_managed_service_confirmed_with` in
 /// `service_control.rs`), so this says so instead of claiming a stop, with a
 /// line for each reason it found:
@@ -697,53 +718,28 @@ pub(crate) fn render_service_action_result(tool: &str, value: &serde_json::Value
 /// second stop cannot be relied on to finish the job. When the recorded
 /// process is gone and only a process under it survived, the second stop finds
 /// the recorded one gone and confirms without reaching the survivor.
-fn render_unconfirmed_service_stop(output: &serde_json::Value) -> String {
-    let result = output.get("result");
-    let service_id = result
-        .and_then(|result| result.get("service_id"))
-        .and_then(serde_json::Value::as_str);
-    let outcomes = result
-        .and_then(|result| result.get("pid_outcomes"))
-        .and_then(serde_json::Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let with_outcome = |label: &str| -> Vec<(u64, &str)> {
-        outcomes
+fn render_unconfirmed_service_stop(report: &ServiceStopReport) -> String {
+    let with_outcome = |outcome: rocm_core::TerminationOutcome| -> Vec<(u32, &str)> {
+        report
+            .pid_outcomes
             .iter()
-            .filter(|entry| entry.get("outcome").and_then(serde_json::Value::as_str) == Some(label))
-            .filter_map(|entry| {
-                Some((
-                    entry.get("pid").and_then(serde_json::Value::as_u64)?,
-                    entry
-                        .get("role")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("process"),
-                ))
-            })
+            .filter(|stop| stop.outcome == rocm_core::RecordedPidOutcome::Terminated(outcome))
+            .map(|stop| (stop.pid, stop.role))
             .collect()
     };
-    let timed_out = with_outcome(rocm_core::TerminationOutcome::TimedOut.as_str());
+    let timed_out = with_outcome(rocm_core::TerminationOutcome::TimedOut);
     let descendants_unconfirmed =
-        with_outcome(rocm_core::TerminationOutcome::DescendantsUnconfirmed.as_str());
-    let exited_before_tree_kill =
-        with_outcome(rocm_core::TerminationOutcome::ExitedBeforeTreeKill.as_str());
-    let unverified = with_outcome(rocm_core::TerminationOutcome::Unverified.as_str());
+        with_outcome(rocm_core::TerminationOutcome::DescendantsUnconfirmed);
+    let exited_before_tree_kill = with_outcome(rocm_core::TerminationOutcome::ExitedBeforeTreeKill);
+    let unverified = with_outcome(rocm_core::TerminationOutcome::Unverified);
 
     let mut text = String::new();
     let _ = writeln!(text, "Local server stop not confirmed");
-    if let Some(service_id) = service_id {
-        let _ = writeln!(text, "  service: {service_id}");
-    }
+    let _ = writeln!(text, "  service: {}", report.service_id);
     // No `status:` line: a record the liveness refresh already read as
     // `stopped` keeps that status through a stop that confirmed nothing, so
     // printing it here would contradict the header.
-    if let Some(count) = result
-        .and_then(|result| result.get("signaled_pids"))
-        .and_then(serde_json::Value::as_array)
-        .map(Vec::len)
-    {
-        let _ = writeln!(text, "  signaled processes: {count}");
-    }
+    let _ = writeln!(text, "  signaled processes: {}", report.signaled_pids.len());
     for (pid, role) in &timed_out {
         let _ = writeln!(
             text,
@@ -768,32 +764,20 @@ fn render_unconfirmed_service_stop(output: &serde_json::Value) -> String {
             "  not signaled: process {pid} ({role}) could not be verified as this server's; it may still be running"
         );
     }
-    let record_changed = result
-        .and_then(|result| result.get("record_changed"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    if record_changed {
+    if report.record_changed {
         let _ = writeln!(
             text,
             "  note: the record changed while the stop ran, so it may now name processes this stop did not handle"
         );
     }
-    if result
-        .and_then(|result| result.get("engine_stop_unconfirmed"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-    {
-        let why = result
-            .and_then(|result| result.pointer("/engine_stop/error"))
-            .and_then(serde_json::Value::as_str)
+    if report.engine_stop_unconfirmed {
+        let why = report
+            .engine_stop_error
+            .as_deref()
             .unwrap_or("it did not answer");
         let _ = writeln!(text, "  not confirmed: the engine's own stop failed: {why}");
     }
-    let endpoint_key_kept = result
-        .and_then(|result| result.get("endpoint_key_kept"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    if endpoint_key_kept {
+    if report.endpoint_key_kept {
         let _ = writeln!(
             text,
             "  kept: the server record, which still names its processes, and its endpoint key, which the server may still be enforcing"
@@ -808,10 +792,10 @@ fn render_unconfirmed_service_stop(output: &serde_json::Value) -> String {
         let _ = writeln!(
             text,
             "  check: `{}` shows whether process {pid} is still running; stop it yourself only if it belongs to this server",
-            process_check_command(*pid)
+            process_check_command(u64::from(*pid))
         );
     }
-    if record_changed {
+    if report.record_changed {
         let _ = writeln!(
             text,
             "  check: `{}` lists what the record names now",
@@ -876,38 +860,6 @@ pub(crate) fn load_managed_service(
         );
     }
     Ok(record)
-}
-
-/// Whether a `stop_internal_managed_service` report (see `service_control.rs`)
-/// confirms that every recorded process is gone. A report without the verdict
-/// counts as unconfirmed, so a missing field can never read as a completed
-/// stop. Same rule as `rocmd`'s `stop_report_confirmed`.
-fn stop_report_confirmed(report: &serde_json::Value) -> bool {
-    report.get("stopped").and_then(serde_json::Value::as_bool) == Some(true)
-}
-
-/// The `stop_server` sandbox tool's answer for a stop report: `stopped` only
-/// when the stop confirmed it, `stop_unconfirmed` otherwise — the same status
-/// `rocmd`'s `stop_server` tool reports, taken from the same verdict that
-/// decided what the stop wrote to the record.
-pub(crate) fn internal_stop_server_value(report: serde_json::Value) -> serde_json::Value {
-    let status = if stop_report_confirmed(&report) {
-        "stopped"
-    } else {
-        "stop_unconfirmed"
-    };
-    serde_json::json!({
-        "tool": SandboxToolArg::StopServer.as_cli_value(),
-        "status": status,
-        "mutating": true,
-        "result": report,
-    })
-}
-
-/// Whether a `stop_server` tool answer reports a stop it could not confirm.
-pub(crate) fn service_stop_unconfirmed(value: &serde_json::Value) -> bool {
-    let output = value.get("output").unwrap_or(value);
-    output.get("status").and_then(serde_json::Value::as_str) == Some("stop_unconfirmed")
 }
 
 pub(crate) fn validate_service_id(service_id: &str) -> Result<()> {
@@ -1053,7 +1005,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::cli_report::write_json;
     use crate::providers;
-    use crate::service_control::run_internal_sandbox_tool;
+    use crate::service_control::{restart_internal_managed_service, stop_internal_managed_service};
     use crate::test_support::TestRoot;
     use crate::tests::test_paths;
 
@@ -1378,14 +1330,8 @@ pub(crate) mod tests {
         let expected = "No local server named `nope`. See `rocm services list --all`.";
         let errors = [
             render_service_logs_text(&paths, "nope").map(drop),
-            run_internal_sandbox_tool(&paths, SandboxToolArg::StopServer, Some("nope".to_owned()))
-                .map(drop),
-            run_internal_sandbox_tool(
-                &paths,
-                SandboxToolArg::RestartServer,
-                Some("nope".to_owned()),
-            )
-            .map(drop),
+            stop_internal_managed_service(&paths, "nope").map(drop),
+            restart_internal_managed_service(&paths, "nope", None).map(drop),
         ];
         for error in errors {
             let error = error.expect_err("no record exists for `nope`");
@@ -2582,14 +2528,129 @@ pub(crate) mod tests {
         );
     }
 
+    /// The report of an unconfirmed stop in full: one line for each reason the
+    /// report holds, in this order, then what was kept, then the checks. The
+    /// other tests read the lines one at a time through the real stop.
     #[test]
-    fn services_stop_reports_a_report_without_a_verdict_as_unconfirmed() {
-        let answer = internal_stop_server_value(serde_json::json!({
-            "service_id": "svc-legacy",
-            "status": "ready",
-            "signaled_pids": [],
-        }));
-        assert_eq!(answer["status"], "stop_unconfirmed", "{answer}");
+    fn an_unconfirmed_stop_reports_every_reason_it_holds_in_order() {
+        use rocm_core::{RecordedPidOutcome::Terminated, RecordedPidStop, TerminationOutcome};
+        let stop = |pid, role, outcome| RecordedPidStop {
+            pid,
+            role,
+            outcome: Terminated(outcome),
+        };
+        let report = ServiceStopReport {
+            stopped: false,
+            signaled_pids: vec![11, 12],
+            pid_outcomes: vec![
+                stop(11, "supervisor", TerminationOutcome::TimedOut),
+                stop(12, "engine", TerminationOutcome::DescendantsUnconfirmed),
+                stop(13, "engine", TerminationOutcome::ExitedBeforeTreeKill),
+                stop(14, "engine", TerminationOutcome::Unverified),
+            ],
+            record_changed: true,
+            engine_stop_unconfirmed: true,
+            engine_stop_error: Some("the daemon is down".to_owned()),
+            endpoint_key_kept: true,
+            ..ServiceStopReport::confirmed_for_test("svc-x")
+        };
+
+        let rendered = render_service_stop_result(&report);
+
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(
+            lines[..3],
+            [
+                "Local server stop not confirmed",
+                "  service: svc-x",
+                "  signaled processes: 2",
+            ]
+        );
+        let reasons: Vec<&str> = lines[3..]
+            .iter()
+            .map(|line| line.split(':').next().unwrap_or(line))
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                "  still running",
+                "  not confirmed",
+                "  not confirmed",
+                "  not signaled",
+                "  note",
+                "  not confirmed",
+                "  kept",
+                "  check",
+                "  check",
+            ],
+            "{rendered}"
+        );
+        assert!(
+            lines[3].starts_with("  still running: process 11 (supervisor) or a process under it"),
+            "{rendered}"
+        );
+        assert!(
+            lines[4]
+                .starts_with("  not confirmed: process 12 (engine) exited, but a process under it"),
+            "{rendered}"
+        );
+        assert!(
+            lines[5].starts_with("  not confirmed: process 13 (engine) was already gone when"),
+            "{rendered}"
+        );
+        assert_eq!(
+            lines[6],
+            "  not signaled: process 14 (engine) could not be verified as this server's; it may still be running"
+        );
+        assert_eq!(
+            lines[7],
+            "  note: the record changed while the stop ran, so it may now name processes this stop did not handle"
+        );
+        assert_eq!(
+            lines[8],
+            "  not confirmed: the engine's own stop failed: the daemon is down"
+        );
+        assert_eq!(
+            lines[9],
+            "  kept: the server record, which still names its processes, and its endpoint key, which the server may still be enforcing"
+        );
+        assert_eq!(
+            lines[10],
+            format!(
+                "  check: `{}` shows whether process 14 is still running; stop it yourself only if it belongs to this server",
+                process_check_command(14)
+            )
+        );
+        assert_eq!(
+            lines[11],
+            format!(
+                "  check: `{}` lists what the record names now",
+                service_hints::services_overview_hint()
+            )
+        );
+        assert_no_retry_line(&rendered);
+    }
+
+    /// An engine whose own `Stop` failed says so and says why, or says it did
+    /// not answer.
+    #[test]
+    fn an_engine_stop_that_failed_says_why_or_that_it_did_not_answer() {
+        let report = |error: Option<&str>| ServiceStopReport {
+            stopped: false,
+            engine_stop_unconfirmed: true,
+            engine_stop_error: error.map(str::to_owned),
+            ..ServiceStopReport::confirmed_for_test("svc-x")
+        };
+
+        assert!(
+            render_service_stop_result(&report(Some("no route to the daemon"))).contains(
+                "\n  not confirmed: the engine's own stop failed: no route to the daemon\n"
+            )
+        );
+        assert!(
+            render_service_stop_result(&report(None))
+                .contains("\n  not confirmed: the engine's own stop failed: it did not answer\n")
+        );
     }
 
     /// The check a stop that could not verify a process tells the user to run

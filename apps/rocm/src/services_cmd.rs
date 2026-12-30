@@ -8,26 +8,25 @@
 //! `cli/subcommands.rs` with the other subcommand enums.
 
 use anyhow::{Result, bail};
-use rocm_core::AppPaths;
 use rocm_core::confirm::{ask_yes_no, interactive_terminal, require_yes_or_interactive_with};
 use rocm_core::recovery_hint::advise;
+use rocm_core::{AppPaths, ManagedServiceRecord};
 
 use crate::ServicesCommand;
 use crate::cli_audit::record_cli_audit_event;
 use crate::cli_report::print_json;
-use crate::service_control::run_internal_sandbox_tool;
+use crate::service_control::{restart_internal_managed_service, stop_internal_managed_service};
 use crate::service_hints::{
-    self, sandbox_tool_arg_from_service_tool, service_action_command, service_action_past_tense,
-    service_action_verb,
+    self, service_action_command, service_action_past_tense, service_action_verb,
 };
 use crate::service_log_follow::follow_service_logs;
 use crate::service_records::{
     prune_managed_service_records, remove_managed_service_record_with, service_prune_min_age_hours,
 };
 use crate::services_text::{
-    listed_services_for_json, read_managed_service_manifest, render_service_action_result,
-    render_service_action_result_with_helper_note, render_service_logs_text, render_services_text,
-    service_stop_unconfirmed, validate_service_id,
+    ServiceStopReport, listed_services_for_json, read_managed_service_manifest,
+    render_service_logs_text, render_service_restart_result, render_service_stop_result,
+    render_service_stop_result_with_helper_note, render_services_text, validate_service_id,
 };
 
 pub(crate) fn services(command: Option<ServicesCommand>) -> Result<()> {
@@ -157,12 +156,17 @@ fn run_approved_service_action_with(
         println!("nothing was {}", service_action_past_tense(tool));
         return Ok(());
     }
-    let sandbox_tool = sandbox_tool_arg_from_service_tool(tool)?;
-    let result = run_internal_sandbox_tool(paths, sandbox_tool, Some(service_id.to_owned()))?;
-    print!(
-        "{}",
-        finish_service_action(paths, tool, service_id, &result)?
-    );
+    match tool {
+        "stop_server" => {
+            let report = stop_internal_managed_service(paths, service_id)?;
+            print!("{}", finish_service_stop(paths, service_id, &report)?);
+        }
+        "restart_server" => {
+            let record = restart_internal_managed_service(paths, service_id, None)?;
+            print!("{}", finish_service_restart(paths, service_id, &record));
+        }
+        other => bail!("unsupported service tool `{other}`"),
+    }
     Ok(())
 }
 
@@ -203,44 +207,64 @@ pub(crate) fn service_action_approved(
     ))
 }
 
-/// The text a completed `rocm services <action>` prints, with its audit
-/// event. A stop that could not confirm every recorded process gone is an
-/// error, not a success with a caveat: the same verdict `rocmd`'s MCP
-/// `stop_server` reports as `isError`, and a script chaining on the exit status
-/// must not move on as if the service were down.
-pub(crate) fn finish_service_action(
+/// The text a completed `rocm services stop` prints, with its audit event. A
+/// stop that could not confirm every recorded process gone is an error, not a
+/// success with a caveat: the same verdict `rocmd`'s MCP `stop_server` reports
+/// as `isError`, and a script chaining on the exit status must not move on as
+/// if the service were down.
+pub(crate) fn finish_service_stop(
     paths: &AppPaths,
-    tool: &str,
     service_id: &str,
-    result: &serde_json::Value,
+    report: &ServiceStopReport,
 ) -> Result<String> {
-    if tool == "stop_server" && service_stop_unconfirmed(result) {
+    if !report.stopped {
         record_cli_audit_event(
             paths,
             "service",
-            tool,
+            "stop_server",
             "error",
             format!("stop of managed service {service_id} not confirmed"),
             Some(service_id),
         );
-        bail!("{}", render_service_action_result(tool, result).trim_end());
+        bail!("{}", render_service_stop_result(report).trim_end());
     }
     // The background-helper note describes what is left running after a stop,
     // so it follows only a confirmed one; the unconfirmed report above already
     // says what was kept.
-    let rendered = render_service_action_result_with_helper_note(paths, tool, result);
+    let rendered = render_service_stop_result_with_helper_note(paths, report);
     record_cli_audit_event(
         paths,
         "service",
-        tool,
+        "stop_server",
         "info",
         format!(
             "{} managed service {service_id}",
-            service_action_past_tense(tool)
+            service_action_past_tense("stop_server")
         ),
         Some(service_id),
     );
     Ok(rendered)
+}
+
+/// The text a completed `rocm services restart` prints, with its audit event.
+pub(crate) fn finish_service_restart(
+    paths: &AppPaths,
+    service_id: &str,
+    record: &ManagedServiceRecord,
+) -> String {
+    let rendered = render_service_restart_result(record);
+    record_cli_audit_event(
+        paths,
+        "service",
+        "restart_server",
+        "info",
+        format!(
+            "{} managed service {service_id}",
+            service_action_past_tense("restart_server")
+        ),
+        Some(service_id),
+    );
+    rendered
 }
 
 #[cfg(test)]
@@ -285,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn service_actions_require_yes_and_render_sandbox_result() {
+    fn service_actions_require_yes_outside_a_terminal() {
         let (_root, paths) = test_paths("services-action-approval");
         let error = service_action_approved(
             &paths,
@@ -299,55 +323,106 @@ mod tests {
         .to_string();
         assert!(error.contains("requires --yes outside an interactive terminal"));
         assert!(error.contains("rocm services stop svc-qwen --yes"));
-
-        let rendered = crate::services_text::render_service_action_result(
-            "stop_server",
-            &serde_json::json!({
-                "output": {
-                    "status": "stopped",
-                    "result": {
-                        "service": {
-                            "service_id": "svc-qwen",
-                            "status": "stopped",
-                            "endpoint_url": "http://127.0.0.1:11435/v1"
-                        },
-                        "signaled_pids": [1234, 5678]
-                    }
-                }
-            }),
-        );
-
-        assert!(rendered.contains("Local server stopped"));
-        assert!(rendered.contains("service: svc-qwen"));
-        assert!(rendered.contains("status: stopped"));
-        assert!(rendered.contains("stopped processes: 2"));
     }
 
-    /// The stop report production hands the renderer is the one
-    /// `stop_internal_managed_service` builds: `service_id` and `status` sit
-    /// directly on `result`, not under `result.service`. Scenario
-    /// `@id:serve-lemonade-simple-registered-direct-route` asserts the service id
-    /// in the stop output, so the renderer must print it for this shape.
+    /// Scenario `@id:serve-lemonade-simple-registered-direct-route` asserts the
+    /// service id in the stop output, so a confirmed stop must print it.
     #[test]
-    fn service_stop_render_prints_the_in_process_stop_report_shape() {
-        let rendered = crate::services_text::render_service_action_result(
-            "stop_server",
-            &serde_json::json!({
-                "output": {
-                    "result": {
-                        "service_id": "svc-qwen",
-                        "status": "stopped",
-                        "engine_stop": {"attempted": true, "stopped": true, "graceful": true},
-                        "signaled_pids": [1234]
-                    }
-                }
-            }),
+    fn a_confirmed_stop_prints_the_service_its_status_and_the_processes_it_signalled() {
+        let report = ServiceStopReport {
+            signaled_pids: vec![1234, 5678],
+            ..ServiceStopReport::confirmed_for_test("svc-qwen")
+        };
+
+        let rendered = render_service_stop_result(&report);
+
+        assert_eq!(
+            rendered,
+            "Local server stopped\n  service: svc-qwen\n  status: stopped\n  stopped processes: 2\n"
+        );
+    }
+
+    /// Each action reaches its own function. A keyless public-bind record tells
+    /// them apart: a restart refuses it before stopping anything, where a stop
+    /// goes ahead and settles it.
+    #[test]
+    fn each_service_action_runs_its_own_function_and_an_unknown_one_runs_none() {
+        let (_root, paths) = test_paths("services-action-dispatch");
+        paths.ensure().unwrap();
+        let mut record = ManagedServiceRecord::new(
+            &paths,
+            "svc-public",
+            "lemonade",
+            "model-ref",
+            "canonical/model",
+            "0.0.0.0",
+            std::net::TcpListener::bind(("127.0.0.1", 0))
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port(),
+            "managed",
+            999_999_999,
+            None,
+            None,
+            None,
+        );
+        record.requires_api_key = false;
+        record.write().unwrap();
+        let run = |tool: &str| {
+            run_approved_service_action_with(
+                &paths,
+                tool,
+                "svc-public",
+                true,
+                || panic!("--yes must not probe for a terminal"),
+                never_asked,
+            )
+        };
+
+        let refused = run("restart_server").expect_err("a keyless public server is not restarted");
+        assert!(
+            format!("{refused:#}").contains("--allow-public-bind"),
+            "{refused:#}"
+        );
+        // A stop leaves the moment it was asked for, settled, in the record.
+        let (refused_record, _) = read_managed_service_manifest(&paths, "svc-public").unwrap();
+        assert_eq!(
+            refused_record.settled_stop_unix_ms, None,
+            "the refusal came before anything was stopped"
         );
 
-        assert!(rendered.contains("Local server stopped"));
-        assert!(rendered.contains("service: svc-qwen"), "{rendered}");
-        assert!(rendered.contains("status: stopped"), "{rendered}");
-        assert!(rendered.contains("stopped processes: 1"));
+        run("stop_server").expect("a stop of a server whose process is gone confirms");
+        let (stopped, _) = read_managed_service_manifest(&paths, "svc-public").unwrap();
+        assert!(stopped.settled_stop_unix_ms.is_some(), "{stopped:?}");
+
+        let unknown = run("frobnicate").expect_err("no such action");
+        assert_eq!(unknown.to_string(), "unsupported service tool `frobnicate`");
+    }
+
+    #[test]
+    fn a_restart_prints_the_service_its_status_and_its_endpoint() {
+        let (_root, paths) = test_paths("services-restart-render");
+        let mut record = ManagedServiceRecord::new(
+            &paths,
+            "svc-qwen",
+            "lemonade",
+            "model-ref",
+            "canonical/model",
+            "127.0.0.1",
+            11435,
+            "managed",
+            999_999_999,
+            None,
+            None,
+            None,
+        );
+        "ready".clone_into(&mut record.status);
+
+        assert_eq!(
+            render_service_restart_result(&record),
+            "Local server restarted\n  service: svc-qwen\n  status: ready\n  endpoint: http://127.0.0.1:11435/v1\n"
+        );
     }
 
     #[test]

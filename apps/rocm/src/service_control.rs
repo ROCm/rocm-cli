@@ -3,11 +3,11 @@
 // SPDX-License-Identifier: MIT
 
 //! Stopping and restarting a managed local server: the process control behind
-//! `rocm services stop|restart` and the internal sandbox tool.
+//! `rocm services stop|restart` and the Ctrl-C stop of an attached `rocm serve`.
 //!
 //! The stop path reads the record through `services_text.rs`
-//! (`load_managed_service`, `read_managed_service_manifest`) and shapes the
-//! `stop_server` answer with its `internal_stop_server_value`. The spawn helpers
+//! (`load_managed_service`, `read_managed_service_manifest`) and reports what it
+//! did as that module's `ServiceStopReport`. The spawn helpers
 //! come from `service_launch.rs`, which does not import this module back; the
 //! keyless-respawn check on a restart is `rocm_core`'s shared guard
 //! (`ensure_public_service_has_endpoint_key`).
@@ -41,40 +41,9 @@ use crate::service_launch::{
     attach_background_stdio, detach_background_command, managed_service_process_command,
 };
 use crate::services_text::{
-    internal_stop_server_value, load_managed_service, read_managed_service_manifest,
+    ServiceStopReport, load_managed_service, read_managed_service_manifest,
 };
-use crate::{SandboxToolArg, status_for_readiness};
-
-pub(crate) fn run_internal_sandbox_tool(
-    paths: &AppPaths,
-    tool: SandboxToolArg,
-    service_id: Option<String>,
-) -> Result<serde_json::Value> {
-    let output = match tool {
-        SandboxToolArg::StopServer => {
-            let service_id = service_id.context("stop_server requires --service-id")?;
-            internal_stop_server_value(stop_internal_managed_service(paths, &service_id)?)
-        }
-        SandboxToolArg::RestartServer => {
-            let service_id = service_id.context("restart_server requires --service-id")?;
-            let service = restart_internal_managed_service(paths, &service_id, None)?;
-            serde_json::json!({
-                "tool": tool.as_cli_value(),
-                "status": "restarted",
-                "mutating": true,
-                "service": service,
-            })
-        }
-    };
-    Ok(serde_json::json!({
-        "protocol": "rocmd-sandbox-run-v0",
-        "tool": tool.as_cli_value(),
-        "ok": true,
-        "ok_meaning": "sandbox wrapper completed; inspect output.status for the restricted tool result",
-        "isolation": "native_restricted",
-        "output": output,
-    }))
-}
+use crate::status_for_readiness;
 
 /// Terminate the processes recorded for a managed service through the routine
 /// `rocmd` shares, [`rocm_core::terminate_recorded_service_pids`], with
@@ -111,7 +80,14 @@ const fn scripted_stop_outcome() -> Option<rocm_core::TerminationOutcome> {
     None
 }
 
-fn stop_internal_managed_service(paths: &AppPaths, service_id: &str) -> Result<serde_json::Value> {
+/// Stop a managed service and report what happened: what `rocm services stop`
+/// and the Ctrl-C stop of an attached `rocm serve` run. The report says whether
+/// the stop is confirmed; an unconfirmed stop is not an `Err`, so the caller
+/// decides what it does with it.
+pub(crate) fn stop_internal_managed_service(
+    paths: &AppPaths,
+    service_id: &str,
+) -> Result<ServiceStopReport> {
     stop_internal_managed_service_with(paths, service_id, stop_recorded_processes)
 }
 
@@ -127,21 +103,19 @@ pub(crate) fn stop_internal_managed_service_with(
     paths: &AppPaths,
     service_id: &str,
     terminate: impl FnOnce(&ManagedServiceRecord) -> Vec<rocm_core::RecordedPidStop>,
-) -> Result<serde_json::Value> {
+) -> Result<ServiceStopReport> {
     stop_internal_managed_service_confirmed_with(paths, service_id, terminate)
-        .map(|(report, _)| report)
 }
 
-/// [`stop_internal_managed_service_with`], also returning whether the stop is
-/// confirmed: every process it handled is gone and the record still names
-/// them. The report's `status` cannot carry that on its own — a record that
-/// already read `stopped` keeps that status through a stop that confirmed
-/// nothing.
+/// The stop itself. The report's `stopped` says whether it is confirmed: every
+/// process it handled is gone and the record still names them. The report's
+/// `status` cannot carry that on its own — a record that already read
+/// `stopped` keeps that status through a stop that confirmed nothing.
 fn stop_internal_managed_service_confirmed_with(
     paths: &AppPaths,
     service_id: &str,
     terminate: impl FnOnce(&ManagedServiceRecord) -> Vec<rocm_core::RecordedPidStop>,
-) -> Result<(serde_json::Value, bool)> {
+) -> Result<ServiceStopReport> {
     let mut stopping = load_managed_service(paths, service_id)?;
     // Record the request on disk before anything is stopped, not only after.
     // From the engine `Stop` below until the last recorded process is confirmed
@@ -277,34 +251,17 @@ fn stop_internal_managed_service_confirmed_with(
     // only when this is set.
     let endpoint_key_kept =
         !all_stopped && endpoint_keys::endpoint_api_key(paths, &record.service_id).is_some();
-    let engine_stop = match engine_stop {
-        Ok(response) => serde_json::json!({
-            "attempted": true,
-            "stopped": response.stopped,
-            "graceful": response.graceful,
-        }),
-        Err(error) => serde_json::json!({
-            "attempted": true,
-            "error": error.to_string(),
-        }),
-    };
-    let report = serde_json::json!({
-        "service_id": service_id,
-        "status": record.status,
-        "engine_stop": engine_stop,
-        "signaled_pids": signaled_pids,
-        "pid_outcomes": stops
-            .iter()
-            .map(|stop| stop.report_entry())
-            .collect::<Vec<_>>(),
-        "record_changed": record_changed,
-        // A container engine is confirmed stopped by its own `Stop`; when that
-        // failed, the verdict is unconfirmed whatever the PIDs did.
-        "engine_stop_unconfirmed": !engine_stop_confirms,
-        "endpoint_key_kept": endpoint_key_kept,
-        "stopped": all_stopped,
-    });
-    Ok((report, all_stopped))
+    Ok(ServiceStopReport {
+        service_id: service_id.to_owned(),
+        status: record.status,
+        engine_stop_error: engine_stop.err().map(|error| error.to_string()),
+        signaled_pids,
+        pid_outcomes: stops,
+        record_changed,
+        engine_stop_unconfirmed: !engine_stop_confirms,
+        endpoint_key_kept,
+        stopped: all_stopped,
+    })
 }
 
 fn unload_lemonade_service_model(record: &ManagedServiceRecord) -> Result<()> {
@@ -537,21 +494,21 @@ fn restart_internal_managed_service_inner(
         service_id,
         record.port,
     )?;
-    let (stop_report, stopped) =
-        stop_internal_managed_service_confirmed_with(paths, service_id, terminate)
-            .with_context(|| format!("failed to stop `{service_id}` before restarting it"))?;
+    let stop_report = stop_internal_managed_service_confirmed_with(paths, service_id, terminate)
+        .with_context(|| format!("failed to stop `{service_id}` before restarting it"))?;
     // Starting a new engine is only safe once the old one is confirmed gone: a
     // survivor still holds the port and the GPU, so the new child would fail to
     // bind or contend for the device, and recording it would hide the survivor
     // from the next stop. The unconfirmed stop has already re-stamped its
     // marker and kept the endpoint key, so the liveness refresh finishes the
     // stop once the process does exit.
-    if !stopped {
+    if !stop_report.stopped {
         bail!(
             "did not restart `{service_id}`: its stop could not confirm that every recorded \
              process exited (signalled pids: {}), so no new engine was started; the stop \
              request stays recorded on the service",
-            stop_report["signaled_pids"]
+            // The list as it always read here, a JSON array: `[1234,5678]`.
+            serde_json::to_string(&stop_report.signaled_pids)?
         );
     }
     // Publish that a relaunch has begun before anything is restored or spawned.
@@ -1067,9 +1024,9 @@ mod tests {
 
     use super::*;
     use crate::runtime_services;
-    use crate::services_cmd::finish_service_action;
+    use crate::services_cmd::finish_service_stop;
     use crate::services_text::tests::assert_no_retry_line;
-    use crate::services_text::{process_check_command, render_service_action_result};
+    use crate::services_text::{process_check_command, render_service_stop_result};
     use crate::tests::{
         NEW_RUNTIME_KEY, OLD_RUNTIME_KEY, ScopedTestEnv, plant_service_record_on_runtime,
         test_paths,
@@ -1533,7 +1490,7 @@ mod tests {
         // The final-state gating is unchanged: an unconfirmed stop keeps the
         // marker it wrote up front.
         assert!(on_disk().stop_requested_unix_ms.is_some());
-        assert_eq!(report["signaled_pids"], serde_json::json!([]));
+        assert!(report.signaled_pids.is_empty());
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1595,7 +1552,7 @@ mod tests {
         let on_disk = raw_manifest(&paths, service_id);
         let key = endpoint_keys::endpoint_api_key(&paths, service_id);
         let _ = fs::remove_dir_all(root);
-        assert_eq!(report["status"], "recovering", "{report}");
+        assert_eq!(report.status, "recovering", "{report:?}");
         assert_eq!(on_disk.status, "recovering");
         assert_eq!(on_disk.supervisor_pid, 4_242_424, "the restart's PID stays");
         assert!(
@@ -1657,7 +1614,7 @@ mod tests {
             let on_disk = raw_manifest(&paths, service_id);
             let key = endpoint_keys::endpoint_api_key(&paths, service_id);
             let _ = fs::remove_dir_all(root);
-            assert_eq!(report["stopped"], true, "{status}: {report}");
+            assert!(report.stopped, "{status}: {report:?}");
             assert_eq!(on_disk.status, "stopped", "{status}");
             assert_eq!(
                 on_disk.stop_requested_unix_ms, None,
@@ -1747,7 +1704,7 @@ mod tests {
         let on_disk = raw_manifest(&paths, service_id);
         let key = endpoint_keys::endpoint_api_key(&paths, service_id);
         let _ = fs::remove_dir_all(root);
-        assert_eq!(report["status"], "starting", "{report}");
+        assert_eq!(report.status, "starting", "{report:?}");
         assert_eq!(on_disk.status, "starting", "the restart's status stays");
         assert_eq!(key.as_deref(), Some("key-123"), "the key is kept");
     }
@@ -1786,10 +1743,10 @@ mod tests {
         .unwrap();
         let _ = fs::remove_dir_all(root);
 
-        assert_eq!(report["stopped"], false, "{report}");
+        assert!(!report.stopped, "{report:?}");
         assert_eq!(on_disk.status, "starting", "the relaunch's status stays");
         assert_eq!(key.as_deref(), Some("key-123"), "its key is kept");
-        assert_eq!(untouched["stopped"], true, "{untouched}");
+        assert!(untouched.stopped, "{untouched:?}");
     }
 
     /// The interleaving the empty-relaunch guard above must not mistake for a
@@ -1838,7 +1795,7 @@ mod tests {
             let on_disk = raw_manifest(&paths, service_id);
             let key = endpoint_keys::endpoint_api_key(&paths, service_id);
             let _ = fs::remove_dir_all(root);
-            assert_eq!(report["stopped"], true, "{status}: {report}");
+            assert!(report.stopped, "{status}: {report:?}");
             assert_eq!(on_disk.status, "stopped", "{status}");
             assert_eq!(on_disk.stop_requested_unix_ms, None, "{status}");
             assert_eq!(key, None, "{status}: the key goes with the confirmed stop");
@@ -1883,7 +1840,7 @@ mod tests {
 
         let on_disk = raw_manifest(&paths, service_id);
         let _ = fs::remove_dir_all(root);
-        assert_eq!(report["stopped"], false, "{report}");
+        assert!(!report.stopped, "{report:?}");
         assert_eq!(on_disk.status, "recovering", "the relaunch's status stays");
         assert_eq!(on_disk.restart_count, 1);
     }
@@ -1914,16 +1871,15 @@ mod tests {
         let on_disk = raw_manifest(&paths, service_id);
         let key = endpoint_keys::endpoint_api_key(&paths, service_id);
         let _ = fs::remove_dir_all(root);
-        assert!(report["engine_stop"]["error"].is_string(), "{report}");
+        assert!(report.engine_stop_error.is_some(), "{report:?}");
         // Unconfirmed: the marker is re-stamped and the key kept for the liveness
         // refresh to settle, rather than cleared as for a confirmed stop.
         assert!(on_disk.stop_requested_unix_ms.is_some());
         assert_eq!(key.as_deref(), Some("key-123"), "the key is kept");
         // The report gives the engine's failed stop as its reason, since no
         // PID outcome and no record change explains it.
-        assert_eq!(report["engine_stop_unconfirmed"], true, "{report}");
-        let rendered =
-            render_service_action_result("stop_server", &internal_stop_server_value(report));
+        assert!(report.engine_stop_unconfirmed, "{report:?}");
+        let rendered = render_service_stop_result(&report);
         assert!(
             rendered.contains("Local server stop not confirmed"),
             "{rendered}"
@@ -1957,7 +1913,7 @@ mod tests {
         let on_disk = raw_manifest(&paths, service_id);
         let key = endpoint_keys::endpoint_api_key(&paths, service_id);
         let _ = fs::remove_dir_all(root);
-        assert_eq!(report["status"], "stopped", "{report}");
+        assert_eq!(report.status, "stopped", "{report:?}");
         assert_eq!(on_disk.status, "stopped");
         assert_eq!(on_disk.stop_requested_unix_ms, None);
         assert!(
@@ -1974,12 +1930,11 @@ mod tests {
         // `rocm services stop --yes` printed "Local server stopped" and exited 0
         // from the tool name alone, even when the stop could not confirm the
         // recorded process gone and so kept the record, its stop request and
-        // the endpoint key. The answer now carries the stop's own verdict: the
+        // the endpoint key. The report now carries the stop's own verdict: the
         // message, the exit and the state on disk are checked together here.
-        // In the `stop_server` answer (`internal_stop_server_value`) the verdict
-        // is `status` and `result.stopped`: `result.status` is the record's own
-        // status, which a liveness refresh may already have read as `stopped`.
-        // An unconfirmed stop fails `rocm services stop` and an attached
+        // The verdict is the report's `stopped`: its `status` is the record's
+        // own status, which a liveness refresh may already have read as
+        // `stopped`. An unconfirmed stop fails `rocm services stop` and an attached
         // `rocm serve`'s Ctrl-C stop (`finish_attached_stop` in
         // service_launch/attach.rs).
         let (root, paths) = test_paths("services-stop-unconfirmed");
@@ -1992,15 +1947,13 @@ mod tests {
             timed_out_termination(999_999_999)
         })
         .unwrap();
-        let answer = internal_stop_server_value(report);
-        let outcome = finish_service_action(&paths, "stop_server", service_id, &answer);
+        let outcome = finish_service_stop(&paths, service_id, &report);
 
         let on_disk = raw_manifest(&paths, service_id);
         let key = endpoint_keys::endpoint_api_key(&paths, service_id);
         let audit = last_audit_event(&paths);
         let _ = fs::remove_dir_all(root);
-        assert_eq!(answer["status"], "stop_unconfirmed", "{answer}");
-        assert_eq!(answer["result"]["stopped"], false, "{answer}");
+        assert!(!report.stopped, "{report:?}");
         let rendered = format!(
             "{:#}",
             outcome.expect_err("an unconfirmed stop must not exit as a success")
@@ -2090,6 +2043,16 @@ mod tests {
         vec![stop_of(pid, rocm_core::TerminationOutcome::TimedOut)]
     }
 
+    /// The `pid_outcomes` a stop lists, as the `{pid, role, outcome}` entries
+    /// `rocmd`'s `stop_server` reports for the same record.
+    fn pid_outcome_entries(report: &ServiceStopReport) -> serde_json::Value {
+        report
+            .pid_outcomes
+            .iter()
+            .map(|stop| stop.report_entry())
+            .collect()
+    }
+
     /// The most recent audit event written under `paths`.
     fn last_audit_event(paths: &AppPaths) -> serde_json::Value {
         let text = fs::read_to_string(paths.audit_events_path()).expect("audit log");
@@ -2114,8 +2077,7 @@ mod tests {
             )]
         })
         .unwrap();
-        let answer = internal_stop_server_value(report);
-        let outcome = finish_service_action(&paths, "stop_server", service_id, &answer);
+        let outcome = finish_service_stop(&paths, service_id, &report);
 
         let on_disk = raw_manifest(&paths, service_id);
         let key = endpoint_keys::endpoint_api_key(&paths, service_id);
@@ -2156,8 +2118,7 @@ mod tests {
             timed_out_termination(999_999_999)
         })
         .unwrap();
-        let answer = internal_stop_server_value(report);
-        let outcome = finish_service_action(&paths, "stop_server", service_id, &answer);
+        let outcome = finish_service_stop(&paths, service_id, &report);
         let _ = fs::remove_dir_all(root);
         let rendered = format!("{:#}", outcome.expect_err("unconfirmed"));
         assert!(
@@ -2189,8 +2150,7 @@ mod tests {
             ]
         })
         .unwrap();
-        let answer = internal_stop_server_value(report);
-        let outcome = finish_service_action(&paths, "stop_server", service_id, &answer);
+        let outcome = finish_service_stop(&paths, service_id, &report);
         let _ = fs::remove_dir_all(root);
         let rendered = format!("{:#}", outcome.expect_err("unconfirmed"));
         assert_no_retry_line(&rendered);
@@ -2215,13 +2175,12 @@ mod tests {
             timed_out_termination(999_999_999)
         })
         .unwrap();
-        let answer = internal_stop_server_value(report);
-        let outcome = finish_service_action(&paths, "stop_server", service_id, &answer);
+        let outcome = finish_service_stop(&paths, service_id, &report);
         let on_disk = raw_manifest(&paths, service_id);
         let key = endpoint_keys::endpoint_api_key(&paths, service_id);
         let _ = fs::remove_dir_all(root);
         let rendered = format!("{:#}", outcome.expect_err("unconfirmed"));
-        assert_eq!(answer["result"]["endpoint_key_kept"], false, "{answer}");
+        assert!(!report.endpoint_key_kept, "{report:?}");
         assert!(
             rendered
                 .lines()
@@ -2251,8 +2210,7 @@ mod tests {
             bare_termination(Vec::new(), true)
         })
         .unwrap();
-        let answer = internal_stop_server_value(report);
-        let outcome = finish_service_action(&paths, "stop_server", service_id, &answer);
+        let outcome = finish_service_stop(&paths, service_id, &report);
         let _ = fs::remove_dir_all(root);
         let rendered = format!(
             "{:#}",
@@ -2281,13 +2239,12 @@ mod tests {
             bare_termination(vec![4242], true)
         })
         .unwrap();
-        let answer = internal_stop_server_value(report);
-        let outcome = finish_service_action(&paths, "stop_server", service_id, &answer);
+        let outcome = finish_service_stop(&paths, service_id, &report);
 
         let on_disk = raw_manifest(&paths, service_id);
         let key = endpoint_keys::endpoint_api_key(&paths, service_id);
         let _ = fs::remove_dir_all(root);
-        assert_eq!(answer["status"], "stopped", "{answer}");
+        assert!(report.stopped, "{report:?}");
         let rendered = outcome.expect("a confirmed stop succeeds");
         assert!(rendered.contains("Local server stopped"), "{rendered}");
         assert!(rendered.contains("stopped processes: 1"), "{rendered}");
@@ -2341,7 +2298,7 @@ mod tests {
         let signalled_in_all = signalled.borrow().clone();
         let _ = fs::remove_dir_all(root);
 
-        assert_eq!(first["stopped"], true, "{first}");
+        assert!(first.stopped, "{first:?}");
         assert_eq!(
             signalled_by_first,
             vec![
@@ -2365,9 +2322,9 @@ mod tests {
             signalled_in_all, signalled_by_first,
             "the second stop reached a PID the first one had already stopped"
         );
-        assert_eq!(second["stopped"], true, "{second}");
-        assert_eq!(second["signaled_pids"], serde_json::json!([]), "{second}");
-        assert_eq!(second["pid_outcomes"], serde_json::json!([]), "{second}");
+        assert!(second.stopped, "{second:?}");
+        assert!(second.signaled_pids.is_empty(), "{second:?}");
+        assert!(second.pid_outcomes.is_empty(), "{second:?}");
         assert_eq!(after_second.status, "stopped");
         assert_eq!(after_second.supervisor_pid, 0);
         assert_eq!(after_second.engine_pid, None);
@@ -2419,7 +2376,7 @@ mod tests {
 
         // Nothing was confirmed gone, so the record still names what survived:
         // that is the only thing a later stop can find them by.
-        assert_eq!(first["stopped"], false, "{first}");
+        assert!(!first.stopped, "{first:?}");
         assert_eq!(after_first.supervisor_pid, supervisor_pid);
         assert_eq!(after_first.supervisor_start_ticks, Some(5));
         assert_eq!(after_first.engine_pid, Some(engine_pid));
@@ -2441,7 +2398,7 @@ mod tests {
         endpoint_keys::store_endpoint_api_key(&paths, service_id, "key-123").unwrap();
 
         let result = restart_internal_managed_service_with(&paths, service_id, None, |_| {
-            bare_termination(vec![999_999_999], false)
+            bare_termination(vec![999_999_998, 999_999_999], false)
         });
 
         let on_disk = raw_manifest(&paths, service_id);
@@ -2452,7 +2409,10 @@ mod tests {
         let rendered = format!("{error:#}");
         assert!(rendered.contains("could not confirm"), "{rendered}");
         assert!(rendered.contains("no new engine was started"), "{rendered}");
-        assert!(rendered.contains("999999999"), "names the pids: {rendered}");
+        assert!(
+            rendered.contains("(signalled pids: [999999998,999999999])"),
+            "names the pids as a list: {rendered}"
+        );
         // The claims in that message, checked against the state they describe.
         assert!(
             !log_created,
@@ -3606,7 +3566,7 @@ mod tests {
             Some("key-123"),
             "the key the restart restored for its child is not the older stop's to delete"
         );
-        assert_eq!(report["stopped"], false, "{report}");
+        assert!(!report.stopped, "{report:?}");
         assert_eq!(on_disk.restart_count, 0, "nothing was published");
         Ok(())
     }
@@ -4192,7 +4152,7 @@ mod tests {
 
     /// Run the production stop of a record naming `supervisor` and `engine`,
     /// and return its report.
-    fn stop_report_for(name: &str, supervisor: u32, engine: Option<u32>) -> serde_json::Value {
+    fn stop_report_for(name: &str, supervisor: u32, engine: Option<u32>) -> ServiceStopReport {
         let (root, paths) = test_paths(name);
         paths.ensure().unwrap();
         let service_id = "svc-stop-through-the-shared-routine";
@@ -4217,14 +4177,14 @@ mod tests {
         );
 
         assert_eq!(
-            report["pid_outcomes"],
+            pid_outcome_entries(&report),
             serde_json::json!([
                 {"pid": ABSENT_SUPERVISOR_PID, "role": "supervisor", "outcome": "already_gone"},
                 {"pid": ABSENT_ENGINE_PID, "role": "engine", "outcome": "already_gone"},
             ])
         );
-        assert_eq!(report["signaled_pids"], serde_json::json!([]));
-        assert_eq!(report["stopped"], true);
+        assert!(report.signaled_pids.is_empty());
+        assert!(report.stopped);
     }
 
     #[test]
@@ -4236,7 +4196,7 @@ mod tests {
         );
 
         assert_eq!(
-            report["pid_outcomes"],
+            pid_outcome_entries(&report),
             serde_json::json!([
                 {"pid": ABSENT_SUPERVISOR_PID, "role": "supervisor_and_engine", "outcome": "already_gone"},
             ])
@@ -4254,18 +4214,17 @@ mod tests {
         let report = stop_report_for("managed-stop-own-pid", own, Some(ABSENT_ENGINE_PID));
 
         assert_eq!(
-            report["pid_outcomes"],
+            pid_outcome_entries(&report),
             serde_json::json!([
                 {"pid": own, "role": "supervisor", "outcome": "self"},
                 {"pid": ABSENT_ENGINE_PID, "role": "engine", "outcome": "already_gone"},
             ])
         );
-        assert_eq!(
-            report["signaled_pids"],
-            serde_json::json!([]),
+        assert!(
+            report.signaled_pids.is_empty(),
             "the stopping process is never signalled"
         );
-        assert_eq!(report["stopped"], true);
+        assert!(report.stopped);
     }
 
     #[test]
@@ -4275,10 +4234,10 @@ mod tests {
         let report = stop_report_for("managed-stop-only-own-pid", own, None);
 
         assert_eq!(
-            report["pid_outcomes"],
+            pid_outcome_entries(&report),
             serde_json::json!([{"pid": own, "role": "supervisor", "outcome": "self"}])
         );
-        assert_eq!(report["stopped"], true);
+        assert!(report.stopped);
     }
 
     /// The `self` row is not one of the outcomes that leave a stop unconfirmed,
@@ -4305,8 +4264,7 @@ mod tests {
             ]
         })
         .unwrap();
-        let answer = internal_stop_server_value(report);
-        let outcome = finish_service_action(&paths, "stop_server", service_id, &answer);
+        let outcome = finish_service_stop(&paths, service_id, &report);
         let _ = fs::remove_dir_all(root);
         let rendered = format!("{:#}", outcome.expect_err("unconfirmed"));
 
@@ -4397,7 +4355,7 @@ mod tests {
             )]
         })
         .unwrap();
-        assert_eq!(report["stopped"], false, "{report}");
+        assert!(!report.stopped, "{report:?}");
         let (mut record, _) = read_managed_service_manifest(&paths, service_id).unwrap();
         assert!(
             record.stop_requested_unix_ms.is_some(),
@@ -4445,7 +4403,7 @@ mod tests {
             vec![stop_of(4242, rocm_core::TerminationOutcome::Unverified)]
         })
         .unwrap();
-        assert_eq!(report["stopped"], false, "{report}");
+        assert!(!report.stopped, "{report:?}");
         let (mut record, _) = read_managed_service_manifest(&paths, service_id).unwrap();
         assert_eq!(
             record.supervisor_pid, 4242,
@@ -4490,8 +4448,8 @@ mod tests {
             visited.is_empty(),
             "a later stop reached a PID the listing had observed gone: {visited:?}"
         );
-        assert_eq!(second["stopped"], true, "{second}");
-        assert_eq!(second["pid_outcomes"], serde_json::json!([]), "{second}");
+        assert!(second.stopped, "{second:?}");
+        assert!(second.pid_outcomes.is_empty(), "{second:?}");
     }
 
     /// A stop whose recorded process was seen to exit but whose tree kill did not
@@ -4512,8 +4470,7 @@ mod tests {
             )]
         })
         .unwrap();
-        let answer = internal_stop_server_value(report);
-        let outcome = finish_service_action(&paths, "stop_server", service_id, &answer);
+        let outcome = finish_service_stop(&paths, service_id, &report);
         let on_disk = raw_manifest(&paths, service_id);
         let key = endpoint_keys::endpoint_api_key(&paths, service_id);
         // What the report says about the warning, checked against what happens
@@ -4528,7 +4485,7 @@ mod tests {
         .unwrap();
         let _ = fs::remove_dir_all(root);
 
-        assert_eq!(answer["status"], "stop_unconfirmed", "{answer}");
+        assert!(!report.stopped, "{report:?}");
         let rendered = format!("{:#}", outcome.expect_err("not a confirmed stop"));
         assert!(
             rendered.contains(
@@ -4540,9 +4497,9 @@ mod tests {
             rendered.contains("rocm does not keep this warning, so a later stop or listing will find the process gone and report the stop confirmed"),
             "the report must not imply the warning outlives this run: {rendered}"
         );
-        assert_eq!(
-            later["stopped"], true,
-            "the claim the report makes is true: {later}"
+        assert!(
+            later.stopped,
+            "the claim the report makes is true: {later:?}"
         );
         assert!(
             !rendered.contains("still running: process")
@@ -4591,7 +4548,7 @@ mod tests {
             let key = endpoint_keys::endpoint_api_key(&paths, service_id);
             let _ = fs::remove_dir_all(root);
 
-            assert_eq!(report["stopped"], confirmed, "{engine:?}: {report}");
+            assert_eq!(report.stopped, confirmed, "{engine:?}: {report:?}");
             if confirmed {
                 assert_eq!(on_disk.status, "stopped");
                 assert_eq!(
@@ -4623,8 +4580,7 @@ mod tests {
             })
         })
         .unwrap();
-        let answer = internal_stop_server_value(report);
-        let outcome = finish_service_action(&paths, "stop_server", service_id, &answer);
+        let outcome = finish_service_stop(&paths, service_id, &report);
         let on_disk = raw_manifest(&paths, service_id);
         let key = endpoint_keys::endpoint_api_key(&paths, service_id);
         let _ = fs::remove_dir_all(root);
