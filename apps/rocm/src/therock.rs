@@ -1613,6 +1613,15 @@ mod tests {
     }
 
     #[test]
+    fn gfx902_and_gfx909_resolve_to_no_family_instead_of_the_datacenter_one() {
+        // gfx902 (Raven Ridge) and gfx909 (Picasso) are APUs too. They used to
+        // normalize to `gfx90X-dcgpu` the same way gfx90c once did.
+        // ROCm/rocm-cli#519.
+        assert_eq!(normalize_therock_family("gfx902"), None);
+        assert_eq!(normalize_therock_family("gfx909"), None);
+    }
+
+    #[test]
     fn canonical_channels_use_only_their_aggregate_streams() {
         let release = resolve_source(TheRockChannel::Release, SourceLayout::Canonical);
         assert_eq!(

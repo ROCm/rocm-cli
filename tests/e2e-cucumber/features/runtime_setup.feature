@@ -439,7 +439,7 @@ Feature: Runtime configuration
   # name gfx90c on its own, the explicit door would keep refusing from its own
   # copy of the target name and this scenario would stay green through exactly
   # the regression it exists to catch. Both halves of that are measured, not
-  # assumed -- see the mutant list above `gfx_target_has_no_rocm_build_names_only_gfx90c`
+  # assumed -- see the mutant list above `gfx_target_has_no_rocm_build_names_gfx90c`
   # in crates/rocm-core/src/gfx_target.rs. The direct, non-transitive evidence about the mapping is
   # the unit tests, and `no_rocm_build_implies_no_therock_family` is what keeps
   # the predicate from drifting away from it.
@@ -1097,3 +1097,29 @@ Feature: Runtime configuration
     Then the install fails
     And the failure names the step that read the package index and says the index answered not found
     And the preview installed no runtime
+
+  # gfx902 (Raven Ridge) and gfx909 (Picasso) -- Vega iGPUs in Ryzen 2000/3000
+  # APUs -- have no TheRock build either, the same as gfx90c (runtime-19). They
+  # used to fall into the same loose `gfx90` arm and normalize to the
+  # data-center family `gfx90X-dcgpu`, so a Raven Ridge or Picasso laptop
+  # resolved a data-center SDK for a mobile iGPU, and
+  # `preferred_serve_engine_for_therock_family` preferred vLLM for it on
+  # Linux/WSL on top of that. ROCm/rocm-cli#519.
+  #
+  # This mirrors runtime-19 exactly, down to the reasoning for the `--family`
+  # door over the detected-host one: no CI runner has a Raven Ridge/Picasso
+  # APU, and detection reads real sysfs/WMI with no override to fake a target
+  # with (see `detect_host_gfx_target`), so the honest end-to-end coverage is
+  # the refusal through `--family`, not host detection. One scenario covers
+  # both gfx902 and gfx909 (see
+  # `gfx_target_has_no_rocm_build_also_names_raven_ridge_and_picasso` and
+  # `normalize_therock_family_has_no_family_for_raven_ridge_and_picasso` in
+  # crates/rocm-core/src/gfx_target.rs for the unit-level coverage of gfx909);
+  # this scenario is about the `--family` door reaching the user intact, which
+  # is identical for either target.
+  @id:runtime-install-sdk-refuses-unsupported-apu-target-gfx902
+  Scenario: runtime-51 - Asking for the Raven Ridge APU target ROCm does not build is refused outright
+    When the user dry-runs an SDK install for the gfx902 Raven Ridge APU
+    Then the install is refused as having no ROCm build for the gfx902 APU
+    And the refusal offers no package family to install instead
+    And the refusal points at examining what this host supports

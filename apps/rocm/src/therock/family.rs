@@ -637,14 +637,26 @@ mod tests {
     /// tier, not a private re-derivation of it.
     ///
     /// Every case is one `gpu_support_level` answers, so a change there has to
-    /// come through here: `gfx90c` is the recognized-with-no-ROCm-build tier
-    /// and is refused; a covered target is `RocmHip` and is not; an
-    /// unrecognized one is `Unknown`, a gap in this build's catalog rather
-    /// than a fact about the card, and refusing it would be the exact false
-    /// claim `GpuSupportLevel`'s doc comment exists to prevent.
+    /// come through here: `gfx90c`, `gfx902` and `gfx909` are the
+    /// recognized-with-no-ROCm-build tier and are refused (ROCm/rocm-cli#519);
+    /// a covered target is `RocmHip` and is not; an unrecognized one is
+    /// `Unknown`, a gap in this build's catalog rather than a fact about the
+    /// card, and refusing it would be the exact false claim `GpuSupportLevel`'s
+    /// doc comment exists to prevent.
     #[test]
     fn the_install_refusal_gate_is_the_classifiers_vulkan_only_tier() {
-        for refused in ["gfx90c", "GFX90C", "gfx90c:xnack-", " gfx90c "] {
+        for refused in [
+            "gfx90c",
+            "GFX90C",
+            "gfx90c:xnack-",
+            " gfx90c ",
+            "gfx902",
+            "GFX902",
+            "gfx902:xnack-",
+            "gfx909",
+            "GFX909",
+            "gfx909:xnack-",
+        ] {
             assert!(
                 target_is_vulkan_only(refused),
                 "`{refused}` is the Vulkan-only tier and install must refuse it"
@@ -927,6 +939,31 @@ mod tests {
                 !message.contains(family),
                 "asking for gfx90c must not resolve or offer `{family}`: {message}"
             );
+        }
+    }
+
+    /// Asking for gfx902 (Raven Ridge) or gfx909 (Picasso) by name must fail
+    /// too, by the same construction as `gfx90c` above. ROCm/rocm-cli#519.
+    #[test]
+    fn requesting_raven_ridge_or_picasso_by_name_fails_instead_of_installing_another_family() {
+        for target in ["gfx902", "gfx909"] {
+            let (_root, paths) = test_paths(&format!("resolve-family-{target}-override"));
+            let error = resolve_family(&paths, Some(target))
+                .expect_err("--family must not resolve to any package family");
+            let message = error.to_string();
+            assert!(message.contains("no ROCm SDK build"), "{message}");
+            assert!(message.contains(&format!("`{target}`")), "{message}");
+            assert!(message.contains("--family"), "{message}");
+            assert!(
+                message.contains("no other family was substituted"),
+                "{message}"
+            );
+            for family in known_therock_families() {
+                assert!(
+                    !message.contains(family),
+                    "asking for {target} must not resolve or offer `{family}`: {message}"
+                );
+            }
         }
     }
 
