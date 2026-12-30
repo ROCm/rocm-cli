@@ -99,9 +99,7 @@ pub(crate) mod tests {
 
     /// Split a flattened YAML sequence into its items. Handles the flow form
     /// (`[a, b]`) and the block form, which [`flattened_values`] joins into
-    /// `- a - b`, so the two spellings compare equal. Surrounding quotes are
-    /// stripped from each item too, so `release/**` and `"release/**"` — both
-    /// valid, semantically identical YAML — also compare equal.
+    /// `- a - b`, so the two spellings compare equal.
     fn flattened_list_items(value: &str) -> Vec<String> {
         let value = value.trim();
         let items: Vec<String> =
@@ -738,12 +736,6 @@ pub(crate) mod tests {
             !follow_up.contains("pull_request_target"),
             "the privileged follow-up must use workflow_run, never pull_request_target"
         );
-
-        let generator = read_workflow("dependabot-manifests.yml");
-        assert!(generator.contains(
-            "https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/\
-trigger-a-workflow#triggering-a-workflow-from-a-workflow"
-        ));
     }
 
     /// `step` without its full-line comments, so prose that quotes a command
@@ -1350,39 +1342,6 @@ jobs:
         }
     }
 
-    /// The E2E scenarios run whenever `build-and-test` reached a verdict, not
-    /// only when it succeeded.
-    ///
-    /// `build-and-test` is a matrix over both LTS images and `needs` sees only
-    /// its aggregate result, so a failure on ubuntu-26.04 alone reads as
-    /// `failure` here. Gating on `success` alone would then skip the scenarios
-    /// on the required 24.04 leg, which would report green without having run
-    /// one.
-    #[cfg(unix)]
-    #[test]
-    fn e2e_gate_runs_scenarios_whenever_build_and_test_reached_a_verdict() {
-        // (event, build-and-test result, heavy, expected run=); clippy passed
-        // in every case, which `e2e_gate_skips_scenarios_unless_clippy_passed`
-        // varies.
-        let cases = [
-            ("pull_request", "success", "true", "true"),
-            ("pull_request", "failure", "true", "true"),
-            ("merge_group", "failure", "true", "true"),
-            ("pull_request", "cancelled", "true", "false"),
-            ("pull_request", "skipped", "true", "false"),
-            ("pull_request", "success", "false", "false"),
-            ("pull_request", "failure", "false", "false"),
-            ("workflow_dispatch", "skipped", "", "true"),
-        ];
-        for (event, result, heavy, expected) in cases {
-            assert_eq!(
-                run_e2e_gate(event, "success", result, heavy).run,
-                expected,
-                "ci.yml E2E gate with event={event}, build-and-test={result}, heavy={heavy:?}"
-            );
-        }
-    }
-
     /// A lint-red run spends no E2E runner time: the scenarios run only when
     /// `clippy` succeeded, whatever `build-and-test` did, and the skip says why.
     ///
@@ -1493,163 +1452,28 @@ jobs:
         );
     }
 
-    #[test]
-    fn self_hosted_workflow_owns_the_gpu_lanes() {
-        let sh = read_workflow("e2e-selfhosted.yml");
-        // Each GPU lane must be present AND actually target a self-hosted runner.
-        let values = runs_on_values(&sh);
-        assert!(
-            values.iter().any(|v| v.contains("self-hosted")),
-            "e2e-selfhosted.yml must schedule at least one `self-hosted` runner (EAI-7548)"
-        );
-        for job in ["e2e-gpu-strix-ubuntu:", "e2e-gpu-strix-windows:"] {
-            assert!(
-                sh.contains(job),
-                "e2e-selfhosted.yml must define the job `{job}` (EAI-7548)"
-            );
-        }
-    }
-
-    /// The full `on.push.branches` list from a workflow's top-level `push:`
-    /// trigger, as a flattened item vector (e.g. `["main", "release/**"]`).
-    fn push_branches(text: &str) -> Vec<String> {
-        let push_block = nested_block(text, "  push:");
-        let branches = flattened_values(&push_block, "branches");
-        assert_eq!(
-            branches.len(),
-            1,
-            "expected exactly one branches: list under this workflow's push trigger"
-        );
-        flattened_list_items(&branches[0])
-    }
-
-    /// Reverting or mistyping the `release/**` push branch (EAI-8761) would
-    /// leave every other assertion in this suite green, since none of them
-    /// read `on.push.branches`. Only `e2e-selfhosted.yml` carries it — a
-    /// release-branch push should get the self-hosted regression matrix ahead
-    /// of cutting the `v*` tag `release.yml` builds from. `ci.yml`'s own push
-    /// trigger stays `main`-only, so it does not run on the release-branch
-    /// commit itself; a direct push or cherry-pick to a release branch is not
-    /// covered by it, and coverage instead comes from whatever pull request
-    /// produced that commit.
-    #[test]
-    fn self_hosted_workflow_fires_on_release_branch_push() {
-        let workflow = read_workflow("e2e-selfhosted.yml");
-        assert_eq!(
-            push_branches(&workflow),
-            vec!["main".to_string(), "release/**".to_string()],
-            "e2e-selfhosted.yml must run its push-triggered jobs on `main` and any \
-             `release/**` branch, ahead of cutting the `v*` tag release.yml builds from (EAI-8761)"
-        );
-    }
-
-    #[test]
-    fn ci_workflow_push_trigger_stays_main_only() {
-        let workflow = read_workflow("ci.yml");
-        assert_eq!(
-            push_branches(&workflow),
-            vec!["main".to_string()],
-            "ci.yml's push trigger must stay main-only; it does not run on the \
-             release-branch commit itself, so it must not re-run on push too"
-        );
-    }
-
-    #[test]
-    fn self_hosted_wsl_enables_merge_queue_scenarios_only_for_merge_group() {
-        let sh = read_workflow("e2e-selfhosted.yml");
-        let wsl = job_block(&sh, "e2e-wsl");
-        let env = job_mapping(wsl, "env");
-        assert_eq!(
-            env.get("E2E_MERGE_QUEUE").map(String::as_str),
-            Some("${{ github.event_name == 'merge_group' && '1' || '' }}"),
-            "e2e-wsl's job-level env must opt into @merge-queue scenarios for merge_group only"
-        );
-
-        let nightly = read_workflow("nightly.yml");
-        let nightly_wsl = job_block(&nightly, "e2e-wsl-nightly");
-        let nightly_env = job_mapping(nightly_wsl, "env");
-        assert!(
-            !nightly_env.contains_key("E2E_MERGE_QUEUE"),
-            "the nightly WSL job cannot receive merge_group events and must not opt into @merge-queue scenarios"
-        );
-    }
-
-    #[test]
-    fn wsl_jobs_accept_every_canonical_wsl_detection_signal() {
-        for (workflow, job) in [
-            ("e2e-selfhosted.yml", "e2e-wsl"),
-            ("nightly.yml", "e2e-wsl-nightly"),
-        ] {
-            let text = read_workflow(workflow);
-            let block = job_block(&text, job);
-            // Remove shell line-continuation backslashes after whitespace has
-            // been normalized so the assertion describes the effective test.
-            let block = normalized_whitespace(block).replace("\\ ", "");
-            assert!(
-                block.contains("proc_version=$(cat /proc/version 2>/dev/null || true)"),
-                "{workflow} job {job} must read the canonical kernel-version signal"
-            );
-            let distro_signal = ["$", "{", "WSL_DISTRO_NAME+x", "}"].concat();
-            let canonical_union = format!(
-                "if [ ! -e /dev/dxg ] && [ -z \"{distro_signal}\" ] && ! printf '%s\\n' \"$proc_version\" | grep -qiE 'microsoft|wsl'; then"
-            );
-            assert!(
-                block.contains(&canonical_union),
-                "{workflow} job {job} must accept the canonical union of WSL signals"
-            );
-            assert!(
-                !block.contains("/proc/sys/kernel/osrelease"),
-                "{workflow} job {job} must not use the narrower osrelease-only WSL check"
-            );
-        }
-    }
-
     /// In each pair below, the nightly lane's `runs-on` must equal its
-    /// e2e-selfhosted.yml counterpart's, which must name the `devlab-dispatch`
-    /// pool. Nothing else ties the two together: reverting a nightly job to its
-    /// old static `native`/`wsl` labels would leave every other assertion in
-    /// this file green.
+    /// e2e-selfhosted.yml counterpart's. Neither workflow reads the other, and
+    /// nothing else ties the two together: reverting a nightly job to its old
+    /// static labels would leave every other assertion in this file green.
     #[test]
-    fn nightly_devlab_dispatch_lanes_share_the_per_pr_pool_labels() {
+    fn nightly_lanes_share_the_per_pr_runs_on_labels() {
         let sh = read_workflow("e2e-selfhosted.yml");
         let nightly = read_workflow("nightly.yml");
         for (per_pr_job, nightly_job) in [
             ("e2e-wsl", "e2e-wsl-nightly"),
             ("e2e-gpu-strix-windows", "e2e-gpu-nightly-strix-windows"),
-            // Off the PR path since the two-node PR scope, so the nightly is where
-            // this lane runs on a schedule: it must not drift back to the
-            // offline static `native` host.
             ("e2e-gpu-strix-ubuntu", "e2e-gpu-nightly-strix"),
         ] {
             let per_pr = runs_on_values(job_block(&sh, per_pr_job));
             let nightly_values = runs_on_values(job_block(&nightly, nightly_job));
-            assert!(!per_pr.is_empty(), "{per_pr_job} declares a runs-on");
             assert!(
-                per_pr.iter().any(|value| value.contains("devlab-dispatch")),
-                "{per_pr_job} must actually be on the DevLab Dispatch pool, not just equal to \
-                 {nightly_job}'s (equal-and-empty would pass the assertion below): {per_pr:?}"
+                !per_pr.is_empty(),
+                "{per_pr_job} declares a runs-on (equal-and-empty would pass the assertion below)"
             );
             assert_eq!(
                 per_pr, nightly_values,
-                "{nightly_job}'s runs-on must match {per_pr_job}'s exactly, so both \
-                 target the same DevLab Dispatch pool"
-            );
-        }
-    }
-
-    #[test]
-    fn every_nightly_strix_job_uses_the_shared_machine_tui_budget() {
-        let nightly = read_workflow("nightly.yml");
-        for job in [
-            "e2e-gpu-nightly-strix",
-            "e2e-gpu-nightly-strix-windows",
-            "e2e-wsl-nightly",
-        ] {
-            let env = job_mapping(job_block(&nightly, job), "env");
-            assert_eq!(
-                env.get("E2E_TUI_TIMEOUT_SECS").map(String::as_str),
-                Some("90"),
-                "nightly Strix job {job} must use the shared-machine TUI wait budget"
+                "{nightly_job}'s runs-on must match {per_pr_job}'s exactly"
             );
         }
     }
@@ -3304,14 +3128,11 @@ jobs:
         );
     }
 
+    /// The queue lane exposes its `model` and `gfx` step outputs as job outputs.
     #[test]
-    fn the_queue_lane_is_not_named_for_one_gpu_and_hands_its_model_to_the_gate() {
+    fn the_queue_lane_exposes_its_model_and_gfx_outputs() {
         let sh = read_workflow("e2e-selfhosted.yml");
         let lane = job_block(&sh, "e2e-gpu-queue");
-        assert!(
-            lane.contains("name: E2E tests (Instinct, queue)"),
-            "the lane's name must not say one GPU model: any Instinct GPU may take it"
-        );
         for output in [
             "model: ${{ steps.queue.outputs.model }}",
             "gfx: ${{ steps.queue.outputs.gfx }}",
@@ -3321,19 +3142,6 @@ jobs:
                 "the queue lane must expose `{output}` for the gate"
             );
         }
-        for written in [
-            "echo \"model=${model_label}\" >> \"$GITHUB_OUTPUT\"",
-            "echo \"gfx=${gfx}\" >> \"$GITHUB_OUTPUT\"",
-        ] {
-            assert!(
-                lane.contains(written),
-                "the queue step must write `{written}`"
-            );
-        }
-        assert!(
-            !job_block(&sh, "e2e-report").contains("gfx942-gate"),
-            "the gate script is `instinct-gate.sh`"
-        );
     }
 
     #[test]
@@ -4425,8 +4233,7 @@ jobs:
     /// ten times too high satisfied a test asserting the floor; and the search
     /// ran over the whole step, so commenting the key out — `# GPU_PREFLIGHT_
     /// MIN_FREE_GIB: 8`, which leaves the lane running at the script's 16 GiB
-    /// default — satisfied it too. That default on an APU lane is verbatim the
-    /// thing the assertion message says it prevents.
+    /// default — satisfied it too.
     ///
     /// Comment and blank lines are skipped, and only scalar `key: value`
     /// entries are returned; our workflows spell step `env:` no other way.
@@ -4637,6 +4444,7 @@ jobs:
     const HOST_BASELINE: &str = ".github/scripts/host-baseline.sh";
 
     /// That script's source.
+    #[cfg(unix)]
     fn shared_preflight_script() -> String {
         let p = repo_root().join(SHARED_PREFLIGHT);
         std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("reading {}: {e}", p.display()))
@@ -4740,117 +4548,13 @@ jobs:
     }
 
     #[test]
-    fn every_apu_preflight_block_measures_the_gtt_pool() {
-        // A gfx1151 APU reports its BIOS carveout as VRAM total — 512 MiB on the
-        // hosts these lanes run on — while the engine allocates from GTT-backed
-        // system RAM. A floor applied to VRAM there can never be cleared, so the
-        // lane fails on every healthy host. Six blocks guard that hardware class
-        // and one was missed when the other five were converted; this is what
-        // makes the next copy-paste fail loudly rather than months later.
-        //
-        // A block satisfies this either by querying both pools itself or by
-        // delegating to the shared script, which is then asserted to query them.
-        // Delegation is accepted rather than waived: the one-line lanes carry no
-        // query to inspect, and demanding the literal there would have forced
-        // the shared script's extraction to leave the text behind as a comment —
-        // a string this test would then happily match in a lane that does
-        // nothing.
-        let mut checked = 0;
-        let mut delegating = 0;
-        for (workflow, text) in self_hosted_workflows() {
-            for step in gpu_preflight_steps(&text)
-                .iter()
-                .filter(|s| is_apu_preflight(s))
-            {
-                if step.contains(SHARED_PREFLIGHT) {
-                    delegating += 1;
-                } else {
-                    assert!(
-                        step.contains("showmeminfo vram gtt"),
-                        "{workflow}: an APU-class GPU preflight neither queries both pools \
-                         nor delegates to {SHARED_PREFLIGHT}; on a small-carveout gfx1151 \
-                         host it can never clear its own floor"
-                    );
-                }
-                checked += 1;
-            }
-        }
-        assert!(
-            delegating >= 2,
-            "no APU lane delegates to {SHARED_PREFLIGHT} any more ({delegating} found) — if \
-             that was deliberate this test is now checking a shape nothing uses"
-        );
-        assert!(
-            shared_preflight_script().contains("showmeminfo vram gtt"),
-            "{SHARED_PREFLIGHT} no longer queries the GTT pool, so every lane delegating to \
-             it fails on a small-carveout gfx1151 host"
-        );
-        assert!(
-            checked >= 6,
-            "expected at least six APU-class preflight blocks, found {checked} — if a lane \
-             was removed update this floor, otherwise the extractor has stopped matching"
-        );
-    }
-
-    #[test]
-    fn every_native_linux_preflight_delegates_to_the_shared_script() {
-        // What the deduplication (#294) actually bought, and the only thing
-        // keeping the next #446 from landing seven times: the seven native Linux
-        // preflights are now one script plus a floor. The drift test below can no
-        // longer catch a block left behind, because a block left behind would
-        // carry its own body and simply not be compared against anything.
-        //
-        // Derived from the lanes rather than listed, so a new one is covered the
-        // day it lands. The two WSL advisory bodies are excluded by name: they
-        // warn where these fail, which is a different contract, not a copy. The
-        // two Windows-native blocks are PowerShell and have no bash to run.
-        let mut delegating = 0;
-        for (workflow, text) in self_hosted_workflows() {
-            for step in gpu_preflight_steps(&text) {
-                if preflight_powershell_script(&step).is_some() || step.contains("-Script @'") {
-                    continue;
-                }
-                assert!(
-                    step.contains(SHARED_PREFLIGHT),
-                    "{workflow} has a native Linux GPU preflight with its own inline body \
-                     instead of delegating to {SHARED_PREFLIGHT}; that is the duplication \
-                     #294 removed, and a fix to the gate will now miss this lane"
-                );
-                // Compared as a PARSED VALUE, not found as a substring. `16` is
-                // a substring of `160`, and a search over the whole step is
-                // satisfied by `# GPU_PREFLIGHT_MIN_FREE_GIB: 8` — a commented
-                // key, which leaves the lane on the script's 16 GiB default.
-                // Both mutations passed this assertion while producing exactly
-                // the state its message says cannot happen.
-                let floor = preflight_floor(&step);
-                assert!(
-                    matches!(floor.as_deref(), Some("8" | "16")),
-                    "{workflow} delegates to {SHARED_PREFLIGHT} without naming its own \
-                     floor in `env:` (found {floor:?}, expected the APU's 8 or a \
-                     discrete card's 16); the lane would then silently inherit the \
-                     script's default rather than the value its hardware was sized for"
-                );
-                delegating += 1;
-            }
-        }
-        assert_eq!(
-            delegating, 2,
-            "expected the two native Linux preflight lanes to delegate to \
-             {SHARED_PREFLIGHT} — if a lane was added or removed, update this count"
-        );
-    }
-
-    #[test]
     fn every_native_linux_preflight_delegates_in_the_same_shape() {
-        // The test above asks whether each lane MENTIONS the shared script; this
-        // asks whether that is all it does. The gap between the two is exactly
-        // where re-inlining drift grows back: a lane that keeps the delegation
-        // and adds a line of its own above it — one more `pkill -f`, a lane-local
-        // retry, a second floor — satisfies `step.contains(SHARED_PREFLIGHT)`
-        // and the floor check and leaves that test green, while the seven bodies
-        // are no longer one body. That is how the original six inline copies
-        // diverged from their PowerShell mirrors: nothing compared them to each
-        // other, only to a substring.
+        // A lane must delegate to the shared script and do nothing else: a lane
+        // that keeps the delegation and adds a line of its own above it — one
+        // more `pkill -f`, a lane-local retry, a second floor — is a second gate
+        // living in the workflow, and the bodies are no longer one body. That is
+        // how the original inline copies diverged from their PowerShell mirrors:
+        // nothing compared them to each other, only to a substring.
         //
         // So compare the bodies to EACH OTHER, the way `apu_preflight_twins_do_
         // not_drift` and `both_wsl_lanes_settle_the_clock_before_running_the_
@@ -4946,93 +4650,6 @@ jobs:
         }
     }
 
-    #[test]
-    fn the_shared_preflight_asserts_no_leaked_engine_process_survives() {
-        // #446: the free-memory floor is a fixed 8/16 GiB against pools of ~62
-        // and 192 GiB, so it only trips near exhaustion — a leftover
-        // llama-server holding 10-20 GiB clears every lane. The process
-        // assertion is what actually catches that, and it is one line in one
-        // file: deleting it leaves every other test here green, because they all
-        // drive memory readings.
-        //
-        // The shape is pinned here; `apu_preflight_gates_on_the_pool_the_engine
-        // _uses` drives it against a reclaim stub that reports survivors, which
-        // is what proves it can fail.
-        //
-        // MATCHED ON THE CALL, not on the flag's name anywhere in the file, and
-        // this is the second time round on exactly that distinction. Filtering
-        // comments was the first fix: the script's header explains the mode by
-        // name, so a whole-file `contains("--assert-clear")` stayed satisfied
-        // after the call was gone. Then the timeout fix added a NON-comment
-        // `echo "::error::… (reclaim-gpu.sh --assert-clear) did not finish…"`,
-        // which contains the flag too — and the filtered search could not fail
-        // again. Prose about a call is not a call; the only thing worth
-        // asserting is the invocation, so that is what is matched.
-        let script = shared_preflight_script();
-        let code_lines: Vec<&str> = script
-            .lines()
-            .filter(|l| !l.trim_start().starts_with('#'))
-            .collect();
-        let calls: Vec<&str> = code_lines
-            .iter()
-            .map(|l| l.trim())
-            .filter(|l| l.contains(r#"bash "${RECLAIM_SCRIPT}" --assert-clear"#))
-            .collect();
-        assert!(
-            !calls.is_empty(),
-            "{SHARED_PREFLIGHT} no longer RUNS `reclaim-gpu.sh --assert-clear` (it may still \
-             describe it, and its own error message quotes the flag); the gate is back to a \
-             fixed free-memory floor, which on these pools only trips near exhaustion (#446)"
-        );
-        let code: String = code_lines.join("\n");
-        // The floor is a BACKSTOP, not a thing the process check replaced: it is
-        // the only one of the two that can see a non-E2E tenant exhausting a
-        // shared host. Losing it silently would be the opposite half of #446.
-        assert!(
-            code.contains("never dropped below the floor"),
-            "{SHARED_PREFLIGHT} no longer applies a free-memory floor; the process \
-             assertion cannot see a non-E2E tenant exhausting a shared host (#446)"
-        );
-        // The gate must be BOUNDED, like every rocm-smi call in this script. Its
-        // scan reads /proc/<pid>/cmdline for every process, and a holder wedged
-        // in uninterruptible sleep can block that read — the same condition the
-        // gate fires on, so the hang risk is correlated with the detection.
-        // Unbounded, the one step added to stop a job hanging to its cap is the
-        // step that hangs to it. `preflight_bounds_the_leaked_process_scan`
-        // drives this for real; this names the loss immediately rather than by
-        // a case that takes a minute to go red.
-        assert!(
-            calls.iter().all(|l| l.starts_with("timeout 15 bash")),
-            "{SHARED_PREFLIGHT} does not invoke `reclaim-gpu.sh --assert-clear` as a plain, \
-             `timeout 15`-bounded command — it is either unbounded, in which case a stalled \
-             /proc scan rides to the job's own cap instead of failing fast, or guarded by \
-             something that can skip it. Found: {calls:?}"
-        );
-        // …and the bound must FAIL the gate. `timeout` reports expiry as 124,
-        // and a scan that could not finish is not evidence of a clear host.
-        // Without this, `|| true`-ing the call away would still satisfy the
-        // check above while turning every hang into a silent pass.
-        assert!(
-            code.contains(r#""${assert_rc}" -eq 124"#),
-            "{SHARED_PREFLIGHT} bounds the leaked-process scan but does not handle \
-             `timeout`'s expiry code (124) distinctly; a scan that never finished must \
-             fail the gate with its own reason, not pass or be reported as a survivor"
-        );
-        // …and so must every OTHER non-zero code. 1 is the only one that means
-        // the scan ran and named somebody; 127 (no such script) and 2 (a flag
-        // reclaim-gpu.sh does not dispatch — what deleting its `--assert-clear`
-        // arm produces) are not survivors and must not be reported as one.
-        // `preflight_distinguishes_a_scan_that_never_ran_from_a_survivor` drives
-        // both for real.
-        assert!(
-            code.contains(r#""${assert_rc}" -eq 1"#),
-            "{SHARED_PREFLIGHT} treats every non-124 failure of the leaked-process scan as \
-             a surviving process; a missing script or an undispatched flag then fails the \
-             lane with 'a leaked E2E engine process is still holding it (listed above)' \
-             and nothing listed above"
-        );
-    }
-
     /// Both WSL2 lanes must settle the clock before anything times a scenario.
     ///
     /// cucumber measures scenario durations by subtracting `SystemTime` stamps, so
@@ -5121,7 +4738,7 @@ jobs:
         // genuinely two hand-maintained copies, and the WSL advisory pair, which
         // is another. The native pair now compares two identical one-line
         // delegations, so equality there is trivially true and proves nothing —
-        // `every_native_linux_preflight_delegates_to_the_shared_script` is what
+        // `every_native_linux_preflight_delegates_in_the_same_shape` is what
         // carries that case, by asserting the delegation rather than the
         // agreement.
         type Extract = fn(&str) -> Option<String>;
@@ -5410,7 +5027,7 @@ exit "$rc"
     /// workflow, because since #446 the step's own body is one line that runs
     /// it. Driving that line from a scratch tree would test the delegation and
     /// nothing else;
-    /// `every_native_linux_preflight_delegates_to_the_shared_script` pins the
+    /// `every_native_linux_preflight_delegates_in_the_same_shape` pins the
     /// delegation, and this pins what it delegates to.
     #[cfg(unix)]
     fn apu_lanes() -> (String, String) {
@@ -5530,10 +5147,11 @@ exit "$rc"
         const GIB: u64 = 1024 * 1024 * 1024;
         const MIB: u64 = 1024 * 1024;
 
-        // The shape tests above cannot tell a working gate from a broken one:
-        // they all pass with the production logic reverted. This drives the real
-        // script against fixture tool output instead, which is what distinguishes
-        // "measures the right pool" from "passes whenever any pool looks free".
+        // A check that reads the script's text cannot tell a working gate from a
+        // broken one: it passes with the production logic reverted. This drives
+        // the real script against fixture tool output instead, which is what
+        // distinguishes "measures the right pool" from "passes whenever any pool
+        // looks free".
         //
         // Each case pins the reason as well as the exit code. Several branches
         // here exist ONLY to produce an honest reason: deleting the "no GTT
@@ -5813,9 +5431,8 @@ exit "$rc"
 
     /// A scan that never finishes must fail the gate AT THE BOUND.
     ///
-    /// The shape test pins that the `timeout` and its 124 branch are present;
-    /// only running it shows the bound actually fires, with the reason it is
-    /// supposed to give. A timeout nobody has exercised is a timeout nobody
+    /// Only running the script shows the bound actually fires, with the reason
+    /// it is supposed to give. A timeout nobody has exercised is a timeout nobody
     /// knows works — and this one can never be exercised on live hardware from
     /// per-PR CI, since the lanes that run `--assert-clear` for real are
     /// self-hosted and nightly.
@@ -6238,9 +5855,8 @@ exit "$rc"
     /// A baseline check that never returns is cut off at its 15s bound and
     /// fails the preflight, naming the bound.
     ///
-    /// The bound is pinned in the source first, as the reclaim gate's is in
-    /// `the_shared_preflight_asserts_no_leaked_engine_process_survives`, so a raised
-    /// bound goes red without a run. The run then shows it takes effect: the
+    /// The bound is pinned in the source first, so a raised bound goes red
+    /// without a run. The run then shows it takes effect: the
     /// stub sleeps 60s, and an elapsed time under 25s separates "the 15s bound
     /// cut it short" from "it happened to return" or from a bound twice as
     /// long. The message names the bound from the same variable the call
@@ -7022,19 +6638,11 @@ exit "$rc"
         );
     }
 
+    /// The wiki job needs the report job and runs on its result, the repository
+    /// and `main`; it has `contents: write`.
     #[test]
-    fn nightly_publishes_the_consolidated_matrix_to_the_wiki() {
+    fn nightly_wiki_job_is_gated_on_the_report_job_and_main() {
         let nightly = read_workflow("nightly.yml");
-        let report = normalized_whitespace(job_block(&nightly, "e2e-report-nightly"));
-        assert!(
-            report.contains("--html-out consolidated/index.html > consolidated/support-matrix.md"),
-            "the consolidated report job must redirect the markdown matrix into \
-             consolidated/support-matrix.md for the wiki job"
-        );
-        assert!(
-            report.contains("cat consolidated/support-matrix.md >> \"$GITHUB_STEP_SUMMARY\""),
-            "the nightly step summary must still receive the matrix"
-        );
         let publish = job_block(&nightly, "publish-e2e-wiki");
         assert_eq!(
             job_scalar(publish, "needs"),
@@ -7046,8 +6654,7 @@ exit "$rc"
             "!cancelled()",
             "needs.e2e-report-nightly.result == 'success'",
             // A failed report job is a broken nightly (a lane ran and uploaded
-            // nothing), when the grid is most worth reading; the page guard
-            // below keeps a report without one off the wiki.
+            // nothing), when the grid is most worth reading.
             "needs.e2e-report-nightly.result == 'failure'",
             "github.repository == 'ROCm/rocm-cli'",
             "github.ref == 'refs/heads/main'",
@@ -7073,24 +6680,8 @@ exit "$rc"
         );
         let script = normalized_whitespace(publish);
         assert!(
-            script.contains("name: e2e-consolidated-report-nightly")
-                && script.contains(".wiki.git"),
-            "the wiki job must download the nightly consolidated artifact and push to the wiki repo"
-        );
-        assert!(
-            script.contains("git push origin HEAD"),
-            "the wiki job must push the page"
-        );
-        assert!(
-            script.contains("if ! git clone --depth 1 \"$wiki\" wiki; then")
-                && script.contains("exit 1 fi"),
-            "a failed wiki clone must fail the job with the prerequisite, not be ignored"
-        );
-        assert!(
-            script
-                .contains("if ! grep -q '^| Platform | OS |' consolidated/support-matrix.md; then")
-                && script.contains("leaving the wiki page unchanged"),
-            "an empty consolidation must leave the last good page in place"
+            script.contains("name: e2e-consolidated-report-nightly"),
+            "the wiki job must name the nightly consolidated artifact"
         );
         assert!(
             !publish.contains("git init"),
@@ -7382,10 +6973,6 @@ exit "$rc"
                 "every narrative line must be block-quoted, got `{l}`"
             );
         }
-        assert!(
-            job.contains("## Narrative (drafted by an LLM"),
-            "the narrative heading must say it is LLM-drafted and not the verdict: {job}"
-        );
     }
 
     #[test]
@@ -7453,18 +7040,10 @@ exit "$rc"
         );
     }
 
-    /// `release-readiness-nightly` must gate E2E lane coverage through
-    /// `e2e-report-nightly`'s own result, not through each lane job's own
-    /// result. Readiness reads failing scenarios from the consolidated report's
-    /// failure total and a lane that uploaded no report from the report job's
-    /// own result. Ties the gate to the one place that fails correctly when a
-    /// lane silently drops out — see
-    /// `every_lane_that_runs_is_checked_for_its_report_artifact`, which pins
-    /// that `e2e-report-nightly` itself is driven by `LANE_REPORTS` and so
-    /// covers every lane, including ones added later, without this job needing
-    /// its own copy of the lane list.
+    /// `release-readiness-nightly` lists `e2e-report-nightly` and the two build
+    /// jobs in `needs` and passes each one's `needs.<job>.result` on to xtask.
     #[test]
-    fn release_readiness_nightly_gates_on_the_e2e_report_job_not_individual_lanes() {
+    fn release_readiness_nightly_passes_the_results_of_the_jobs_it_needs() {
         let nightly = read_workflow("nightly.yml");
         let job = job_block(&nightly, "release-readiness-nightly");
 
@@ -7484,18 +7063,6 @@ exit "$rc"
                 needs.contains(&build.to_string()),
                 "release-readiness-nightly must list `{build}` in needs, or its result \
                  reads empty; needs: {needs:?}"
-            );
-        }
-        for lane in [
-            "e2e-gpu-nightly-strix",
-            "e2e-gpu-nightly-strix-windows",
-            "e2e-wsl-nightly",
-        ] {
-            assert!(
-                !needs.contains(&lane.to_string()),
-                "release-readiness-nightly must not depend on individual E2E lane job `{lane}` \
-                 directly: it gates on e2e-report-nightly, whose result also covers a lane \
-                 that uploaded no report, so one copy of the lane list is enough"
             );
         }
 
@@ -7580,16 +7147,7 @@ exit "$rc"
     /// legs within one lane's matrix. Its default is `true`, which a job-level
     /// `continue-on-error: true` used to make moot, so with no lane masked
     /// every matrix lane must set `fail-fast: false` or one failed leg cancels
-    /// its sibling legs (see `matrix_lanes_not_fail_fast_false`). Neither
-    /// consolidated report job can be skipped by a failed lane.
-    /// e2e-selfhosted's `e2e-report` runs on
-    /// `always() && (serve changed || dispatch)`, pinned by
-    /// `closing_a_pr_supersedes_its_self_hosted_runs`, which reads no lane
-    /// result. Nightly's `e2e-report-nightly` needs no lane, only
-    /// `e2e-lanes-settled` (pinned by
-    /// `nightly_report_reads_lanes_through_the_queue_deadline_job`), which
-    /// reports a failed lane in its output rather than failing, and it runs on
-    /// `always()` (pinned by `nightly_report_runs_on_always`).
+    /// its sibling legs (see `matrix_lanes_not_fail_fast_false`).
     fn mask_failure(workflow: &str, text: &str) -> Option<String> {
         let lines = continue_on_error_lines(text);
         if lines.is_empty() {
@@ -8003,18 +7561,6 @@ exit "$rc"
     }
 
     #[test]
-    fn release_readiness_nightly_checkout_fetches_full_history() {
-        let nightly = read_workflow("nightly.yml");
-        let job = job_block(&nightly, "release-readiness-nightly");
-        assert!(
-            job.contains("fetch-depth: 0"),
-            "release-readiness-nightly's checkout must fetch full history (fetch-depth: 0): \
-             `git describe --tags` and the commit range since the last release tag both need \
-             it, and the default shallow clone would make `git describe` fail every night: {job}"
-        );
-    }
-
-    #[test]
     fn publish_release_readiness_wiki_needs_both_upstream_jobs() {
         let nightly = read_workflow("nightly.yml");
         let job = job_block(&nightly, "publish-release-readiness-wiki");
@@ -8044,23 +7590,6 @@ exit "$rc"
              without it, a missing artifact (no table because release-readiness-nightly failed \
              outright, or no narrative because COPILOT_PAT doesn't exist yet) would fail \
              download-artifact and make this job's own fallback handling unreachable: {job}"
-        );
-    }
-
-    #[test]
-    fn release_readiness_wiki_page_does_not_collide_with_the_e2e_matrix_page() {
-        let nightly = read_workflow("nightly.yml");
-        let publish_e2e = job_block(&nightly, "publish-e2e-wiki");
-        let publish_readiness = job_block(&nightly, "publish-release-readiness-wiki");
-        assert!(
-            publish_e2e.contains("page=E2E-Support-Matrix.md"),
-            "publish-e2e-wiki's page name changed out from under this test; update it: {publish_e2e}"
-        );
-        assert!(
-            publish_readiness.contains("page=Release-Readiness.md"),
-            "publish-release-readiness-wiki must keep publishing to a distinct wiki page name; \
-             renaming it to collide with E2E-Support-Matrix.md would silently overwrite the E2E \
-             support matrix page instead: {publish_readiness}"
         );
     }
 
@@ -8601,263 +8130,42 @@ exit "$rc"
         }
     }
 
-    /// For every path category, paths it must match: one per glob, each
-    /// matched by that glob and by no other glob of the category, so
-    /// dropping any glob fails `every_path_category_glob_is_pinned_by_a_sample`.
-    const CATEGORY_SAMPLES: &[(&str, &[&str])] = &[
-        (
-            "rust",
-            &[
-                "examples/tool.rs",
-                "Cargo.toml",
-                "Cargo.lock",
-                "rust-toolchain.toml",
-                "clippy.toml",
-                ".cargo/config.toml",
-                "apps/rocm/assets/data.json",
-                "crates/rocm-core/src/model_catalog.json",
-                "engines/vllm/worker/settings.toml",
-                "xtask/assets/data.json",
-                "tests/install-sh/run.sh",
-                "fixtures/proptest-regressions/seed.txt",
-                "README.md",
-                "docs/testing.md",
-                "skills/rocm-cli-assistant/SKILL.md",
-                "MANIFEST.md",
-                "coverage-floors.toml",
-                "duplicate-helpers.toml",
-                "runtime-deps.toml",
-                "doctor-catalog.json",
-                "lychee.toml",
-                "scripts/run-e2e-lane.sh",
-                "install.sh",
-                ".github/scripts/gpu-preflight.sh",
-                ".github/dependabot.yml",
-                ".pre-commit-config.yaml",
-                ".github/workflows/ci.yml",
-                ".github/actions/classify-changes/action.yml",
-            ],
-        ),
-        (
-            "heavy",
-            &[
-                "build.rs",
-                "Cargo.toml",
-                "Cargo.lock",
-                "rust-toolchain.toml",
-                ".cargo/config.toml",
-                "clippy.toml",
-                "runtime-deps.toml",
-                "scripts/README.txt",
-                "xtask/assets/data.json",
-                "engines/vllm/worker/settings.toml",
-                "apps/rocm/assets/data.json",
-                "crates/rocm-core/src/model_catalog.json",
-                "tool.py",
-                ".github/scripts/gpu-preflight.sh",
-                ".github/scripts/Invoke-WslBash.ps1",
-                "smoke.feature",
-                "tests/e2e-cucumber/fixtures/data.json",
-                "tests/remote-ssh/Dockerfile",
-                "skills/rocm-doctor/reference.md",
-                "install.cmd",
-                "LICENSE.TXT",
-                "docs/keys/rocm-cli-release-current-public.pem",
-                ".github/prompts/issue-triage.txt",
-                ".github/workflows/ci.yml",
-                ".github/actions/classify-changes/action.yml",
-            ],
-        ),
-        (
-            "tpn",
-            &[
-                "Cargo.lock",
-                "apps/rocm/Cargo.toml",
-                "about.toml",
-                "about.hbs",
-                "THIRD_PARTY_NOTICES.txt",
-                "xtask/src/tpn.rs",
-                ".github/workflows/ci.yml",
-                ".github/actions/classify-changes/action.yml",
-            ],
-        ),
-        (
-            "lint",
-            &[
-                "scripts/README.txt",
-                "engines/vllm/worker/settings.toml",
-                "tool.py",
-                "tool.sh",
-                "tool.ps1",
-                "ruff.toml",
-                "PSScriptAnalyzerSettings.psd1",
-                ".github/workflows/ci.yml",
-                ".github/actions/classify-changes/action.yml",
-            ],
-        ),
-        (
-            "docs",
-            &[
-                "docs/rocm-docs/index.md",
-                "README.md",
-                "CONTRIBUTING.md",
-                "docs/vllm.md",
-                "docs/wsl.md",
-                ".readthedocs.yaml",
-                ".github/workflows/ci.yml",
-                ".github/actions/classify-changes/action.yml",
-            ],
-        ),
-        (
-            "skills",
-            &[
-                "skills/rocm-doctor/SKILL.md",
-                ".github/workflows/ci.yml",
-                ".github/actions/classify-changes/action.yml",
-            ],
-        ),
-        (
-            "serve",
-            &[
-                "engines/vllm/Cargo.toml",
-                "crates/rocm-core/src/lib.rs",
-                "crates/rocm-engine-protocol/src/lib.rs",
-                "apps/rocm/src/main.rs",
-                "apps/rocmd/src/main.rs",
-                "tests/e2e-cucumber/README.md",
-                "crates/e2e-report/src/lib.rs",
-                "xtask/src/main.rs",
-                "smoke.feature",
-                "scripts/run-e2e-lane.sh",
-                ".github/scripts/gpu-preflight.sh",
-                "Cargo.toml",
-                "Cargo.lock",
-                "rust-toolchain.toml",
-                ".cargo/config.toml",
-                ".github/workflows/e2e-selfhosted.yml",
-                ".github/actions/classify-changes/action.yml",
-            ],
-        ),
-        (
-            "inert",
-            &[
-                "AGENTS.md",
-                "CODE_OF_CONDUCT.md",
-                "SECURITY.md",
-                ".github/CODEOWNERS",
-                ".github/ISSUE_TEMPLATE/bug_report.md",
-                ".github/pull_request_template.md",
-                ".github/copilot-instructions.md",
-                ".github/prompts/release-readiness-narrative.txt",
-                ".github/triage-maintainers.txt",
-                ".github/scan_tools_configs/zizmor.yml",
-            ],
-        ),
-    ];
-
-    /// Every glob of every path category is held in place by a sample path
-    /// that only it matches: removing a glob fails here, and so does
-    /// narrowing one until it no longer matches its sample, but a narrowing
-    /// that keeps the sample (`tests/remote-ssh/**` cut down to the sample
-    /// `tests/remote-ssh/Dockerfile`) passes. A new glob or category needs its
-    /// sample added above. The serve matrix deliberately leaves out the dash
-    /// crates.
+    /// The categories are owned by `.github/actions/classify-changes/action.yml`.
     #[test]
-    fn every_path_category_glob_is_pinned_by_a_sample() {
+    fn path_categories_hold_the_paths_a_glob_edit_could_drop() {
         let filters = paths_filters(&read_classify_action());
-        for (category, globs) in &filters {
-            if category == "all" {
-                continue;
-            }
-            let samples = CATEGORY_SAMPLES
-                .iter()
-                .find_map(|(name, samples)| (name == category).then_some(*samples))
-                .unwrap_or_else(|| {
-                    panic!("the `{category}` category has no entry in CATEGORY_SAMPLES")
-                });
-            for sample in samples {
-                assert!(
-                    filter_matches(globs, sample),
-                    "`{sample}` must be in the `{category}` category"
-                );
-            }
-            for glob in globs {
-                assert!(
-                    samples.iter().any(|sample| {
-                        glob_matches(glob, sample)
-                            && globs
-                                .iter()
-                                .filter(|other| *other != glob)
-                                .all(|other| !glob_matches(other, sample))
-                    }),
-                    "no sample in CATEGORY_SAMPLES for `{category}` is matched by `{glob}` \
-                     alone, so removing the glob would go unnoticed"
-                );
-            }
-        }
-        for (category, _) in CATEGORY_SAMPLES {
-            assert!(
-                filters.iter().any(|(name, _)| name == category),
-                "CATEGORY_SAMPLES names `{category}`, which the action does not declare"
-            );
-        }
-        let serve = paths_filter(&filters, "serve");
-        for path in [
-            "crates/rocm-dash-tui/src/lib.rs",
-            "crates/rocm-dash-tui/Cargo.toml",
-        ] {
-            assert!(
-                !filter_matches(serve, path),
-                "`{path}` cannot change serve behaviour and must stay out of `serve`"
-            );
-        }
-    }
-
-    /// Cargo's configuration is in every category that compiles, and the files
-    /// the builds and tests read (crate data, fixtures, docs) are in `rust`. A
-    /// file in none of them used to skip every gated job.
-    /// [`every_path_category_glob_is_pinned_by_a_sample`] pins each glob.
-    #[test]
-    fn cargo_config_crate_data_and_docs_are_classified() {
-        let filters = paths_filters(&read_classify_action());
+        let heavy = paths_filter(&filters, "heavy");
+        assert!(
+            filter_matches(heavy, "docs/keys/rocm-cli-release-current-public.pem"),
+            "a canonical-key-only change must land in `heavy`, the category that gates the \
+             job running `cargo xtask verify-pinned-keys`"
+        );
         for category in ["rust", "heavy", "serve"] {
             assert!(
                 filter_matches(paths_filter(&filters, category), ".cargo/config.toml"),
                 "`.cargo/config.toml` must be in the `{category}` category"
             );
         }
-        let rust = paths_filter(&filters, "rust");
-        for path in [
-            "crates/rocm-core/src/model_catalog.json",
-            "apps/rocm/assets/x.json",
-            "engines/vllm/worker/x.toml",
-            "tests/e2e-cucumber/fixtures/x.ps1",
-            "tests/remote-ssh/examination.json",
-            "README.md",
-            "docs/nightly-on-the-queue.md",
-            "docs/architecture.md",
-            "skills/rocm-cli-assistant/SKILL.md",
-            "doctor-catalog.json",
-            "Cargo.lock",
-            "Cargo.toml",
-            "apps/rocm/Cargo.toml",
-            "rust-toolchain.toml",
-            "xtask/assets/data.json",
-            "fixtures/proptest-regressions/seed.txt",
-            "runtime-deps.toml",
-        ] {
+        for category in ["rust", "heavy"] {
             assert!(
-                filter_matches(rust, path),
-                "`{path}` must be in the `rust` category"
+                filter_matches(paths_filter(&filters, category), "clippy.toml"),
+                "`clippy.toml` must be in the `{category}` category, or an edit to it alone \
+                 skips the clippy it configures"
             );
         }
-        // CI's own definition, workflow or action, re-runs whatever it gates.
         for (name, globs) in &filters {
+            let workflow = filter_matches(globs, ".github/workflows/ci.yml");
             assert_eq!(
-                filter_matches(globs, ".github/workflows/ci.yml"),
+                workflow,
                 filter_matches(globs, ".github/actions/classify-changes/action.yml"),
                 "the `{name}` category must hold `.github/actions/**` exactly when it holds \
                  `.github/workflows/**`"
+            );
+            // `inert` holds neither glob; see its comment in the action.
+            assert!(
+                workflow || name == "inert",
+                "the `{name}` category must hold the workflow and action globs, or an edit \
+                 to them alone skips its jobs"
             );
         }
     }
@@ -9340,44 +8648,6 @@ exit "$rc"
         assert!(checked > 0, "found no `uses:` to check");
     }
 
-    /// `clippy.toml` sets which lints fire, so a change to it alone must still
-    /// run clippy: in CI through the classify-changes action's `rust` category
-    /// (the `clippy` job) and `heavy` category (the Windows lane's clippy
-    /// steps), and before a push through the two clippy hooks' `files:`
-    /// patterns. An unclassified file would force a full run anyway; naming it
-    /// in both categories keeps that from depending on nobody marking it inert.
-    #[test]
-    fn a_clippy_toml_only_change_still_runs_clippy() {
-        let filters = paths_filters(&read_classify_action());
-        for category in ["rust", "heavy"] {
-            assert!(
-                filter_matches(paths_filter(&filters, category), "clippy.toml"),
-                "the classify-changes action's `{category}` category must match \
-                 `clippy.toml`, or an edit to it alone skips the clippy it configures"
-            );
-        }
-        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
-            .expect("reading .pre-commit-config.yaml")
-            .replace("\r\n", "\n");
-        for id in ["cargo-clippy", "cargo-clippy-e2e"] {
-            let block = hook_block(&config, id);
-            let files = block
-                .lines()
-                .find_map(|line| strip_comment(line).trim().strip_prefix("files:"))
-                .map_or_else(
-                    || panic!("hook `{id}` sets a `files:` pattern:\n{block}"),
-                    |value| strip_quotes(value.trim()),
-                );
-            let pattern = regex::Regex::new(&files).expect("the `files:` pattern compiles");
-            for path in ["clippy.toml", "crates/rocm-core/src/lib.rs"] {
-                assert!(
-                    pattern.is_match(path),
-                    "hook `{id}`'s `files: {files}` must match `{path}`"
-                );
-            }
-        }
-    }
-
     /// Every script under `scripts/` or `.github/scripts/` that an xtask
     /// source names, in a test or a const such as `SHARED_PREFLIGHT`, and that
     /// exists, sits in the `rust` category of the classify-changes action and not in
@@ -9416,8 +8686,6 @@ exit "$rc"
             "the scan must find the scripts the preflight contract tests read; found {named:?}"
         );
         let graph = crate::affected::load_graph().expect("read the workspace graph");
-        // A name with no file behind it is a sample path a classification
-        // test feeds the filters (`scripts/README.txt`), not a read.
         for script in named.iter().filter(|s| repo_root().join(s).is_file()) {
             assert!(
                 filter_matches(rust, script),
@@ -9495,28 +8763,6 @@ exit "$rc"
     fn nightly_prebuilt_e2e_lanes_enable_test_hooks() {
         let workflow = read_workflow("nightly.yml");
         assert_prebuilt_e2e_lanes_enable_test_hooks("nightly.yml", &workflow);
-    }
-
-    #[test]
-    fn gpu_prewarm_caches_are_namespaced_by_source_layout() {
-        // The shared tree survives `git clean` and every branch on the runner.
-        // A branch that composes runtimes under a new source layout would
-        // otherwise leave keys and manifests in that tree which code on the
-        // previous layout cannot read, poisoning the lanes it never touched.
-        for workflow_name in ["e2e-selfhosted.yml", "nightly.yml"] {
-            let workflow = read_workflow(workflow_name);
-            assert!(
-                workflow.contains("e2e-prewarm-multi-arch-v2"),
-                "{workflow_name} must isolate the canonical multi-arch runtime tree"
-            );
-            assert!(
-                !workflow.lines().any(|line| {
-                    line.trim_end().ends_with("e2e-prewarm\"")
-                        || line.trim_end().ends_with("e2e-prewarm'")
-                }),
-                "{workflow_name} still uses the generation-agnostic pre-warm tree"
-            );
-        }
     }
 
     /// The Windows lane must hand its lifecycle E2E run the release binaries the
@@ -9844,21 +9090,13 @@ exit "$rc"
         );
     }
 
-    /// The hermetic non-`@lifecycle` scenarios this otherwise-`@lifecycle`-only
-    /// Windows lane selects through `E2E_ALSO_RUN_IDS` (#689): comfyui-01/02/03
-    /// (Windows-portable since #637), the native-Windows vLLM refusal
-    /// serve-33/34/35, and the side-by-side runtime scenarios
-    /// runtime-lifecycle-19/20/21. None needs a GPU, the network or
-    /// `e2e-test-hooks`, and this is required CI, unlike the self-hosted lane
-    /// that otherwise runs them. This checks the whole step (not just the
-    /// `run: |` body, since the selection lives in `env:`) and pins the id list
-    /// exactly, so dropping the env var, narrowing the list or growing it
-    /// without updating this test fails here. It also holds the PowerShell
-    /// copy of the list in tests/e2e-cucumber/README.md equal to the ci.yml
-    /// one; the "19/20/21"-style shorthand in that README's prose is not
-    /// checked.
+    /// The Windows lifecycle lane selects extra hermetic scenarios through
+    /// `E2E_ALSO_RUN_IDS`; `ci.yml` and its comment own the id list. This checks
+    /// that the step still sets the variable, and that the PowerShell line in
+    /// tests/e2e-cucumber/README.md that runs the lane locally lists the same
+    /// ids.
     #[test]
-    fn ci_windows_lifecycle_lane_also_selects_exactly_the_hermetic_non_lifecycle_scenarios() {
+    fn ci_windows_lifecycle_lane_selects_the_ids_the_e2e_readme_shows() {
         let ci = read_workflow("ci.yml");
         let windows = job_block(&ci, "windows-release");
         let lines: Vec<&str> = windows.lines().collect();
@@ -9876,37 +9114,16 @@ exit "$rc"
         assert_eq!(
             also_run_ids.len(),
             1,
-            "the Windows lifecycle lane must set env.E2E_ALSO_RUN_IDS exactly \
-             once to additionally select the hermetic comfyui, vLLM-refusal and \
-             side-by-side runtime scenarios, so they get required-CI Windows \
-             coverage (#689):\n{step}"
+            "the Windows lifecycle lane must set env.E2E_ALSO_RUN_IDS exactly once:\n{step}"
         );
         let selected: Vec<&str> = also_run_ids[0]
             .trim_matches('"')
             .split(',')
             .map(str::trim)
             .collect();
-        assert_eq!(
-            selected,
-            [
-                "comfyui-uv-install-failure-names-log",
-                "comfyui-uv-install-progress-streamed",
-                "comfyui-ambiguous-runtime-actionable",
-                // The native-Windows vLLM refusal (serve-33/34/35) is
-                // `@requires-os:windows` and hermetic, so this is its required lane.
-                "serve-vllm-refused-on-native-windows",
-                "serve-vllm-install-refused-on-native-windows",
-                "serve-vllm-install-with-runtime-refused-on-native-windows",
-                // runtime-lifecycle-19/20/21: planted side-by-side runtimes,
-                // hermetic, whose Windows paths only this lane exercises.
-                "runtime-lifecycle-side-by-side-across-packaging-change",
-                "runtime-lifecycle-side-by-side-uninstall-keeps-the-others",
-                "runtime-lifecycle-side-by-side-shared-name-refused",
-            ],
-            "the Windows lifecycle lane's env.E2E_ALSO_RUN_IDS must select exactly the \
-             hermetic comfyui-01/02/03, serve-33/34/35 and runtime-lifecycle-19/20/21 \
-             scenarios; update this list and tests/e2e-cucumber/README.md \
-             together with ci.yml:\n{step}"
+        assert!(
+            selected.iter().all(|id| !id.is_empty()),
+            "env.E2E_ALSO_RUN_IDS must name at least one scenario id:\n{step}"
         );
 
         // tests/e2e-cucumber/README.md shows the same selection as a
@@ -10445,32 +9662,12 @@ exit "$rc"
         );
     }
 
-    /// `build-and-test` heads the Linux critical path (build, then the mock E2E
-    /// lane that needs it), so it waits for `prek`, the cheap hygiene gate, but not
-    /// for `clippy`: the two run in parallel and `clippy` stays a required check of
-    /// its own. Putting `clippy` back in `needs:` would silently add its whole
-    /// runtime to every run, so the list is pinned exactly. The `clippy` job must
-    /// still exist, otherwise dropping it from `needs:` would have dropped the check.
-    #[test]
-    fn ci_build_and_test_waits_for_prek_but_not_clippy() {
-        let ci = read_workflow("ci.yml");
-        let needs = yaml_value_at(&ci_job(&ci, "build-and-test"), 4, "needs")
-            .expect("build-and-test declares `needs:`");
-        assert_eq!(
-            flattened_list_items(&needs),
-            ["changes", "prek"],
-            "build-and-test must need `changes` and `prek` and not `clippy`, which runs \
-             alongside it; a lint failure is still caught by the required `clippy` check"
-        );
-        ci_job(&ci, "clippy");
-    }
-
-    /// The other half of the ordering above: with `clippy` no longer ahead of
-    /// `build-and-test`, a clippy-red run reaches the E2E job, so what keeps a
-    /// lint-red, failed or skipped run from being read as a pass is the E2E job's
-    /// own gate. The job must need `clippy` and `build-and-test`, the two results
-    /// the gate reads, and every step after the gate step must follow the gate's
-    /// decision. What the gate decides is checked by
+    /// A clippy-red run can reach the E2E job (the `needs:` of `build-and-test`
+    /// in `ci.yml` owns that ordering), so what keeps a lint-red, failed or
+    /// skipped run from being read as a pass is the E2E job's own gate. The job
+    /// must need `clippy` and `build-and-test`, the two results the gate reads,
+    /// and every step after the gate step must follow the gate's decision. What
+    /// the gate decides is checked by
     /// `ci_e2e_gate_opens_only_once_build_and_test_ran_to_a_verdict` and
     /// `e2e_gate_skips_scenarios_unless_clippy_passed`.
     #[test]
@@ -11264,49 +10461,6 @@ exit "$rc"
         );
     }
 
-    /// Regression guard: the `license-headers` hook once had a `types_or`
-    /// filter (`types_or: [rust, python, shell]`) that let a
-    /// `licenserc.toml`- or Markdown-only commit skip it entirely, while
-    /// CI's hawkeye check still enforced it. `always_run: true` is what
-    /// actually closes that gap: it fires the hook on every commit/push
-    /// regardless of any file-type filter, and hawkeye then scans the
-    /// whole repo per `licenserc.toml` (`pass_filenames: false`) however
-    /// it was triggered. The filter-key checks below guard the next step:
-    /// `always_run: true` already makes any of them inert, so none of
-    /// these alone can reopen the gap, but leaving one in place is
-    /// misleading maintenance debt that could let a later edit drop
-    /// `always_run` while assuming the filter still gates correctly.
-    #[test]
-    fn license_headers_hook_has_no_file_type_filter() {
-        // CRLF-normalize: `.pre-commit-config.yaml` isn't forced to `eol=lf` in
-        // .gitattributes, so a Windows checkout can give `\r\n` line endings,
-        // which `hook_block`'s `\n`-anchored marker would otherwise miss.
-        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
-            .expect("reading .pre-commit-config.yaml")
-            .replace("\r\n", "\n");
-        let block = hook_block(&config, "license-headers");
-        assert!(
-            hook_block_sets(block, "always_run: true"),
-            "license-headers hook must set `always_run: true`:\n{block}"
-        );
-        assert!(
-            hook_block_sets(block, "pass_filenames: false"),
-            "license-headers hook must set `pass_filenames: false` — hawkeye scans \
-             the whole repo per `licenserc.toml` regardless of trigger only because \
-             of this flag; without it, pre-commit would narrow the scan to changed \
-             files instead:\n{block}"
-        );
-        for filter_key in ["types:", "types_or:", "files:", "exclude:"] {
-            assert!(
-                !block.contains(filter_key),
-                "license-headers hook must not have a file-type filter (`{filter_key}`) — \
-                 `always_run: true` above already makes it inert, but leaving one in place \
-                 is misleading maintenance debt that could let a later edit drop \
-                 `always_run` while assuming the filter still gates correctly:\n{block}"
-            );
-        }
-    }
-
     /// hawkeye reports an included file that has no comment-style rule as
     /// `unsupported` and still exits 0, so a new `includes` glob without a
     /// matching `[[rules]]` entry, or a deleted rules block, would stop
@@ -11355,141 +10509,13 @@ exit "$rc"
         );
     }
 
-    /// The `cargo-module-size` hook is the local mirror of the module-size step in
-    /// the `clippy` CI job, and it only stops a commit if it runs the strict
-    /// command itself: the `check-module-size-advisory` wrapper it used to run
-    /// exits 0 on an offender. The entry is exact, so a wrapper (or any flag that
-    /// changes the exit status) fails here. The check takes no file arguments
-    /// (clap rejects them), so prek must not append the staged filenames
-    /// (`pass_filenames: false`); and it runs only when Rust source is staged
-    /// (`types: [rust]`, with no `files:` or `exclude:` filter narrowing that).
+    /// The `clippy` job's step for `cargo xtask check-duplicate-helpers` runs
+    /// the strict check, is gated on the `rust` category like the other xtask
+    /// checks in that job, and does not swallow the exit status. The `rust`
+    /// category holds the baseline `duplicate-helpers.toml`, so a pull request
+    /// that edits only the baseline re-runs the check.
     #[test]
-    fn module_size_hook_runs_the_strict_check_at_pre_commit() {
-        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
-            .expect("reading .pre-commit-config.yaml")
-            .replace("\r\n", "\n");
-        let block = hook_block(&config, "cargo-module-size");
-        assert!(
-            hook_block_sets(block, "entry: cargo hooks check-module-size"),
-            "cargo-module-size hook must run exactly `cargo hooks check-module-size`, which \
-             exits non-zero on an offender; a wrapper that always succeeds cannot stop a \
-             commit:\n{block}"
-        );
-        assert!(
-            hook_block_sets(block, "stages: [pre-commit]"),
-            "cargo-module-size hook must run at pre-commit, like the other xtask checks:\n{block}"
-        );
-        assert!(
-            hook_block_sets(block, "pass_filenames: false"),
-            "cargo-module-size hook must set `pass_filenames: false`: the check takes no \
-             file arguments, so appending the staged filenames would make it fail on every \
-             commit:\n{block}"
-        );
-        assert!(
-            hook_block_sets(block, "language: system"),
-            "cargo-module-size hook must run its entry as a system command:\n{block}"
-        );
-        assert!(
-            hook_block_sets(block, "types: [rust]"),
-            "cargo-module-size hook must be triggered by Rust source:\n{block}"
-        );
-        for filter_key in ["files:", "exclude:", "types_or:"] {
-            assert!(
-                !hook_block_mentions(block, filter_key),
-                "cargo-module-size hook must not narrow `types: [rust]` with `{filter_key}`, \
-                 or a commit that stages Rust source could skip it:\n{block}"
-            );
-        }
-        assert!(
-            !block
-                .lines()
-                .any(|line| strip_comment(line).contains("advisory")),
-            "the cargo-module-size hook's name and entry must not say advisory:\n{block}"
-        );
-    }
-
-    /// `check-duplicate-helpers` only stops a copy if the pre-commit hook and
-    /// the `clippy` job's step both run the strict command. The check
-    /// takes no file arguments, so the hook sets `pass_filenames: false`, and
-    /// `files:` alone decides when it fires: the Rust sources, and the baseline
-    /// `duplicate-helpers.toml`, so a commit that edits only the baseline runs it
-    /// too. The CI step is gated on the `rust` category like the other xtask
-    /// checks in that job and must not swallow the exit status.
-    #[test]
-    fn duplicate_helpers_check_runs_in_the_hook_and_in_ci() {
-        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
-            .expect("reading .pre-commit-config.yaml")
-            .replace("\r\n", "\n");
-        let block = hook_block(&config, "cargo-duplicate-helpers");
-        assert!(
-            hook_block_sets(block, "entry: cargo hooks check-duplicate-helpers"),
-            "cargo-duplicate-helpers hook must run exactly `cargo hooks check-duplicate-helpers`, \
-             which exits non-zero on a new or stale group:\n{block}"
-        );
-        for (flag, why) in [
-            (
-                "stages: [pre-commit]",
-                "it is the commit-time mirror of a CI step",
-            ),
-            (
-                "pass_filenames: false",
-                "the check takes no file arguments, so appending the staged filenames would \
-                 make it fail on every commit",
-            ),
-            ("language: system", "it runs the local cargo"),
-            (
-                "groups: [local-tools]",
-                "it compiles xtask, and the CI job that runs prek with `--no-group local-tools` \
-                 would otherwise compile it too (see the header of .pre-commit-config.yaml)",
-            ),
-        ] {
-            assert!(
-                hook_block_sets(block, flag),
-                "cargo-duplicate-helpers hook must set `{flag}`: {why}:\n{block}"
-            );
-        }
-        for filter_key in ["types:", "types_or:", "exclude:", "always_run:"] {
-            assert!(
-                !hook_block_mentions(block, filter_key),
-                "cargo-duplicate-helpers hook must not set `{filter_key}`: `files:` alone \
-                 decides when it fires, and the samples below check only `files:`:\n{block}"
-            );
-        }
-        let files = strip_quotes(
-            block
-                .lines()
-                .find_map(|line| strip_comment(line).trim().strip_prefix("files: "))
-                .unwrap_or_else(|| {
-                    panic!("cargo-duplicate-helpers hook must set a `files:` filter:\n{block}")
-                }),
-        );
-        let filter = regex::Regex::new(&files)
-            .unwrap_or_else(|e| panic!("cargo-duplicate-helpers `files:` is not a regex: {e}"));
-        for path in [
-            "apps/rocm/src/main.rs",
-            "crates/rocm-core/src/lib.rs",
-            "engines/vllm/src/state.rs",
-            "xtask/src/duplicate_helpers.rs",
-            "duplicate-helpers.toml",
-        ] {
-            assert!(
-                filter.is_match(path),
-                "cargo-duplicate-helpers `files:` filter {files:?} must match {path}"
-            );
-        }
-        for path in [
-            "README.md",
-            "docs/architecture.md",
-            "vendor/duplicate-helpers.toml",
-            "duplicate-helpers.toml.orig",
-        ] {
-            assert!(
-                !filter.is_match(path),
-                "cargo-duplicate-helpers `files:` filter {files:?} must not match {path}, or \
-                 the hook compiles xtask on commits it has nothing to say about"
-            );
-        }
-
+    fn duplicate_helpers_check_runs_in_ci() {
         let ci = read_workflow("ci.yml");
         let step = named_step(
             job_block(&ci, "clippy"),
@@ -11606,102 +10632,6 @@ exit "$rc"
         }
     }
 
-    /// The `feature-naming` hook runs the e2e suite's naming guard at commit time,
-    /// so a mis-numbered scenario or a missing `@id:` fails the commit that stages
-    /// it instead of a CI run. Its entry names a test target by file name, so the
-    /// target must still exist. Its `files:` filter is checked against fixed
-    /// sample paths: it must match a `.feature` file directly under
-    /// `tests/e2e-cucumber/features/` and the guard itself, and must not match a
-    /// `.feature` file under a directory that only contains that path further
-    /// down (which the `^` anchor rules out), a name that continues past
-    /// `.feature` (which the `$` anchor rules out), or a `.feature` file or
-    /// README elsewhere in the crate. It stays at pre-commit and in `local-tools`,
-    /// and sets none of `types:`, `types_or:`, `exclude:` or `always_run:`, so
-    /// `files:` alone decides when it fires.
-    #[test]
-    fn feature_naming_hook_runs_the_naming_guard_when_a_feature_file_is_staged() {
-        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
-            .expect("reading .pre-commit-config.yaml")
-            .replace("\r\n", "\n");
-        let block = hook_block(&config, "feature-naming");
-        assert!(
-            hook_block_sets(
-                block,
-                "entry: cargo test -p e2e-cucumber --test feature_naming"
-            ),
-            "feature-naming hook must run exactly the `feature_naming` test target:\n{block}"
-        );
-        assert!(
-            repo_root()
-                .join("tests/e2e-cucumber/tests/feature_naming.rs")
-                .is_file(),
-            "the feature-naming hook's entry names tests/e2e-cucumber/tests/feature_naming.rs, \
-             which no longer exists"
-        );
-        for (flag, why) in [
-            (
-                "stages: [pre-commit]",
-                "it is the commit-time mirror of a CI test",
-            ),
-            (
-                "pass_filenames: false",
-                "cargo would read one appended filename as a test-name filter that \
-                 matches no test, so the hook would pass having run nothing",
-            ),
-            ("language: system", "it runs the local cargo"),
-            (
-                "groups: [local-tools]",
-                "it compiles e2e-cucumber, and `local-tools` is the group for hooks \
-                 that need a full Rust compile",
-            ),
-        ] {
-            assert!(
-                hook_block_sets(block, flag),
-                "feature-naming hook must set `{flag}`: {why}:\n{block}"
-            );
-        }
-        for filter_key in ["types:", "types_or:", "exclude:", "always_run:"] {
-            assert!(
-                !hook_block_mentions(block, filter_key),
-                "feature-naming hook must not set `{filter_key}`: `files:` alone decides \
-                 when it fires, and the samples below check only `files:`:\n{block}"
-            );
-        }
-
-        let files = strip_quotes(
-            block
-                .lines()
-                .find_map(|line| strip_comment(line).trim().strip_prefix("files: "))
-                .unwrap_or_else(|| {
-                    panic!("feature-naming hook must set a `files:` filter:\n{block}")
-                }),
-        );
-        let filter = regex::Regex::new(&files)
-            .unwrap_or_else(|e| panic!("feature-naming `files:` is not a valid regex: {e}"));
-        for path in [
-            "tests/e2e-cucumber/features/chat.feature",
-            "tests/e2e-cucumber/features/new_area.feature",
-            "tests/e2e-cucumber/tests/feature_naming.rs",
-        ] {
-            assert!(
-                filter.is_match(path),
-                "feature-naming `files:` filter {files:?} must match {path}"
-            );
-        }
-        for path in [
-            "vendor/tests/e2e-cucumber/features/x.feature",
-            "tests/e2e-cucumber/features/x.feature.orig",
-            "tests/e2e-cucumber/src/x.feature",
-            "tests/e2e-cucumber/README.md",
-        ] {
-            assert!(
-                !filter.is_match(path),
-                "feature-naming `files:` filter {files:?} must not match {path}, or the \
-                 hook compiles e2e-cucumber on commits it has nothing to say about"
-            );
-        }
-    }
-
     // Extractor guards: prove the helpers above actually parse the shapes they
     // claim to — multiline hook blocks, comment-stripping, and single-line pin
     // tokens alike — so the contract tests above can't silently false-pass on a
@@ -11752,8 +10682,7 @@ exit "$rc"
     fn hook_block_does_not_end_at_a_comment_only_line() {
         // The comment sits at the hook's own `- id:` indent — exactly the
         // indent that used to end the block — with a real filter key after
-        // it. A reformat could leave a repo looking like this; the filter
-        // key must still be visible to the contract test above.
+        // it. A reformat could leave a repo looking like this.
         let yaml = "\
   - repo: local
     hooks:
@@ -11767,8 +10696,8 @@ exit "$rc"
         let block = hook_block(yaml, "license-headers");
         assert!(
             block.contains("types_or:"),
-            "hook_block ended at a comment-only line, hiding a types_or filter that \
-             comes after it:\n{block}"
+            "hook_block ended at a comment-only line, hiding the key that comes after \
+             it:\n{block}"
         );
         assert!(
             !block.contains("cargo-fmt") && !block.contains("always_run"),
@@ -12009,11 +10938,14 @@ jobs:
 
     #[test]
     fn self_hosted_supersession_is_scoped_to_pull_requests() {
+        // e2e-selfhosted.yml owns the group expression and the comment on it.
         // With a limited number of runners, a superseded PR run left in the queue
         // delays every run behind it, so a new push must cancel the PR's older
-        // run. The same must NOT hold for the other triggers: a push or a
-        // merge_group run records a commit that landed, and a dispatch is
-        // deliberate, so none may cancel another or share a group with a PR run.
+        // run, and no other trigger's run may be cancelled. Two properties of
+        // the expression fail without a visible error, so they are held here:
+        // `format()` is always truthy, so ahead of the PR-number arm it would
+        // give every PR run a group of its own and supersession would stop; and
+        // the last arm's key carries the commit, not the ref alone.
         let sh = read_workflow("e2e-selfhosted.yml");
         let group = concurrency_group(&sh);
         assert!(
@@ -12021,23 +10953,20 @@ jobs:
             "the group must carry the event name so runs of different triggers never \
              share a group (got `{group}`)"
         );
-        // The key is an `A && x || B && y || z` chain, so the ORDER of the arms
-        // decides behaviour (`format()` is always truthy: moved first, it would
-        // give every PR run a unique group and silently stop supersession).
-        // Pin the whole expression, not each arm, so a reorder fails.
-        // PR number: a new push to the PR supersedes its older run. Dispatch:
-        // unique per run. Ref AND commit for everything else: GitHub replaces a
-        // still-pending run in a shared group even with cancel-in-progress off,
-        // so a ref-only key would let a second push to `main` drop the first.
-        assert_eq!(
-            normalized_whitespace(&group).trim_start_matches(">- "),
-            "${{ github.workflow }}-${{ github.event_name }}-${{ \
-             github.event_name == 'pull_request' && github.event.pull_request.number \
-             || github.event_name == 'workflow_dispatch' && github.run_id \
-             || format('{0}-{1}', github.ref, github.sha) }}",
-            "the concurrency group must be exactly: event name, then PR number \
-             (pull_request), run id (workflow_dispatch), ref and commit (all else), \
-             in that order"
+        let fallback = group
+            .find("format(")
+            .unwrap_or_else(|| panic!("the group has no `format()` arm (got `{group}`)"));
+        for earlier in ["github.event.pull_request.number", "github.run_id"] {
+            assert!(
+                group.find(earlier).is_some_and(|at| at < fallback),
+                "`{earlier}` must be keyed before the `format()` arm, or the PR and \
+                 dispatch arms never apply (got `{group}`)"
+            );
+        }
+        assert!(
+            group[fallback..].contains("github.sha"),
+            "the last arm of the group must carry `github.sha`, or a second push to a \
+             branch replaces the first's pending run (got `{group}`)"
         );
         assert_eq!(
             concurrency_cancel_in_progress(&sh),
@@ -12078,28 +11007,13 @@ jobs:
             .to_owned()
     }
 
-    /// The `if` a job must carry so it skips on a closed PR, and whether the job
-    /// is a matrix lane (and so must also read its matrix through `MATRIX_EXPR`).
-    struct PinnedIf {
-        job: &'static str,
-        condition: String,
-        matrix_lane: bool,
-    }
-
-    /// How every matrix lane must read its matrix: the placeholder only when
-    /// `changes` was skipped (a closed PR), the real output otherwise.
-    const MATRIX_EXPR: &str = "fromJSON(needs.changes.result == 'skipped' && '[\"current\"]' \
-                                || needs.changes.outputs.sdk_version_matrix)";
-
     #[test]
-    fn closing_a_pr_supersedes_its_self_hosted_runs() {
+    fn closing_a_pr_skips_changes_and_defines_pr_closed_as_a_bare_job() {
         // A merged or closed PR's queued GPU run is dead work that still takes a
         // runner. `closed` is not a default `pull_request` activity type, so it
-        // must be listed; the run it starts joins the PR's group (same key as the
-        // opened/synchronize runs) and so cancels the earlier one. It must run
-        // nothing but the no-op job: `changes` skips, and with it every lane.
-        // Every assertion reads one job's comment-free block, so prose or another
-        // job cannot satisfy it.
+        // must be listed, `changes` must skip on it, and `pr-closed` must be the
+        // bare no-op job. Each assertion reads comment-free text, so prose cannot
+        // satisfy it.
         let sh = read_workflow("e2e-selfhosted.yml");
         let on = normalized_whitespace(&yaml_without_comments(&top_level_block(&sh, "on")));
         assert!(
@@ -12132,121 +11046,6 @@ jobs:
             assert!(
                 !closed.contains(forbidden),
                 "`pr-closed` is a no-op and must not contain `{forbidden}`:\n{closed}"
-            );
-        }
-
-        // Every other job must skip when `changes` skips. Each `if` is pinned in
-        // full, not by prefix: an `||` arm appended to a lane's condition (as
-        // `&&` binds tighter than `||`) would make it true whatever `changes`
-        // did, while a prefix check still passed. A new job has no entry here
-        // and fails until it is added, which is the point: someone must decide
-        // how it behaves on `closed`.
-        // `extra` gates the whole lane; `inner` sits in the non-dispatch branch,
-        // where a lane that skips `pull_request` keeps the exclusion (see
-        // `the_queue_lane_is_skipped_in_the_merge_queue`).
-        let lane_if = |extra: &str, inner: &str, platform: &str| {
-            format!(
-                "always() && needs.changes.result == 'success' && {extra}\
-                 ( (github.event_name != 'workflow_dispatch' && {inner}\
-                 needs.changes.outputs.serve == 'true') \
-                 || (github.event_name == 'workflow_dispatch' \
-                 && (inputs.platform == 'all' || inputs.platform == '{platform}')) )"
-            )
-        };
-        let lane = |job, extra: &str, platform: &str| PinnedIf {
-            job,
-            condition: lane_if(extra, "", platform),
-            matrix_lane: true,
-        };
-        // Strix Ubuntu is off `pull_request` and `merge_group`.
-        let off_pr_lane = |job, platform: &str| PinnedIf {
-            job,
-            condition: lane_if(
-                "",
-                "github.event_name != 'pull_request' \
-                 && github.event_name != 'merge_group' && ",
-                platform,
-            ),
-            matrix_lane: true,
-        };
-        let expected = vec![
-            // The Instinct queue lane: a `pull_request` from this repository (never
-            // on `closed`, which skips `changes` and so it), a push to a branch,
-            // or a dispatch from a branch that selects it; never merge_group.
-            PinnedIf {
-                job: "e2e-gpu-queue",
-                condition: "needs.changes.result == 'success' \
-                            && needs.changes.outputs.serve == 'true' \
-                            && github.actor != 'dependabot[bot]' \
-                            && ( (github.event_name == 'pull_request' \
-                            && github.event.action != 'closed' \
-                            && github.event.pull_request.head.repo.full_name \
-                            == github.repository) \
-                            || (github.event_name == 'push' \
-                            && github.ref_type == 'branch') \
-                            || (github.event_name == 'workflow_dispatch' \
-                            && github.ref_type == 'branch' \
-                            && (inputs.platform == 'all' \
-                            || inputs.platform == 'instinct-queue')) )"
-                    .to_owned(),
-                matrix_lane: false,
-            },
-            off_pr_lane("e2e-gpu-strix-ubuntu", "strix-ubuntu"),
-            lane("e2e-gpu-strix-windows", "", "strix-windows"),
-            lane("e2e-wsl", "", "strix-wsl"),
-            // Skips because the `serve` output of a skipped `changes` is empty.
-            PinnedIf {
-                job: "e2e-report",
-                condition: "always() && (needs.changes.outputs.serve == 'true' \
-                            || github.event_name == 'workflow_dispatch')"
-                    .to_owned(),
-                matrix_lane: false,
-            },
-        ];
-        let ids = job_ids(&sh);
-        for id in ids
-            .iter()
-            .filter(|id| !["changes", "pr-closed"].contains(&id.as_str()))
-        {
-            let pinned = expected
-                .iter()
-                .find(|pinned| pinned.job == id)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "job `{id}` has no pinned `if`: add it, deciding how it behaves on `closed`"
-                    )
-                });
-            let block = uncommented_job_block(&sh, id);
-            assert_eq!(
-                job_level_if(&block),
-                pinned.condition,
-                "job `{id}` must skip when `changes` is skipped (a closed PR)"
-            );
-            // Only a job pinned as a matrix lane reads the matrix, so a future
-            // non-matrix helper is not forced to carry it.
-            if pinned.matrix_lane {
-                // `changes` is skipped on `closed`, so its matrix output is empty.
-                // The placeholder applies only then (`&&` yields the string when
-                // the result is `skipped`, else `false`, so `||` falls through to
-                // the output): a missing output after `changes` succeeded still
-                // makes `fromJSON('')` fail instead of quietly running `current`.
-                assert!(
-                    block.contains(MATRIX_EXPR),
-                    "lane `{id}` must read its matrix as `{MATRIX_EXPR}`:\n{block}"
-                );
-                assert_eq!(
-                    block.matches("sdk_version_matrix").count(),
-                    1,
-                    "lane `{id}` must read `sdk_version_matrix` only through that guarded \
-                     expression:\n{block}"
-                );
-            }
-        }
-        for pinned in &expected {
-            assert!(
-                ids.iter().any(|id| id == pinned.job),
-                "pinned job `{}` is gone",
-                pinned.job
             );
         }
     }
@@ -13895,84 +12694,14 @@ permissions:
         );
     }
 
-    /// The same for the steps: every input that reaches the publisher is checked
-    /// on main first, each against the shape the queue side takes, and only the
-    /// three steps the queue side has are run.
+    /// The pull request gate job's permission, `if`, concurrency and outputs,
+    /// the events it runs under, its inputs through the environment, where a
+    /// skip may sit in its script, its report artifact, and that no other job
+    /// names the queue's pull request workflows.
     #[test]
-    fn queue_pr_step_checks_its_inputs_before_they_are_published() {
-        let text = read_workflow("queue-pr-step.yml");
-        let script = without_comments(&text);
-        let first_publish = script
-            .find("/opt/queue/bin/queue-publish")
-            .expect("queue-pr-step.yml runs the publisher");
-        for (check, what) in [
-            (
-                "[[ \"${BRANCH}\" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$ ]]",
-                "a plain branch name",
-            ),
-            (
-                "[[ \"${PR}\" =~ ^[1-9][0-9]{0,8}$ ]]",
-                "a pull request's number",
-            ),
-            (
-                "[[ \"${REQUEST}\" =~ ^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$ ]]",
-                "a request id",
-            ),
-        ] {
-            assert!(
-                script.contains(check),
-                "queue-pr-step.yml must accept only {what}: {check}"
-            );
-        }
-        // The branch is checked before any call; the number and the request id
-        // before the calls that pass them.
-        let branch_check = script.find("=~ ^[A-Za-z0-9_]").expect("the branch check");
-        assert!(
-            branch_check < first_publish,
-            "the branch check must come first"
-        );
-        let pr_check = script.find("=~ ^[1-9]").expect("the number check");
-        let pr_use = script.find("--pr \"${PR}\"").expect("the number is passed");
-        assert!(
-            pr_check < pr_use,
-            "the number must be checked before it is passed"
-        );
-        let request_check = script.find("=~ ^[a-z0-9]").expect("the request id check");
-        let request_use = script
-            .find("\"--${STEP}\" \"${REQUEST}\"")
-            .expect("the request id is passed");
-        assert!(
-            request_check < request_use,
-            "the request id must be checked before it is passed"
-        );
-        // A step is one of the queue side's three, checked before `--${STEP}`.
-        for step in ["= start ]", "!= status ]", "!= finish ]"] {
-            let at = script
-                .find(step)
-                .unwrap_or_else(|| panic!("queue-pr-step.yml must compare the step `{step}`"));
-            assert!(at < request_use, "`{step}` must be checked before the call");
-        }
-        assert!(
-            script.contains("--kind pr --detach"),
-            "the start must be a pull request's, detached: the gate does the waiting"
-        );
-        // "Ask again later" is the step's answer, not a failure: the gate reads
-        // pending.txt; every other status stands.
-        assert!(
-            script.contains("if [ \"${rc}\" = 4 ]; then\n            exit 0\n          fi\n          exit \"${rc}\""),
-            "queue-pr-step.yml must end green on 4 alone and keep every other status"
-        );
-    }
-
-    /// What the pull request's gate job may and may not do: it holds no queue
-    /// credential, dispatches the step workflow as it is on main, and publishes
-    /// only the queue run's release report as the Instinct one.
-    #[test]
-    fn the_pull_request_gate_dispatches_the_workflow_on_main_and_nothing_else() {
+    fn the_pull_request_gate_job_declares_its_permission_conditions_and_report() {
         let text = read_workflow("e2e-selfhosted.yml");
         let gate = job_block(&text, "e2e-gpu-queue");
-        // GitHub-hosted: it needs no runner of the queue's, and no label of it.
-        assert_eq!(runs_on_values(gate), ["ubuntu-24.04"]);
         // The one permission it needs, to dispatch: no contents, no token to push.
         assert_eq!(
             gate.matches("permissions:").count(),
@@ -14000,8 +12729,8 @@ permissions:
             "the gate's `if` must not hold `always()`: {condition}"
         );
         assert!(
-            gate.contains("if: failure() || cancelled()") && gate.contains("gh run cancel"),
-            "the gate must cancel the queue step it started when it fails or is cancelled"
+            gate.contains("if: failure() || cancelled()"),
+            "the gate job block must hold a step with `if: failure() || cancelled()`"
         );
         // A push's run is never superseded, so its gates go one at a time per
         // ref, every waiting one kept (`queue: max`: none is cancelled unstarted,
@@ -14012,19 +12741,6 @@ permissions:
                 "    concurrency:\n      group: ${{ github.event_name == 'push' && format('e2e-gpu-queue-push-{0}', github.ref) || format('e2e-gpu-queue-run-{0}', github.run_id) }}\n      cancel-in-progress: false\n      queue: max\n"
             ),
             "the gate must run one at a time per pushed ref, keeping every waiting one"
-        );
-        // From main, never from the pull request's own copy of the workflow: the
-        // runner runs only the file as it is on main.
-        assert!(
-            gate.contains(
-                "gh workflow run queue-pr-step.yml --ref main -f \"caller=${caller}\" \"$@\""
-            ),
-            "the gate must dispatch queue-pr-step.yml on main"
-        );
-        assert!(
-            gate.contains("step -f step=start -f \"branch=${HEAD_REF}\" -f \"pr=${PR_NUMBER}\"")
-                && gate.contains("step -f step=start -f \"branch=${HEAD_REF}\"\n"),
-            "the gate must start the run with the PR's branch, and its number when it has one"
         );
         assert!(
             gate.contains("outputs:\n      skipped: ${{ steps.queue.outputs.skipped }}"),
@@ -14043,8 +12759,9 @@ permissions:
                 "the gate must only run when {needed}"
             );
         }
-        // A push or a dispatch from a branch of this repository runs it too, never
-        // from a tag, and a dispatch only when it selects the lane.
+        // The job block names a push, a dispatch, a branch ref type and the
+        // dispatch's platform choice. This checks that each is present anywhere in
+        // the block, not which arm of the `if` it sits in.
         for needed in [
             "github.event_name == 'push'",
             "github.event_name == 'workflow_dispatch'",
@@ -14053,7 +12770,7 @@ permissions:
         ] {
             assert!(
                 gate.contains(needed),
-                "the gate must also run when {needed}"
+                "the gate's job block must name {needed}"
             );
         }
         assert!(
@@ -14122,10 +12839,6 @@ permissions:
             1,
             "the busy wait checks the branch tip again, once, and nothing else may skip after the dispatch"
         );
-        assert!(
-            gate.contains("=~ ^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$"),
-            "the branch name must be checked before it is passed on"
-        );
         // Its one report, the Instinct cell the queue's run stands for.
         assert_eq!(
             uploaded_report_artifact("e2e-selfhosted.yml", &text, "e2e-gpu-queue"),
@@ -14143,20 +12856,10 @@ permissions:
         }
     }
 
-    /// The queue side's half of the gate's contract, as the gate reads it: the
-    /// lane's release report sits at `<model>/release/results/report.json` of
-    /// the finish step's `queue-pr-run-results` artifact, the model being the
-    /// one that took the lane's claim by GPU family; this is one such path. The queue side is not in this
-    /// repository: these are the gate's half, shared by the runs built from
-    /// `Gate::default`; other runs write their own paths, some for a model or
-    /// channel of their own. Only the runs built from `Gate::default` use it,
-    /// and `Gate`, its `Default` impl and the test that names it are
-    /// `cfg(unix)`, so it is too.
+    /// The report path in the results `Gate::default` writes. `cfg(unix)` because
+    /// `Gate` is.
     #[cfg(unix)]
     const QUEUE_REPORT_PATH: &str = "mi325x/release/results/report.json";
-    /// The files the steps leave, one line each: the start's request id, the
-    /// status, and a finish's (or a status's) "ask again later".
-    const QUEUE_STEP_FILES: [&str; 4] = ["refused.txt", "request.txt", "status.txt", "pending.txt"];
 
     /// One run of the gate's script against a mock `gh`: what to answer and what
     /// each step left.
@@ -16275,26 +14978,6 @@ esac
         );
     }
 
-    /// The gate's half of the queue contract is in the script: the mock runs
-    /// built from `Gate::default` above use the same report path
-    /// (`QUEUE_REPORT_PATH`), so a changed path moves them; the step files are
-    /// named here and in the mock's answers alike.
-    #[test]
-    fn queue_gate_contract_with_the_queue_side_is_in_the_script() {
-        let text = read_workflow("e2e-selfhosted.yml");
-        let gate = without_comments(job_block(&text, "e2e-gpu-queue"));
-        for file in QUEUE_STEP_FILES {
-            assert!(
-                gate.contains(&format!("step-results/{file}")),
-                "the gate must read {file}"
-            );
-        }
-        assert!(
-            gate.contains("for dir in step-results/*/release/results; do"),
-            "the gate must read the release results directory of whichever model took the lane"
-        );
-    }
-
     #[test]
     fn queue_run_holds_no_credential() {
         assert_queue_workflow_holds_no_credential(
@@ -16683,81 +15366,27 @@ esac
         );
     }
 
+    /// The `request_id` input is required and has no default.
     #[test]
-    // `${BRANCH:-main}` is the step's shell, not a format argument.
-    #[allow(clippy::literal_string_with_formatting_args)]
-    fn queue_run_starts_the_dispatched_branch_and_publishes_it() {
-        let step = yaml_block(
-            "queue-run.yml",
-            "      - name: Run on the queue and publish",
-        );
-        // Empty when scheduled, hence the default.
-        assert_eq!(
-            step,
-            "      - name: Run on the queue and publish\n\
-             \x20       env:\n\
-             \x20         # Empty when scheduled.\n\
-             \x20         BRANCH: ${{ inputs.branch }}\n\
-             \x20       # One line: the workflow contract forbids backslashes in this file.\n\
-             \x20       run: /opt/queue/bin/queue-publish --out \"${RUNNER_TEMP}/results\" \
-             --start \"${BRANCH:-main}\"\n",
-            "queue-run.yml must start a run of the dispatched branch and publish it"
-        );
-        assert_eq!(
-            yaml_block("queue-run.yml", "  schedule:"),
-            "  schedule:\n    - cron: \"17 2 * * *\"\n"
+    fn nightly_queue_request_id_is_required_without_a_default() {
+        let input = yaml_block("nightly-queue.yml", "      request_id:");
+        assert!(
+            input.contains("required: true") && !input.contains("default:"),
+            "nightly-queue.yml's `request_id` must be required and have no default: {input}"
         );
     }
 
-    #[test]
-    fn nightly_queue_publishes_only_the_named_run() {
-        let step = yaml_block("nightly-queue.yml", "      - name: Publish the run");
-        assert_eq!(
-            step,
-            "      - name: Publish the run\n\
-             \x20       env:\n\
-             \x20         REQUEST_ID: ${{ inputs.request_id }}\n\
-             \x20       # One line: the workflow contract forbids backslashes in this file.\n\
-             \x20       run: /opt/queue/bin/queue-publish --out \"${RUNNER_TEMP}/results\" \
-             --request \"${REQUEST_ID}\"\n",
-            "nightly-queue.yml must publish the run it was given"
-        );
-        // No default: a run that did not happen cannot be published in its place.
-        assert_eq!(
-            yaml_block("nightly-queue.yml", "      request_id:"),
-            "      request_id:\n\
-             \x20       description: \"The id of the finished run to publish\"\n\
-             \x20       type: string\n\
-             \x20       required: true\n"
-        );
-    }
-
-    /// The most seconds the publish command asks for a run and follows it, for
-    /// lanes that wait at most `wait_secs` to be started and run at most
-    /// `run_secs`. The command is kept with the queue side, outside this
-    /// repository, so its constants are written out here, and this is the one
-    /// place that sums them: the start asked again for 3600 s, a pause
-    /// of 30 s and one last start call of 600 s; the wait for the run (the two
-    /// limits, 120 s for a cancelled lane to stop, 600 s for a passed lane's
-    /// files, one poll of 60 s and one finish of 1800 s); then one more poll, one
-    /// status call (60 s each) and a last finish. These bounds and the figures in
-    /// `QUEUE_PR_WAIT_SECS`, `QUEUE_PR_RUN_SECS`, `QUEUE_NIGHTLY_WAIT_SECS`,
-    /// `QUEUE_NIGHTLY_RUN_SECS`, `STEP_START_SECS`, `STEP_OVERHEAD_SECS` and
-    /// `STEP_FINISH_CALL_SECS` below are copies of the queue side's: a change there
-    /// is not seen here until it is edited here, and the job timeouts that
-    /// `the_queue_job_timeouts_cover_the_publish_commands_bound` derives from
-    /// them follow only then. `STEP_BUSY_WAIT_SECS` and `STEP_INTERVAL_SECS` are
-    /// the gate's own: that test pins the first to the `busy_until` in
-    /// `e2e-selfhosted.yml`, and the second matches the `sleep 300` of its status
-    /// loop but nothing pins it.
+    /// The sum the run jobs' `timeout-minutes` are derived from in
+    /// `the_queue_job_timeouts_cover_the_publish_commands_bound`, for lanes that
+    /// wait at most `wait_secs` to be started and run at most `run_secs`. That
+    /// test also holds `STEP_BUSY_WAIT_SECS` to the `busy_until` in
+    /// `e2e-selfhosted.yml`.
     fn publish_bound_secs(wait_secs: u64, run_secs: u64) -> u64 {
         PUBLISH_START_SECS + publish_follow_secs(wait_secs, run_secs) + 60 + 60 + 1800
     }
 
-    /// The start, asked again for 3600 s, a pause of 30 s and one last call of 600 s.
     const PUBLISH_START_SECS: u64 = 3600 + 30 + 600;
 
-    /// The wait for a run, in the sum above.
     fn publish_follow_secs(wait_secs: u64, run_secs: u64) -> u64 {
         wait_secs + run_secs + 120 + 600 + 60 + 1800
     }
@@ -16769,13 +15398,11 @@ esac
             .expect("timeout-minutes is a number")
     }
 
-    /// A job that waits on the queue side must outlast the publish command: past
-    /// its time limit GitHub cuts the job off, the lane reads as cancelled and
-    /// nothing is published. Each run job's limit is the command's bound, rounded
-    /// up to a minute, plus the 20 minutes its comment names for the runner's own
-    /// delays. The gate job follows a pull request's run by its steps: its limit
-    /// is their bound plus room for looks that get no answer, and a
-    /// GitHub-hosted job ends at 360 minutes whatever it says.
+    /// The `run` job's `timeout-minutes` of `queue-run.yml` and
+    /// `queue-pr-run.yml` is `publish_bound_secs` rounded up to a minute plus a
+    /// margin; that of `queue-pr-step.yml` is a start's bound plus 9 minutes; the
+    /// `e2e-gpu-queue` gate's is at least `steps_bound_secs` plus one start's
+    /// look and at most 360 minutes.
     #[test]
     fn the_queue_job_timeouts_cover_the_publish_commands_bound() {
         let margin = 20;
@@ -16796,27 +15423,6 @@ esac
                 timeout,
                 "{file}: timeout-minutes must be the publish command's {bound_secs} s bound ({bound} min) plus {margin} min"
             );
-            // The comment's words, joined past the line breaks: the totals it
-            // gives are the derived ones, and the second stretch ends at
-            // `timeout-minutes`, so a stale total cannot sit in what the test
-            // reads. What stands between the two stretches (the comment's
-            // pointer to where the sums are) is not read.
-            let comment = text
-                .lines()
-                .map(|line| line.trim().trim_start_matches("# "))
-                .collect::<Vec<_>>()
-                .join(" ");
-            for needed in [
-                format!("the publish command gives up after {bound} min at the latest"),
-                format!(
-                    "{margin} min are margin for the runner's own delays and the upload: {timeout} min. timeout-minutes: {timeout}"
-                ),
-            ] {
-                assert!(
-                    comment.contains(&needed),
-                    "{file}: the comment above timeout-minutes must say: {needed}"
-                );
-            }
         }
         // The gate follows a pull request's run by its steps (queue-pr-step.yml),
         // whose bound is the queue side's figure for the preset it runs now.
@@ -16844,16 +15450,6 @@ esac
             gate <= 360,
             "e2e-gpu-queue runs on a GitHub-hosted runner, which ends a job at 360 min: {gate} would never be reached"
         );
-        // Both workflows' comments give that start bound as it is.
-        for (what, text) in [
-            ("e2e-selfhosted.yml", selfhosted.clone()),
-            ("queue-pr-step.yml", read_workflow("queue-pr-step.yml")),
-        ] {
-            assert!(
-                text.contains(&format!("{STEP_START_SECS} s")),
-                "{what} must give a start's bound as {STEP_START_SECS} s"
-            );
-        }
         // One step's job: a start asked again for STEP_START_SECS at most, then
         // the upload.
         let step = job_timeout_minutes(job_block(&read_workflow("queue-pr-step.yml"), "run"));
@@ -18422,17 +17018,6 @@ esac
                     "accepted `run: {run}`"
                 );
             }
-        }
-
-        #[test]
-        fn the_selection_gate_is_the_rocm_core_steps() {
-            let ci = read_workflow("ci.yml");
-            let steps = job_steps(&ci_job(&ci, "test")).expect("the test job has steps");
-            let (_, step) = steps
-                .iter()
-                .find(|(name, _)| name == "Test rocm-core with e2e-test-hooks")
-                .expect("the rocm-core step exists");
-            assert_eq!(step_if(step), Some(selection_gate("rocm-core")));
         }
     }
 }

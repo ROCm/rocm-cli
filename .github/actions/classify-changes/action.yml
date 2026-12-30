@@ -126,8 +126,8 @@ runs:
             # Scripts, installers and CI configuration that xtask's contract
             # tests read and run (the e2e lane and GPU preflight scripts, both
             # installers, Dependabot's configuration); `rocm` and the e2e crate
-            # read the installers too. Three xtask tests keep these entries and
-            # `lychee.toml` above in place, in different ways.
+            # read the installers too. Xtask tests keep some of these entries in
+            # place, in different ways.
             # `every_cross_crate_read_selects_its_reader` fails when a file a
             # test reads through a path written out at the call
             # (`repo_root().join("...")`, `include_str!`) is missing from this
@@ -145,19 +145,14 @@ runs:
             # anywhere else, is missing from this category
             # (`every_cross_crate_read_selects_its_reader` also holds the
             # `.github/scripts/**` glob, through the literal reads of
-            # `settle-e2e-lanes.sh`). For `lychee.toml` and
-            # `duplicate-helpers.toml`, only
-            # `every_path_category_glob_is_pinned_by_a_sample` fails, and it
-            # checks that the glob is here, not that anything reads the file.
+            # `settle-e2e-lanes.sh`).
             - 'scripts/**'
             - 'install*'
             - '.github/scripts/**'
             - '.github/dependabot.yml'
-            # license_headers_hook_has_no_file_type_filter and
             # license_header_checks_fail_on_files_hawkeye_cannot_check (xtask)
-            # read this file's license-headers hook config; an edit here that
-            # reopens the file-type-filter gap or drops --fail-on-unknown must
-            # still run them on the PR.
+            # reads this file's license-headers hook config; an edit here that
+            # drops --fail-on-unknown must still run it on the PR.
             - '.pre-commit-config.yaml'
             - '.github/workflows/**'
             - '.github/actions/**'
