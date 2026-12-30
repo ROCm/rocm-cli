@@ -99,6 +99,16 @@ const NEXT_TORCHAUDIO_REBUILD_VERSION: &str = "2.9.1.2+rocm10.0.0";
 /// running this suite can install (another CPython and OS).
 const NEXT_TORCHAUDIO_FOREIGN_WHEEL_VERSION: &str = "2.9.1.3+rocm10.0.0";
 
+/// ROCm/rocm-cli#509: a stable release published with no patch component, the shape
+/// `is_stable_runtime_version` used to fail to parse and so dropped from the
+/// Release channel's candidate list entirely. Newer than `NEXT_ROCM_VERSION`,
+/// so a fix that still drops it leaves the older, fully-dotted build selected
+/// instead.
+const TWO_COMPONENT_NEXT_ROCM_VERSION: &str = "10.1";
+const TWO_COMPONENT_NEXT_TORCH_VERSION: &str = "2.13.0+rocm10.1";
+const TWO_COMPONENT_NEXT_TORCHVISION_VERSION: &str = "0.28.0+rocm10.1";
+const TWO_COMPONENT_NEXT_TORCHAUDIO_VERSION: &str = "2.13.1+rocm10.1";
+
 /// The tag every fixture wheel carries unless a scenario says otherwise.
 const ANY_WHEEL_TAG: &str = "py3-none-any";
 const FOREIGN_WHEEL_TAG: &str = "cp39-cp39-macosx_11_0_arm64";
@@ -114,6 +124,16 @@ const NEXT_TESTS_TARBALL: &str = "therock-dist-linux-gfx120X-all-tests-10.0.0.ta
 const CURRENT_TARBALL: &str = "therock-dist-linux-gfx120X-all-7.10.0.tar.gz";
 /// The ROCm version `NEXT_REAL_TARBALL` carries, as the preview reports it.
 const NEXT_TARBALL_VERSION: &str = "10.0.0";
+
+/// ROCm/rocm-cli#509's tarball-format counterpart: a stable release published
+/// with no patch component, in the archive name
+/// `select_tarball_candidate`'s `Next`-layout filter reads directly
+/// (`is_parseable_runtime_version`), the exact path the ticket's own
+/// reproduction evidence named. Newer than `NEXT_TARBALL_VERSION`, so a
+/// regression that still drops it leaves the older, fully-dotted archive
+/// selected instead.
+const TWO_COMPONENT_NEXT_TARBALL: &str = "therock-dist-linux-gfx120X-all-10.1.tar.gz";
+const TWO_COMPONENT_NEXT_TARBALL_VERSION: &str = "10.1";
 
 /// A host ROCm newer than `NEXT_TARBALL_VERSION`, reported with a packaging
 /// build number the way a system install's `.info/version` reports one.
@@ -427,6 +447,31 @@ fn arm_pip_fixture_env(world: &mut E2eWorld) {
         .push(("ROCM_CLI_THEROCK_NEXT_PIP_BASE", next.into()));
 }
 
+/// Writes the four-package pip index (`rocm`/`torch`/`torchvision`/
+/// `torchaudio`) `served` publishes, from each package's already-built list of
+/// `(version, wheel_tag, requires)` rows, and starts serving it.
+///
+/// Shared by every fixture that serves the next layout's pip index: they
+/// build those rows differently — `serve_two_next_builds` ties each build's
+/// row to the others' with the live preview index's dependency contract,
+/// while a simpler fixture may just list versions — but write them out the
+/// same way, so only the row-building belongs to the caller.
+fn write_next_pip_index(
+    world: &mut E2eWorld,
+    rocm: &[(&str, &str, Vec<String>)],
+    torch: &[(&str, &str, Vec<String>)],
+    torchvision: &[(&str, &str, Vec<String>)],
+    torchaudio: &[(&str, &str, Vec<String>)],
+) {
+    let served = root(world).join("therock-pip-fixtures").join("next");
+    write_fixture(&served.join("index.html"), &aggregate_root_html());
+    write_wheel_index_builds(&served.join("rocm"), "rocm", rocm);
+    write_wheel_index_builds(&served.join("torch"), "torch", torch);
+    write_wheel_index_builds(&served.join("torchvision"), "torchvision", torchvision);
+    write_wheel_index_builds(&served.join("torchaudio"), "torchaudio", torchaudio);
+    serve_pip_fixtures(world);
+}
+
 /// Two ROCm 10 builds on one ROCm 10 index, with each package's dependency
 /// contract shaped like the live preview index's: torch requires its exact
 /// `rocm` build, so pinning `rocm` carries it. The older build's torchvision
@@ -436,8 +481,6 @@ fn arm_pip_fixture_env(world: &mut E2eWorld) {
 /// nothing in its metadata ties it to a build. `torchaudio` lists the
 /// torchaudio builds the index publishes, each with its wheel tag.
 fn serve_two_next_builds(world: &mut E2eWorld, torchaudio: &[(&str, &str)]) {
-    let served = root(world).join("therock-pip-fixtures").join("next");
-    write_fixture(&served.join("index.html"), &aggregate_root_html());
     let builds = [
         (
             NEXT_ROCM_VERSION,
@@ -475,11 +518,7 @@ fn serve_two_next_builds(world: &mut E2eWorld, torchaudio: &[(&str, &str)]) {
         .iter()
         .map(|(version, wheel_tag)| (*version, *wheel_tag, Vec::new()))
         .collect::<Vec<_>>();
-    write_wheel_index_builds(&served.join("rocm"), "rocm", &rocm);
-    write_wheel_index_builds(&served.join("torch"), "torch", &torch);
-    write_wheel_index_builds(&served.join("torchvision"), "torchvision", &torchvision);
-    write_wheel_index_builds(&served.join("torchaudio"), "torchaudio", &torchaudio);
-    serve_pip_fixtures(world);
+    write_next_pip_index(world, &rocm, &torch, &torchvision, &torchaudio);
 }
 
 /// The older build also carries a torchaudio rebuild, as the live index does,
@@ -507,6 +546,45 @@ async fn pip_index_fixture_with_newer_next_build(world: &mut E2eWorld) {
 #[given("a ROCm 10 pip index fixture where several torchaudio rebuilds share one ROCm label")]
 async fn pip_index_fixture_with_torchaudio_rebuilds_sharing_a_label(world: &mut E2eWorld) {
     serve_two_next_builds_with_torchaudio_rebuilds(world);
+}
+
+/// ROCm/rocm-cli#509: the newest build on this index is published with a
+/// two-component version (no patch component), beside an older, fully-dotted
+/// build that also carries a complete torch/torchvision/torchaudio stack. Both
+/// builds' stacks are complete so the regression this pins is specifically
+/// about the newest one being excluded from the Release candidate list, not
+/// about either build lacking a match.
+#[given("a ROCm 10 pip index fixture whose newest release is a two-component version")]
+async fn pip_index_fixture_with_two_component_newest_release(world: &mut E2eWorld) {
+    let rocm = [
+        (NEXT_ROCM_VERSION, ANY_WHEEL_TAG, Vec::new()),
+        (TWO_COMPONENT_NEXT_ROCM_VERSION, ANY_WHEEL_TAG, Vec::new()),
+    ];
+    let torch = [
+        (NEXT_TORCH_VERSION, ANY_WHEEL_TAG, Vec::new()),
+        (TWO_COMPONENT_NEXT_TORCH_VERSION, ANY_WHEEL_TAG, Vec::new()),
+    ];
+    let torchvision = [
+        (
+            NEXT_TORCHVISION_VERSION,
+            ANY_WHEEL_TAG,
+            vec![format!("torch=={NEXT_TORCH_VERSION}")],
+        ),
+        (
+            TWO_COMPONENT_NEXT_TORCHVISION_VERSION,
+            ANY_WHEEL_TAG,
+            vec![format!("torch=={TWO_COMPONENT_NEXT_TORCH_VERSION}")],
+        ),
+    ];
+    let torchaudio = [
+        (NEXT_TORCHAUDIO_VERSION, ANY_WHEEL_TAG, Vec::new()),
+        (
+            TWO_COMPONENT_NEXT_TORCHAUDIO_VERSION,
+            ANY_WHEEL_TAG,
+            Vec::new(),
+        ),
+    ];
+    write_next_pip_index(world, &rocm, &torch, &torchvision, &torchaudio);
 }
 
 /// The pinned build's only torchaudio is a wheel this host cannot install, so
@@ -828,6 +906,32 @@ async fn tarball_index_fixtures(world: &mut E2eWorld) {
         "ROCM_CLI_THEROCK_RELEASE_TARBALL_BASE",
         format!("{base}/tarball/current/").into(),
     ));
+    world
+        .command_env
+        .push(("ROCM_CLI_THEROCK_NEXT_TARBALL_BASE", next.into()));
+}
+
+/// ROCm/rocm-cli#509's tarball-format counterpart to
+/// `pip_index_fixture_with_two_component_newest_release`:
+/// `select_tarball_candidate`'s `Next`-layout gate is a separate code path
+/// from the wheel resolver's `is_stable_runtime_version` check, so the wheel
+/// fixture proves nothing about it. The two-component archive's mtime is the
+/// later one, as a live catalog's newest build's would be, so this also
+/// exercises the real "newest wins" ordering rather than relying solely on
+/// the version tiebreak.
+#[given("a ROCm 10 tarball fixture whose newest release is a two-component version")]
+async fn tarball_index_fixture_with_two_component_newest_release(world: &mut E2eWorld) {
+    let served = root(world).join("therock-tarball-fixtures");
+    write_fixture(
+        &served.join("tarball").join("next").join("index.html"),
+        &tarball_index_html(&[
+            (NEXT_REAL_TARBALL, 1_787_612_008.0),
+            (TWO_COMPONENT_NEXT_TARBALL, 1_787_612_032.0),
+        ]),
+    );
+    world.artifact_server = Some(LoopbackServer::start(&served));
+    allow_base_overrides(world);
+    let next = next_tarball_base(world);
     world
         .command_env
         .push(("ROCM_CLI_THEROCK_NEXT_TARBALL_BASE", next.into()));
@@ -2253,6 +2357,29 @@ async fn preview_resolves_next_pip_index(world: &mut E2eWorld) {
     );
 }
 
+/// ROCm/rocm-cli#509's assertion: the two-component build must be the one selected,
+/// not the older, fully-dotted build beside it. A regression that still drops
+/// the two-component version from the Release candidate list falls back to
+/// `NEXT_ROCM_VERSION` here instead.
+#[then("the preview selects the two-component release as the newest ROCm version")]
+async fn preview_selects_two_component_release(world: &mut E2eWorld) {
+    assert_contains(
+        world,
+        &format!("selected_rocm_version: {TWO_COMPONENT_NEXT_ROCM_VERSION}"),
+        "selected ROCm version",
+    );
+    assert_contains(
+        world,
+        &format!("latest_compatible_version: {TWO_COMPONENT_NEXT_ROCM_VERSION}"),
+        "latest compatible version",
+    );
+    assert!(
+        !stdout(world).contains(&format!("selected_rocm_version: {NEXT_ROCM_VERSION}\n")),
+        "the preview fell back to the older, fully-dotted build instead of the two-component newest release:\n{}",
+        stdout(world)
+    );
+}
+
 #[then("the preview resolves the default ROCm 10 pip index")]
 async fn preview_resolves_default_next_pip_index(world: &mut E2eWorld) {
     assert_contains(
@@ -2449,6 +2576,30 @@ async fn preview_does_not_select_tests_tarball(world: &mut E2eWorld) {
     assert!(
         !stdout(world).contains(NEXT_TESTS_TARBALL),
         "the preview selected the non-release tests sibling:\n{}",
+        stdout(world)
+    );
+}
+
+/// ROCm/rocm-cli#509's tarball-format assertion: the two-component archive
+/// must be the one selected, not the older, fully-dotted archive beside it. A
+/// regression that still drops the two-component version from
+/// `select_tarball_candidate`'s `Next`-layout filter falls back to
+/// `NEXT_REAL_TARBALL` here instead.
+#[then("the preview selects the two-component release as the newest ROCm tarball artifact")]
+async fn preview_selects_two_component_tarball(world: &mut E2eWorld) {
+    assert_contains(
+        world,
+        &format!("tarball: {TWO_COMPONENT_NEXT_TARBALL}"),
+        "selected artifact",
+    );
+    assert_contains(
+        world,
+        &format!("latest_version: {TWO_COMPONENT_NEXT_TARBALL_VERSION}"),
+        "selected artifact version",
+    );
+    assert!(
+        !stdout(world).contains(&format!("tarball: {NEXT_REAL_TARBALL}")),
+        "the preview fell back to the older, fully-dotted archive instead of the two-component newest release:\n{}",
         stdout(world)
     );
 }

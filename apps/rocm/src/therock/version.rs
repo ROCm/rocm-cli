@@ -380,13 +380,44 @@ pub(super) fn parse_host_version(value: &str) -> Option<VersionOrderKey> {
 }
 
 pub(super) fn is_stable_runtime_version(version: &str) -> bool {
-    parse_version(version).is_some_and(|parsed| parsed.stage == VersionStage::Stable)
+    // [`parse_version`] is too strict for this check: it requires exactly
+    // three release components, so a two-component stable version such as
+    // `7.9` fails to parse and is silently dropped from the Release channel.
+    // The lenient ordering parser already handles any release-segment length.
+    parse_version_for_ordering(version).is_some_and(|parsed| parsed.stage == VersionStage::Stable)
 }
 
 /// Whether `version` parses as a version at all, whatever its stage. Unlike
 /// [`is_stable_runtime_version`] this accepts prereleases such as `10.3.0a20261111`.
+///
+/// Routed through the lenient ordering parser for the same reason
+/// [`is_stable_runtime_version`] is: [`parse_version`] requires exactly three
+/// release components, so a two-component build such as `10.1` would fail
+/// this gate too and be dropped from `select_tarball_candidate`'s `Next`-layout
+/// filter even after it clears the Release channel's stable check above.
 pub(super) fn is_parseable_runtime_version(version: &str) -> bool {
-    parse_version(version).is_some()
+    parse_version_for_ordering(version).is_some()
+}
+
+/// `version`'s leading release component ("major"), for the "is this ROCm
+/// 10+" checks that gate the next layout: `layout_serving` and
+/// `select_source_layout` in `source.rs`, `highest_candidate_needs_next_python`
+/// in `resolve/wheel.rs`, and `python_layout_of` in `update.rs`.
+///
+/// Routed through the lenient ordering parser for the same reason
+/// [`is_stable_runtime_version`] and [`is_parseable_runtime_version`] are:
+/// [`parse_version`] requires exactly three release components, so a
+/// two-component stable build such as `10.1` — which this tool's own Release
+/// channel now admits — would fail those callers' strict gate and route as
+/// though it were an unreadable or pre-ROCm-10 version instead of the ROCm 10+
+/// build it is.
+///
+/// `None` for anything the lenient parser cannot read at all; a caller that
+/// only cares about the major reads that the same way it reads "earlier than
+/// the next-layout threshold" — `is_some_and(|major| major >= ...)` is
+/// `false` either way.
+pub(super) fn version_major(version: &str) -> Option<u32> {
+    u32::try_from(*parse_version_for_ordering(version)?.release.first()?).ok()
 }
 
 pub(crate) fn runtime_version_display(version: &str) -> String {
@@ -514,5 +545,36 @@ mod tests {
             None,
             "invalid calendar dates should not be displayed"
         );
+    }
+
+    #[test]
+    fn is_stable_runtime_version_accepts_two_component_versions() {
+        assert!(is_stable_runtime_version("7.9"));
+        assert!(is_stable_runtime_version("10.1"));
+    }
+
+    /// `is_parseable_runtime_version` must accept the same two-component shape
+    /// `is_stable_runtime_version` does: both gate `select_tarball_candidate`'s
+    /// `Next`-layout filter, and a build that clears the Release channel's
+    /// stable check only to be dropped by the parseable check right after it
+    /// is dropped just the same.
+    #[test]
+    fn is_parseable_runtime_version_accepts_two_component_versions() {
+        assert!(is_parseable_runtime_version("7.9"));
+        assert!(is_parseable_runtime_version("10.1"));
+    }
+
+    /// `version_major` must read the same two-component shape the other
+    /// lenient-parser helpers do, since it exists to stop the ROCm-10-and-up
+    /// gates that read [`parse_version`]'s strict `major` from dropping
+    /// exactly this shape (see `version_major`'s doc comment for the four
+    /// call sites this fixes).
+    #[test]
+    fn version_major_accepts_two_component_versions() {
+        assert_eq!(version_major("10.1"), Some(10));
+        assert_eq!(version_major("7.9"), Some(7));
+        assert_eq!(version_major("10.1.0"), Some(10));
+        assert_eq!(version_major("10.1.0a20260901"), Some(10));
+        assert_eq!(version_major("main"), None);
     }
 }

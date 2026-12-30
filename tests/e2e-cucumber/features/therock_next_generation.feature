@@ -436,3 +436,31 @@ Feature: TheRock "next" ROCm 10 install layout
     Then the command succeeds and lists the runtime
     And the startup update check recorded that the runtime is behind the index, using the uv that was present
     And no Python was downloaded
+
+  # ROCm/rocm-cli#509: a stable release published with no patch component (e.g.
+  # `10.1`) used to fail `is_stable_runtime_version`'s strict parse and so was
+  # dropped from the Release channel's candidate list entirely, rather than
+  # merely ranked below other builds. An unpinned install reads the newest
+  # layout's index, which is exactly where the live catalog could publish such
+  # a version, so this fixture publishes one beside an older, fully-dotted
+  # build whose stack is just as complete. A regression that still drops the
+  # two-component version falls back to the older build silently, with no
+  # error reported anywhere in the preview.
+  @id:therock-next-27-release-channel-accepts-two-component-version
+  Scenario: therock-next-27 - An unpinned release install does not silently drop a two-component newest release
+    Given a ROCm 10 pip index fixture whose newest release is a two-component version
+    When the user previews a wheel SDK install for arch gfx1200 with no version pin
+    Then the preview selects the two-component release as the newest ROCm version
+
+  # The tarball-format counterpart to therock-next-27, on the code path the
+  # ticket's own reproduction evidence named
+  # (`therock-dist-linux-gfx120X-all-7.9.tar.gz`):
+  # `select_tarball_candidate`'s `Next`-layout filter is a separate gate from
+  # the wheel resolver's stable-version check, so therock-next-27 alone does
+  # not cover it. Linux-only for the same reason as therock-next-04:
+  # `--format tarball` is rejected outright on Windows.
+  @id:therock-next-28-tarball-release-channel-accepts-two-component-version @requires-os:linux
+  Scenario: therock-next-28 - An unpinned release tarball install does not silently drop a two-component newest release
+    Given a ROCm 10 tarball fixture whose newest release is a two-component version
+    When the user previews a tarball SDK install for arch gfx1200 with no version pin
+    Then the preview selects the two-component release as the newest ROCm tarball artifact
