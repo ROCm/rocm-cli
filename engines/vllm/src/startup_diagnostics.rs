@@ -462,7 +462,6 @@ fn summarize_startup_log_tail(log_path: &Path, limit: usize) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::current_unix_millis;
     use std::fmt::Write as _;
     use std::fs;
 
@@ -767,7 +766,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "rocm-vllm-sanitize-{}-{}.log",
             std::process::id(),
-            current_unix_millis()
+            rocm_core::unix_time_millis()
         ));
         fs::write(
             &path,
@@ -812,7 +811,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "rocm-vllm-reserved-hint-{}-{}.log",
             std::process::id(),
-            current_unix_millis()
+            rocm_core::unix_time_millis()
         ));
         fs::write(
             &path,
@@ -860,7 +859,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "rocm-vllm-weld-{}-{}.log",
             std::process::id(),
-            current_unix_millis()
+            rocm_core::unix_time_millis()
         ));
         fs::write(&path, format!("Loading weights: 90%\r{exception}\n"))?;
         let context = startup_log_context(
@@ -931,7 +930,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "rocm-vllm-repaint-{}-{}.log",
             std::process::id(),
-            current_unix_millis()
+            rocm_core::unix_time_millis()
         ));
         fs::write(&path, format!("{repaint}\n"))?;
         let context = startup_log_context(
@@ -999,7 +998,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "rocm-vllm-roundtrip-{}-{}.log",
             std::process::id(),
-            current_unix_millis()
+            rocm_core::unix_time_millis()
         ));
         fs::write(&path, &log)?;
 
@@ -1132,7 +1131,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "rocm-vllm-window-{}-{}.log",
             std::process::id(),
-            current_unix_millis()
+            rocm_core::unix_time_millis()
         ));
         fs::write(&path, &log)?;
 

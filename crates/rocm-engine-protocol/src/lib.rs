@@ -16,6 +16,15 @@ pub use protocol_version::{
     UNKNOWN_METHOD_CODE, answer_engine_request, engine_protocol_compatible,
     incompatible_request_response,
 };
+mod launch_args;
+pub use launch_args::{
+    accepted_engine_recipe, parse_engine_recipe_json, parse_gpu_indices_arg,
+    parse_gpu_selection_arg,
+};
+mod service_state;
+pub use service_state::{
+    endpoint_url, endpoint_url_from_state, inference_verified, read_service_state, value_string,
+};
 mod stdio_client;
 pub use stdio_client::{
     ENGINE_PROGRESS_STDERR_ENV, EngineStdioOptions, decode_engine_response,

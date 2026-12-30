@@ -40,15 +40,6 @@ pub(crate) fn parse_gpu_selection(value: Option<&str>) -> Result<GpuSelection> {
     GpuSelection::parse_cli_value(raw).map_err(|message| anyhow::anyhow!(message))
 }
 
-/// Parse the internal `--gpu` csv passed to the hidden `__engine-serve-http`
-/// subcommand back into explicit device ordinals (empty when absent/`auto`).
-pub(crate) fn parse_gpu_indices_arg(value: Option<&str>) -> Result<Vec<u32>> {
-    match parse_gpu_selection(value)? {
-        GpuSelection::Auto => Ok(Vec::new()),
-        GpuSelection::Index(index) => Ok(vec![index]),
-    }
-}
-
 /// Take the managed-launch lock and decide, under it, which device ordinal this
 /// server pins. This is the whole select-then-claim critical section's entry
 /// half: the returned [`rocm_core::FileLock`] must be held by the caller until

@@ -6,7 +6,7 @@
 
 use crate::ROCM_BACKEND_NAME;
 use anyhow::{Result, bail};
-use rocm_engine_protocol::{DevicePolicy, EngineDeviceAvailability, GpuSelection};
+use rocm_engine_protocol::{DevicePolicy, EngineDeviceAvailability};
 use serde_json::Value;
 use std::path::Path;
 
@@ -115,20 +115,6 @@ pub(crate) fn parse_device_policy_arg(value: Option<&str>) -> Result<DevicePolic
     }
 }
 
-/// Parse a `--gpu` CLI value into an optional `GpuSelection` for `LaunchRequest`.
-pub(crate) fn parse_gpu_selection_arg(value: Option<&str>) -> Result<Option<GpuSelection>> {
-    value
-        .map(|raw| GpuSelection::parse_cli_value(raw).map_err(anyhow::Error::msg))
-        .transpose()
-}
-
-/// Parse a `--gpu` CLI value into explicit device ordinals (empty for `auto`).
-pub(crate) fn parse_gpu_indices_arg(value: Option<&str>) -> Result<Vec<u32>> {
-    Ok(rocm_engine_protocol::launch_gpu_indices(
-        parse_gpu_selection_arg(value)?.as_ref(),
-    ))
-}
-
 pub(crate) const fn device_policy_name(policy: &DevicePolicy) -> &'static str {
     match policy {
         DevicePolicy::GpuRequired => "gpu_required",
@@ -195,7 +181,7 @@ pub(crate) fn reported_device(state: Option<&Value>, backend: &str) -> String {
 /// extra host probe per service is latency the row is not worth, and the launch
 /// host is the one whose GPU actually ran the server.
 fn gpu_name_from_state(state: &Value) -> Option<String> {
-    crate::state::value_string(state, "gpu_name")
+    rocm_engine_protocol::value_string(state, "gpu_name")
 }
 
 /// A one-line notice naming the backend actually serving when it is a GPU

@@ -3,19 +3,17 @@
 // SPDX-License-Identifier: MIT
 
 use anyhow::{Context, Result};
-use rocm_core::{
-    AppPaths, format_http_base_url, openai_models_endpoint_has_model, require_nonempty,
-};
+use rocm_core::{AppPaths, openai_models_endpoint_has_model, require_nonempty};
 use rocm_engine_protocol::{
     DEFAULT_LOG_TAIL_LINES, EndpointRequest, EndpointResponse, HealthcheckRequest,
-    HealthcheckResponse, LogsRequest, LogsResponse,
+    HealthcheckResponse, LogsRequest, LogsResponse, endpoint_url, endpoint_url_from_state,
+    inference_verified, read_service_state, value_string,
 };
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
-use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::ServeHttpRequest;
 use crate::runtime::VllmRuntime;
@@ -170,7 +168,7 @@ pub(crate) fn write_running_state(
     // with `pid`, it identifies this exact process across PID recycling so a
     // later stop never signals a reused PID.
     let start_ticks = rocm_core::process_start_ticks(pid);
-    write_state(
+    rocm_core::write_json_state_file(
         &request.state_path,
         &json!({
             "service_id": request.service_id,
@@ -203,7 +201,7 @@ pub(crate) fn write_running_state(
             "engine_recipe": request.engine_recipe,
             "engine_recipe_required_flags": crate::engine_recipe_launch_args(request.engine_recipe.as_ref()),
             "therock_runtime_env": crate::runtime::therock_runtime_env_payload(runtime),
-            "started_at_unix_ms": current_unix_millis(),
+            "started_at_unix_ms": rocm_core::unix_time_millis(),
             "start_ticks": start_ticks,
             // `server_pid` is the same process, so the same token. `rocm-core`
             // pairs `server_pid` with this key, so it must be written too —
@@ -222,43 +220,9 @@ pub(crate) fn write_terminal_state(state_path: &Path, status: &str) -> Result<()
         state_path,
         &json!({
             "status": status,
-            "stopped_at_unix_ms": current_unix_millis() as u64,
+            "stopped_at_unix_ms": rocm_core::unix_time_millis() as u64,
         }),
     )
-}
-
-pub(crate) fn read_service_state(path: &Path) -> Result<Value> {
-    let text =
-        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
-}
-
-/// Replace the service's state file whole, under the state directory's lock
-/// and published atomically ([`rocm_core::write_json_state_file`]).
-///
-/// [`write_running_state`] writes through it; the terminal status is a patch
-/// ([`write_terminal_state`]). The document it writes includes a host GPU
-/// probe (`rocm_core::pinned_gpu_name`, up to seconds on Windows), and
-/// `rocmd`'s Anthropic-proxy thread — a thread of *this* process — publishes
-/// its endpoint into the same file in that window. Going through
-/// `write_json_state_file` both orders this against a concurrent merge and carries
-/// that publication through the rewrite, as `engines/lemonade`'s
-/// `write_state` does.
-fn write_state(path: &Path, value: &Value) -> Result<()> {
-    rocm_core::write_json_state_file(path, value)
-}
-
-pub(crate) fn endpoint_url(host: &str, port: u16) -> String {
-    format!("{}/v1", format_http_base_url(host, port))
-}
-
-fn endpoint_url_from_state(state: &Value) -> Option<String> {
-    value_string(state, "endpoint_url").or_else(|| {
-        let host = value_string(state, "host")?;
-        let port = state.get("port")?.as_u64()?;
-        let port = u16::try_from(port).ok()?;
-        Some(endpoint_url(&host, port))
-    })
 }
 
 pub(crate) fn query_loaded_model_endpoint(
@@ -291,26 +255,6 @@ pub(crate) fn query_inference_probe_endpoint(endpoint_url: &str, model_ref: &str
         rocm_core::INFERENCE_PROBE_TIMEOUT,
     )
 }
-/// Whether a real inference request has succeeded against this service.
-///
-/// Latch and backoff bookkeeping lives in `rocm-core` so both engines share one
-/// implementation — what counts as *listed* differs per engine, what counts as
-/// *serving* does not.
-fn inference_verified(
-    state_path: &Path,
-    state: Option<&Value>,
-    endpoint_url: &str,
-    model_ref: &str,
-) -> bool {
-    rocm_core::engine_state_inference_verified(
-        state_path,
-        state,
-        endpoint_url,
-        model_ref,
-        rocm_engine_protocol::resolve_endpoint_api_key().as_deref(),
-    )
-}
-
 fn pid_from_state(state: &Value) -> Option<u32> {
     state
         .get("pid")?
@@ -326,23 +270,12 @@ pub(crate) fn identity_from_state(state: &Value) -> Option<rocm_core::ProcessIde
     Some(rocm_core::ProcessIdentity::new(pid, start_ticks))
 }
 
-fn value_string(value: &Value, key: &str) -> Option<String> {
-    value.get(key)?.as_str().map(str::to_owned)
-}
-
 pub(crate) fn runtime_lock_hash(runtime: &VllmRuntime) -> String {
     let mut hasher = DefaultHasher::new();
     runtime.runtime_id.hash(&mut hasher);
     runtime.command.hash(&mut hasher);
     runtime.version.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
-}
-
-pub(crate) fn current_unix_millis() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
 }
 
 #[cfg(test)]
@@ -395,7 +328,7 @@ mod tests {
         // and leaves the model alone.
         let (port, server) = spawn_chat_endpoint("HTTP/1.1 200 OK", 1);
         let (_state_root, state_path) = probe_state_path("latch");
-        write_state(&state_path, &json!({"status": "running"}))?;
+        rocm_core::write_json_state_file(&state_path, &json!({"status": "running"}))?;
         let endpoint = endpoint_url("127.0.0.1", port);
 
         let state = read_service_state(&state_path).ok();
@@ -433,7 +366,7 @@ mod tests {
         // The reported failure: `/v1/models` answers but inference does not.
         let (port, server) = spawn_chat_endpoint("HTTP/1.1 503 Service Unavailable", 1);
         let (_state_root, state_path) = probe_state_path("loading");
-        write_state(&state_path, &json!({"status": "running"}))?;
+        rocm_core::write_json_state_file(&state_path, &json!({"status": "running"}))?;
         let endpoint = endpoint_url("127.0.0.1", port);
 
         let state = read_service_state(&state_path).ok();
@@ -456,7 +389,7 @@ mod tests {
     #[test]
     fn endpoint_response_errors_without_service_state() {
         let error = endpoint_response(EndpointRequest {
-            service_id: format!("missing-{}", current_unix_millis()),
+            service_id: format!("missing-{}", rocm_core::unix_time_millis()),
         })
         .expect_err("missing service state should not produce a default endpoint");
 
@@ -747,7 +680,7 @@ mod tests {
     fn healthcheck_rpc_answers_with_the_device_the_state_file_describes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("svc-rpc.json");
-        write_state(
+        rocm_core::write_json_state_file(
             &path,
             &json!({
                 "status": "running",
@@ -774,7 +707,7 @@ mod tests {
     /// `rocm`'s `run_builtin_engine_serve_http` runs `rocmd`'s Anthropic proxy
     /// as a thread of the process running this adapter, and ROCMAI-550 put a
     /// host GPU probe (seconds, on Windows) inside the rewrite — wide enough
-    /// for the publish to land inside it. Routing [`write_state`] through
+    /// for the publish to land inside it. Routing [`rocm_core::write_json_state_file`] through
     /// `rocm_core::write_json_state_file` is what carries it through; putting
     /// the raw `fs::write` back drops the key and fails this.
     #[test]
@@ -788,7 +721,11 @@ mod tests {
         )
         .unwrap();
 
-        write_state(&path, &json!({ "status": "running", "gpu_indices": [0] })).unwrap();
+        rocm_core::write_json_state_file(
+            &path,
+            &json!({ "status": "running", "gpu_indices": [0] }),
+        )
+        .unwrap();
 
         let state = read_service_state(&path).unwrap();
         assert_eq!(

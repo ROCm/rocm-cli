@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use crate::archive_cache::ensure_cached_archive;
 use crate::archive_extract::{copy_tree, extract_archive};
-use crate::{ENGINE_NAME, LLAMACPP_RECIPE, ROCM_BACKEND_NAME, current_unix_millis};
+use crate::{ENGINE_NAME, LLAMACPP_RECIPE, ROCM_BACKEND_NAME};
 
 /// Records the extracted embeddable version inside the runtime tree itself
 /// (not the CLI's own manifest) so the version check survives even when the
@@ -219,7 +219,7 @@ where
     ) {
         let extract_root = root
             .join("extract")
-            .join(format!("{}", current_unix_millis()));
+            .join(format!("{}", rocm_core::unix_time_millis()));
         let staging_dir = staging_dir_for(&runtime_dir);
         // Extraction reports no bytes, so the heartbeat is what keeps a slow
         // disk from looking like a hang. It stops when this block ends.
@@ -253,7 +253,7 @@ where
         backend_recipe: LLAMACPP_RECIPE.to_owned(),
         // Resolved during install once Lemonade reports per-GPU backend support.
         backend_name: ROCM_BACKEND_NAME.to_owned(),
-        installed_at_unix_ms: current_unix_millis(),
+        installed_at_unix_ms: rocm_core::unix_time_millis(),
     })
 }
 
@@ -520,7 +520,7 @@ fn restore_packaged_backend_versions_with(
     })?;
     let extract_root = root
         .join("extract")
-        .join(format!("{}-packaged-pins", current_unix_millis()));
+        .join(format!("{}-packaged-pins", rocm_core::unix_time_millis()));
     fs::create_dir_all(&extract_root)?;
     let packaged = (|| -> Result<Vec<u8>> {
         extract_archive(&archive, &extract_root)?;

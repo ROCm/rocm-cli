@@ -15,16 +15,6 @@ use std::process::{Command as ProcessCommand, Stdio};
 use std::thread;
 use std::time::Duration;
 
-fn parse_gpu_indices_arg(value: Option<&str>) -> Result<Vec<u32>> {
-    let Some(raw) = value else {
-        return Ok(Vec::new());
-    };
-    match rocm_engine_protocol::GpuSelection::parse_cli_value(raw).map_err(anyhow::Error::msg)? {
-        rocm_engine_protocol::GpuSelection::Auto => Ok(Vec::new()),
-        rocm_engine_protocol::GpuSelection::Index(index) => Ok(vec![index]),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn supervise_service(
     paths: &AppPaths,
@@ -98,7 +88,7 @@ fn supervise_service_on(
     fs::create_dir_all(paths.engine_state_dir(&engine))?;
     fs::create_dir_all(paths.services_dir())?;
 
-    let gpu_indices = parse_gpu_indices_arg(gpu.as_deref())?;
+    let gpu_indices = rocm_engine_protocol::parse_gpu_indices_arg(gpu.as_deref())?;
 
     let mut record = ManagedServiceRecord::new(
         paths,

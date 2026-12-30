@@ -31,16 +31,6 @@ reason = "rocm-core's runtime_path_for_child_process has the same body and is pu
 
 [[group]]
 kind = "clone"
-name = "current_unix_millis, unix_time_millis"
-locations = [
-  "crates/rocm-core/src/lib.rs",
-  "engines/lemonade/src/lib.rs",
-  "engines/vllm/src/state.rs",
-]
-reason = "rocm-core exports unix_time_millis; the lemonade and vllm engine crates have a declared dependency on rocm-core and each keep a private copy as current_unix_millis. The aim engine crate's current_unix_millis in state.rs is not token-identical and is not listed."
-
-[[group]]
-kind = "clone"
 name = "device_policy_name"
 locations = [
   "apps/rocm/src/main.rs",
@@ -92,35 +82,6 @@ locations = [
   "engines/lemonade/src/direct_llama.rs",
 ]
 reason = "The doc comment of is_safe_component in gguf_source.rs says it applies the charset of the lemonade engine's is_safe_hf_component. The lemonade crate has a declared dependency on rocm-core, so it could call one definition there."
-
-[[group]]
-kind = "clone"
-name = "parse_engine_recipe_json"
-locations = [
-  "engines/lemonade/src/state.rs",
-  "engines/vllm/src/process.rs",
-]
-reason = "The lemonade and vllm engine crates depend on rocm-engine-protocol and rocm-core (xtask/src/crate_edges.rs); the recipe-hint parser is still copied between them. The aim engine crate's parse_engine_recipe_json in process.rs is not token-identical and is not listed."
-
-[[group]]
-kind = "clone"
-name = "parse_gpu_indices_arg"
-locations = [
-  "engines/aim/src/process.rs",
-  "engines/lemonade/src/device_policy.rs",
-  "engines/vllm/src/process.rs",
-]
-reason = "Every engine crate depends on rocm-engine-protocol, whose launch_gpu_indices the copies call; the wrapper is still copied into each."
-
-[[group]]
-kind = "clone"
-name = "parse_gpu_selection_arg"
-locations = [
-  "engines/aim/src/process.rs",
-  "engines/lemonade/src/device_policy.rs",
-  "engines/vllm/src/process.rs",
-]
-reason = "Every engine crate depends on rocm-engine-protocol; the --gpu value parser is still copied into each."
 
 [[group]]
 kind = "clone"
@@ -184,16 +145,6 @@ locations = [
   "engines/vllm/src/lib.rs",
 ]
 reason = "The lemonade and vllm engine crates have declared dependencies on rocm-core and rocm-engine-protocol; the reader of the engine request from stdin is still copied between them. The aim engine crate's read_request in lib.rs does the same job with different variable names and error text, so it is not token-identical and is not listed."
-
-[[group]]
-kind = "clone"
-name = "read_service_state"
-locations = [
-  "engines/aim/src/state.rs",
-  "engines/lemonade/src/state.rs",
-  "engines/vllm/src/state.rs",
-]
-reason = "Every engine crate has declared dependencies on rocm-core and rocm-engine-protocol; the state reader is still copied into each."
 
 [[group]]
 kind = "clone"

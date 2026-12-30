@@ -171,7 +171,6 @@ use crate::examine_report_text::{
 };
 use crate::freeform_answer::render_freeform_read_only_answer;
 use crate::freeform_execution::{prepare_freeform_execution, render_freeform_execution_header};
-use crate::gpu_policy::parse_gpu_indices_arg;
 use crate::install_cmd::{install, therock_install_version_selector};
 use crate::model_catalog_text::{
     render_model_registry_text_with_context_and_host,
@@ -753,7 +752,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             host,
             port,
             &device_policy,
-            parse_gpu_indices_arg(gpu.as_deref())?,
+            rocm_engine_protocol::parse_gpu_indices_arg(gpu.as_deref())?,
             runtime_id,
             env_id,
             state_path,
