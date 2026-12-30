@@ -1014,6 +1014,17 @@ impl TuiSession {
         mut is_ready: impl FnMut(&str) -> bool,
         timeout: Duration,
     ) -> Result<(), String> {
+        self.wait_for_terminal_where(describe, |tui| is_ready(&tui.screen_text()), timeout)
+            .await
+    }
+
+    /// Like `wait_for_screen_where`, with access to styled terminal cells.
+    pub async fn wait_for_terminal_where(
+        &mut self,
+        describe: &str,
+        mut is_ready: impl FnMut(&Self) -> bool,
+        timeout: Duration,
+    ) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(panic_message) = self.take_reader_panic() {
@@ -1030,7 +1041,7 @@ impl TuiSession {
                     self.framed_screen()
                 ));
             }
-            if is_ready(&self.screen_text()) {
+            if is_ready(self) {
                 return Ok(());
             }
             if Instant::now() >= deadline {

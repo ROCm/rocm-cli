@@ -46,17 +46,18 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 /// Steps whose definition ends by sending a bare ESC without waiting
-/// (`press_escape` and `external_lifecycle_keys_do_nothing` in
-/// `tests/e2e/dash_steps.rs`). Held to the step sources by
+/// Held to the step sources by
 /// `bare_escape_steps_are_the_ones_whose_source_ends_on_a_bare_escape`.
 const BARE_ESCAPE_STEPS: &[&str] = &[
     "the user presses Escape",
     "the user attempts to stop and restart the external models",
+    "the user closes the activity log info and presses Escape again",
 ];
 
 /// `Then` steps whose definition in `tests/e2e/dash_steps.rs` waits on the
 /// screen for a marker the Escape before it removes or brings up.
 const WAITING_THENS: &[&str] = &[
+    "clearing the service search restores all lines",
     "the dashboard menu is closed",
     "the dashboard menu is displayed",
     "the dashboard menu shows Options as the selected action",
@@ -65,8 +66,10 @@ const WAITING_THENS: &[&str] = &[
     "the serve wizard approval closes and the wizard stays open",
     "the serve wizard is closed",
     "the serve wizard is still open with the host unchanged",
+    "the service filter remains active after the selection clears",
     "the services manager is closed",
     "the Services overlay closes without an approval prompt or job",
+    "the unfiltered activity snapshot returns",
     "the warning text is no longer displayed",
 ];
 

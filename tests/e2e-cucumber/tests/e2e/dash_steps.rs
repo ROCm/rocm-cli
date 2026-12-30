@@ -6099,14 +6099,13 @@ async fn focus_activity_sources(world: &mut E2eWorld) {
         "output is highlighted after clearing search"
     );
     tui.send("\x1b").expect("focus sources");
-    let deadline = Instant::now() + default_timeout();
-    while source_border(tui) != focused || output_border(tui) != inactive {
-        assert!(
-            Instant::now() < deadline,
-            "second Escape must move the highlight to Sources"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    tui.wait_for_terminal_where(
+        "the Sources and output borders to exchange focus colors",
+        |tui| source_border(tui) == focused && output_border(tui) == inactive,
+        default_timeout(),
+    )
+    .await
+    .expect("second Escape must move the highlight to Sources");
     tui.send("\x1b[B").expect("move selection down");
 }
 
