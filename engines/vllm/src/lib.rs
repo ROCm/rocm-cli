@@ -189,7 +189,7 @@ pub fn run_cli() -> Result<()> {
             )?),
             endpoint_mode: Some("openai".to_owned()),
             engine_recipe: None,
-            gpu_selection: crate::process::parse_gpu_selection_arg(gpu.as_deref())?,
+            gpu_selection: rocm_engine_protocol::parse_gpu_selection_arg(gpu.as_deref())?,
         })?)?,
         CommandKind::Stdio => {
             print_json(&answer_stdio(&read_request()?))?;
@@ -215,12 +215,15 @@ pub fn run_cli() -> Result<()> {
                 host,
                 port,
                 device_policy: crate::process::parse_device_policy_arg(Some(&device_policy))?,
-                gpu_indices: crate::process::parse_gpu_indices_arg(gpu.as_deref())?,
+                gpu_indices: rocm_engine_protocol::parse_gpu_indices_arg(gpu.as_deref())?,
                 runtime_id,
                 env_id,
                 state_path,
                 log_path: Some(log_path),
-                engine_recipe: crate::process::parse_engine_recipe_json(engine_recipe_json)?,
+                engine_recipe: rocm_engine_protocol::parse_engine_recipe_json(
+                    crate::ENGINE_NAME,
+                    engine_recipe_json,
+                )?,
             })?;
         }
     }
@@ -539,7 +542,7 @@ mod tests {
         let service_id = format!(
             "missing-protocol-{}-{}",
             std::process::id(),
-            crate::state::current_unix_millis()
+            rocm_core::unix_time_millis()
         );
         let success_cases = [
             (EngineMethod::Detect, json!({})),

@@ -156,7 +156,7 @@ pub fn run_cli() -> Result<()> {
                 .transpose()?,
             endpoint_mode: None,
             engine_recipe: None,
-            gpu_selection: crate::process::parse_gpu_selection_arg(gpu.as_deref())?,
+            gpu_selection: rocm_engine_protocol::parse_gpu_selection_arg(gpu.as_deref())?,
         })?),
         CommandKind::Stdio => print_json(&answer_stdio(&read_request()?)),
         CommandKind::ServeHttp {
@@ -172,7 +172,7 @@ pub fn run_cli() -> Result<()> {
             state_path,
             engine_recipe_json,
         } => {
-            let gpu_indices = crate::process::parse_gpu_indices_arg(gpu.as_deref())?;
+            let gpu_indices = rocm_engine_protocol::parse_gpu_indices_arg(gpu.as_deref())?;
             crate::process::serve_http(ServeHttpRequest {
                 service_id,
                 model_ref,
@@ -181,7 +181,10 @@ pub fn run_cli() -> Result<()> {
                 device_policy: crate::process::parse_device_policy_arg(&device_policy)?,
                 gpu_indices,
                 state_path,
-                engine_recipe: crate::process::parse_engine_recipe_json(engine_recipe_json)?,
+                engine_recipe: rocm_engine_protocol::parse_engine_recipe_json(
+                    crate::ENGINE_NAME,
+                    engine_recipe_json,
+                )?,
             })
         }
     }

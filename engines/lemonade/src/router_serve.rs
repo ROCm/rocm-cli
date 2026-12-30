@@ -300,7 +300,7 @@ impl RouterSteps for LemondRouterSteps<'_> {
 
     fn model_loaded(&mut self, router_model_ref: &str, backend: &str) -> Result<bool> {
         crate::process::query_loaded_model_endpoint(
-            &crate::state::endpoint_url(&self.request.host, self.request.port),
+            &rocm_engine_protocol::endpoint_url(&self.request.host, self.request.port),
             router_model_ref,
             backend,
         )
@@ -496,7 +496,7 @@ exit 1
         fn load_model(&mut self, router_model_ref: &str, backend: &str) -> Result<()> {
             self.calls
                 .push(format!("load:{router_model_ref}:{backend}"));
-            self.state_at_load = crate::state::read_service_state(&self.state_path).ok();
+            self.state_at_load = rocm_engine_protocol::read_service_state(&self.state_path).ok();
             if self.fail == Fail::Load {
                 anyhow::bail!("load exploded");
             }
@@ -572,7 +572,7 @@ exit 1
         assert_eq!(at_load["model_ref"], "qwen-smoke");
         assert_eq!(at_load["canonical_model_id"], ROUTER_NAME);
 
-        let state = crate::state::read_service_state(&request.state_path).unwrap();
+        let state = rocm_engine_protocol::read_service_state(&request.state_path).unwrap();
         assert_eq!(state["model_ref"], "qwen-smoke");
         assert_eq!(state["canonical_model_id"], ROUTER_NAME);
         assert_eq!(state["load_response"]["model_name"], ROUTER_NAME);
@@ -604,7 +604,7 @@ exit 1
 
             serve_router(&request, &mut steps, ROUTER_NAME).unwrap();
 
-            let state = crate::state::read_service_state(&request.state_path).unwrap();
+            let state = rocm_engine_protocol::read_service_state(&request.state_path).unwrap();
             assert_eq!(
                 state.get(rocm_core::BACKEND_ROCM_VERSION_STATE_KEY),
                 Some(&expected),
@@ -676,7 +676,7 @@ exit 1
                 steps.calls
             );
             assert!(!steps.calls.iter().any(|call| call == "wait"));
-            let state = crate::state::read_service_state(&request.state_path).unwrap();
+            let state = rocm_engine_protocol::read_service_state(&request.state_path).unwrap();
             // A load or verification failure is left for the direct fallback to
             // settle (it sets `starting` or `failed`); the other failures are final.
             let expected_status = if matches!(fail, Fail::Load | Fail::Loaded | Fail::Smoke) {
@@ -720,7 +720,7 @@ exit 1
                 "{:?}",
                 steps.calls
             );
-            let state = crate::state::read_service_state(&request.state_path).unwrap();
+            let state = rocm_engine_protocol::read_service_state(&request.state_path).unwrap();
             assert_eq!(state["status"], "failed", "{state}");
         }
         for fail in [Fail::Loaded, Fail::Smoke] {
@@ -778,7 +778,7 @@ exit 1
         }
         if fail == Fail::WaitServer {
             // The state file is writable here, so the failure is recorded.
-            let state = crate::state::read_service_state(&request.state_path).unwrap();
+            let state = rocm_engine_protocol::read_service_state(&request.state_path).unwrap();
             assert_eq!(state["status"], "failed");
         }
     }
@@ -855,7 +855,7 @@ exit 1
         request.log_path = Some(temporary.path().join("serve.log"));
         let mut steps = FakeSteps::new(temporary.path(), Fail::None);
         serve_router(&request, &mut steps, ROUTER_NAME).unwrap();
-        let state = crate::state::read_service_state(&request.state_path).unwrap();
+        let state = rocm_engine_protocol::read_service_state(&request.state_path).unwrap();
         let backend = state["backend_requested"].as_str().unwrap();
         assert_eq!(backend, "vulkan");
         // The notice is computed from the recorded backend, so it cannot disagree.
@@ -904,7 +904,7 @@ exit 1
                 .contains("Lemonade server exited with status exit status: 23")
         );
         assert_eq!(
-            crate::state::read_service_state(&request.state_path).unwrap()["status"],
+            rocm_engine_protocol::read_service_state(&request.state_path).unwrap()["status"],
             "failed"
         );
         assert_eq!(steps.calls.last().map(String::as_str), Some("wait"));

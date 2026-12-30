@@ -4,11 +4,11 @@
 
 //! The AIM container lifecycle.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use rocm_core::require_nonempty;
 use rocm_engine_protocol::{
-    DevicePolicy, ENGINE_RECIPE_CONTRACT_VERSION, EngineRecipeHint, GpuSelection, LaunchRequest,
-    LaunchResponse, ResolveModelRequest, ResolveModelResponse, StopRequest, StopResponse,
+    DevicePolicy, LaunchRequest, LaunchResponse, ResolveModelRequest, ResolveModelResponse,
+    StopRequest, StopResponse, accepted_engine_recipe,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -68,7 +68,7 @@ fn resolve_model_response_with(
     lookup: impl FnOnce(&str) -> Result<AimImageMetadata>,
 ) -> Result<ResolveModelResponse> {
     require_nonempty(&request.model_ref, "model_ref")?;
-    let engine_recipe = accepted_engine_recipe(request.engine_recipe)?;
+    let engine_recipe = accepted_engine_recipe(crate::ENGINE_NAME, request.engine_recipe)?;
 
     let mut warnings = Vec::new();
     let metadata = lookup(&request.model_ref).unwrap_or_else(|error| {
@@ -132,35 +132,10 @@ fn resolve_model_response_with(
     })
 }
 
-fn accepted_engine_recipe(
-    engine_recipe: Option<EngineRecipeHint>,
-) -> Result<Option<EngineRecipeHint>> {
-    let Some(hint) = engine_recipe else {
-        return Ok(None);
-    };
-    if hint.engine != crate::ENGINE_NAME || hint.contract_version != ENGINE_RECIPE_CONTRACT_VERSION
-    {
-        bail!(
-            "engine recipe hint is not valid for `{}` (contract {ENGINE_RECIPE_CONTRACT_VERSION})",
-            crate::ENGINE_NAME
-        );
-    }
-    Ok(Some(hint))
-}
-
-pub(crate) fn parse_engine_recipe_json(value: Option<String>) -> Result<Option<EngineRecipeHint>> {
-    let Some(raw) = value else {
-        return Ok(None);
-    };
-    let hint: EngineRecipeHint =
-        serde_json::from_str(&raw).context("failed to parse engine recipe JSON")?;
-    accepted_engine_recipe(Some(hint))
-}
-
 pub(crate) fn launch_service(request: LaunchRequest) -> Result<LaunchResponse> {
     require_nonempty(&request.service_id, "service_id")?;
     require_nonempty(&request.model_ref, "model_ref")?;
-    let engine_recipe = accepted_engine_recipe(request.engine_recipe)?;
+    let engine_recipe = accepted_engine_recipe(crate::ENGINE_NAME, request.engine_recipe)?;
     let gpu_indices = rocm_engine_protocol::launch_gpu_indices(request.gpu_selection.as_ref());
     let device_policy = request.device_policy.unwrap_or(DevicePolicy::GpuPreferred);
 
@@ -178,7 +153,7 @@ pub(crate) fn launch_service(request: LaunchRequest) -> Result<LaunchResponse> {
         &gpu_indices,
         engine_recipe.as_ref().map(|hint| &hint.extra_env),
     )?;
-    let endpoint_url = crate::state::endpoint_url(&request.host, request.port);
+    let endpoint_url = rocm_engine_protocol::endpoint_url(&request.host, request.port);
     crate::state::write_running_state(
         &state_path,
         &request.service_id,
@@ -474,7 +449,7 @@ pub(crate) fn serve_http(request: ServeHttpRequest) -> Result<()> {
         if launched.keyed {
             crate::endpoint_auth::verify_every_route_guarded(
                 &name,
-                &crate::state::endpoint_url(&request.host, request.port),
+                &rocm_engine_protocol::endpoint_url(&request.host, request.port),
             )?;
         }
         Ok(served_model_id)
@@ -574,7 +549,7 @@ fn wait_for_container_ready(
     timeout: Duration,
 ) -> Result<String> {
     let start = Instant::now();
-    let endpoint = crate::state::endpoint_url(host, port);
+    let endpoint = rocm_engine_protocol::endpoint_url(host, port);
     let mut consecutive_errors = 0;
     loop {
         match crate::docker::container_state(name) {
@@ -653,18 +628,6 @@ pub(crate) fn parse_device_policy_arg(policy: &str) -> Result<DevicePolicy> {
         "cpu" | "cpu_only" => Ok(DevicePolicy::CpuOnly),
         other => bail!("unsupported device policy: {other}"),
     }
-}
-
-pub(crate) fn parse_gpu_selection_arg(value: Option<&str>) -> Result<Option<GpuSelection>> {
-    value
-        .map(|raw| GpuSelection::parse_cli_value(raw).map_err(anyhow::Error::msg))
-        .transpose()
-}
-
-pub(crate) fn parse_gpu_indices_arg(value: Option<&str>) -> Result<Vec<u32>> {
-    Ok(rocm_engine_protocol::launch_gpu_indices(
-        parse_gpu_selection_arg(value)?.as_ref(),
-    ))
 }
 
 #[cfg(test)]
@@ -1035,7 +998,7 @@ mod subprocess_tests {
             let state_path = data_dir().join("svc.json");
             serve_http(serve_request("svc-clean", port, state_path.clone())).unwrap();
             assert_eq!(status_of(&state_path).as_deref(), Some("stopped"));
-            let state = crate::state::read_service_state(&state_path).unwrap();
+            let state = rocm_engine_protocol::read_service_state(&state_path).unwrap();
             assert_eq!(state["served_model_id"], SERVED);
             return;
         }
@@ -1068,7 +1031,7 @@ mod subprocess_tests {
             let port = spawn_fake_openai(SERVED);
             let state_path = data_dir().join("svc.json");
             serve_http(serve_request("svc-discover", port, state_path.clone())).unwrap();
-            let state = crate::state::read_service_state(&state_path).unwrap();
+            let state = rocm_engine_protocol::read_service_state(&state_path).unwrap();
             assert_eq!(state["served_model_id"], SERVED);
             return;
         }
@@ -1542,7 +1505,7 @@ mod subprocess_tests {
             let state_path = data_dir().join("svc.json");
             serve_http(serve_request("svc-guarded", port, state_path.clone())).unwrap();
             assert_eq!(status_of(&state_path).as_deref(), Some("stopped"));
-            let state = crate::state::read_service_state(&state_path).unwrap();
+            let state = rocm_engine_protocol::read_service_state(&state_path).unwrap();
             assert_eq!(state["served_model_id"], SERVED);
             return;
         }

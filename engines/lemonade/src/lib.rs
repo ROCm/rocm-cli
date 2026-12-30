@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// The command that re-extracts the Lemonade runtime tree and reinstalls the best
 /// llama.cpp backend, as every message advising it prints it. A macro so that a
@@ -238,7 +238,7 @@ pub fn run_cli() -> Result<()> {
             )?),
             endpoint_mode: Some("openai".to_owned()),
             engine_recipe: None,
-            gpu_selection: crate::device_policy::parse_gpu_selection_arg(gpu.as_deref())?,
+            gpu_selection: rocm_engine_protocol::parse_gpu_selection_arg(gpu.as_deref())?,
         })?)?,
         CommandKind::Stdio => {
             print_json(&answer_stdio(&read_request()?))?;
@@ -261,12 +261,15 @@ pub fn run_cli() -> Result<()> {
             host,
             port,
             device_policy: crate::device_policy::parse_device_policy_arg(device_policy.as_deref())?,
-            gpu_indices: crate::device_policy::parse_gpu_indices_arg(gpu.as_deref())?,
+            gpu_indices: rocm_engine_protocol::parse_gpu_indices_arg(gpu.as_deref())?,
             runtime_id,
             env_id,
             state_path,
             log_path,
-            engine_recipe: crate::state::parse_engine_recipe_json(engine_recipe_json)?,
+            engine_recipe: rocm_engine_protocol::parse_engine_recipe_json(
+                crate::ENGINE_NAME,
+                engine_recipe_json,
+            )?,
         })?,
     }
     Ok(())
@@ -593,7 +596,8 @@ fn resolve_model_response(request: ResolveModelRequest) -> Result<ResolveModelRe
         bail!("{message}");
     }
     let device_policy = crate::device_policy::normalize_device_policy(request.device_policy)?;
-    let engine_recipe = crate::state::accepted_engine_recipe(request.engine_recipe)?;
+    let engine_recipe =
+        rocm_engine_protocol::accepted_engine_recipe(crate::ENGINE_NAME, request.engine_recipe)?;
     let canonical_model_id = crate::state::resolve_lemonade_model_ref(&request.model_ref);
     Ok(ResolveModelResponse {
         canonical_model_id,
@@ -625,7 +629,8 @@ fn launch_service(mut request: LaunchRequest) -> Result<LaunchResponse> {
     request.device_policy = Some(crate::device_policy::normalize_device_policy(
         request.device_policy.clone(),
     )?);
-    request.engine_recipe = crate::state::accepted_engine_recipe(request.engine_recipe)?;
+    request.engine_recipe =
+        rocm_engine_protocol::accepted_engine_recipe(crate::ENGINE_NAME, request.engine_recipe)?;
     let runtime = crate::install::resolve_runtime()?;
     let paths = AppPaths::discover()?;
     paths.ensure()?;
@@ -637,7 +642,7 @@ fn launch_service(mut request: LaunchRequest) -> Result<LaunchResponse> {
     let state_path = paths
         .engine_state_dir(ENGINE_NAME)
         .join(format!("{}.json", request.service_id));
-    let endpoint_url = crate::state::endpoint_url(&request.host, request.port);
+    let endpoint_url = rocm_engine_protocol::endpoint_url(&request.host, request.port);
     let serve_request = launch_serve_request(&request, &state_path, &log_path);
     let current_exe =
         std::env::current_exe().context("failed to discover current Lemonade engine binary")?;
@@ -988,24 +993,24 @@ fn healthcheck_service(request: HealthcheckRequest) -> Result<HealthcheckRespons
 }
 
 fn healthcheck_service_at(state_path: &Path) -> Result<HealthcheckResponse> {
-    let state = crate::state::read_service_state(state_path).ok();
+    let state = rocm_engine_protocol::read_service_state(state_path).ok();
     let endpoint_url = state
         .as_ref()
-        .and_then(crate::state::endpoint_url_from_state);
+        .and_then(rocm_engine_protocol::endpoint_url_from_state);
     let state_status = state
         .as_ref()
-        .and_then(|value| crate::state::value_string(value, "status"))
+        .and_then(|value| rocm_engine_protocol::value_string(value, "status"))
         .unwrap_or_else(|| "unknown".to_owned());
     let model_ref = state
         .as_ref()
         .and_then(|value| {
-            crate::state::value_string(value, "canonical_model_id")
-                .or_else(|| crate::state::value_string(value, "model_ref"))
+            rocm_engine_protocol::value_string(value, "canonical_model_id")
+                .or_else(|| rocm_engine_protocol::value_string(value, "model_ref"))
         })
         .unwrap_or_default();
     let backend = state
         .as_ref()
-        .and_then(|value| crate::state::value_string(value, "backend_requested"))
+        .and_then(|value| rocm_engine_protocol::value_string(value, "backend_requested"))
         .unwrap_or_else(|| ROCM_BACKEND_NAME.to_owned());
     let listed = state_status == "ready"
         && !model_ref.is_empty()
@@ -1022,7 +1027,12 @@ fn healthcheck_service_at(state_path: &Path) -> Result<HealthcheckResponse> {
     // once before reporting ready.
     let ready = listed
         && endpoint_url.as_deref().is_some_and(|endpoint| {
-            crate::state::inference_verified(state_path, state.as_ref(), endpoint, &model_ref)
+            rocm_engine_protocol::inference_verified(
+                state_path,
+                state.as_ref(),
+                endpoint,
+                &model_ref,
+            )
         });
     let device = if ready {
         crate::device_policy::reported_device(state.as_ref(), &backend)
@@ -1040,9 +1050,9 @@ fn healthcheck_service_at(state_path: &Path) -> Result<HealthcheckResponse> {
 fn endpoint_response(request: EndpointRequest) -> Result<EndpointResponse> {
     rocm_core::require_nonempty(&request.service_id, "service_id")?;
     let files = crate::state::service_files(&request.service_id)?;
-    let state = crate::state::read_service_state(&files.state_path)
+    let state = rocm_engine_protocol::read_service_state(&files.state_path)
         .with_context(|| format!("service state not found for `{}`", request.service_id))?;
-    let endpoint_url = crate::state::endpoint_url_from_state(&state)
+    let endpoint_url = rocm_engine_protocol::endpoint_url_from_state(&state)
         .with_context(|| format!("service `{}` has no endpoint URL", request.service_id))?;
     Ok(EndpointResponse {
         endpoint_url,
@@ -1073,7 +1083,7 @@ fn logs_response(request: LogsRequest) -> Result<LogsResponse> {
 fn stop_service(request: StopRequest) -> Result<StopResponse> {
     rocm_core::require_nonempty(&request.service_id, "service_id")?;
     let files = crate::state::service_files(&request.service_id)?;
-    let state = crate::state::read_service_state(&files.state_path).ok();
+    let state = rocm_engine_protocol::read_service_state(&files.state_path).ok();
     // Verify the recorded PID still belongs to our server before signalling it,
     // then wait for it to actually exit so the reported result is truthful.
     let outcome = state
@@ -1090,13 +1100,6 @@ fn stop_service(request: StopRequest) -> Result<StopResponse> {
         crate::state::mark_json_status(&files.state_path, "stopped")?;
     }
     Ok(StopResponse { stopped, graceful })
-}
-
-pub(crate) fn current_unix_millis() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
 }
 
 /// The request text on stdin, read to its end. It is decoded by
@@ -1225,7 +1228,7 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .to_owned();
-            let state = crate::state::read_service_state(&request.state_path).unwrap();
+            let state = rocm_engine_protocol::read_service_state(&request.state_path).unwrap();
             assert_eq!(response.status, "ready");
             // The message and the state together: the row leads with the backend
             // family, while the state still holds the directory that
@@ -1431,7 +1434,7 @@ mod tests {
                 .expect_err(case)
                 .to_string();
             assert!(error.contains(expected), "{case}: {error}");
-            let state = crate::state::read_service_state(&request.state_path).unwrap();
+            let state = rocm_engine_protocol::read_service_state(&request.state_path).unwrap();
             assert_eq!(state["status"], "failed", "{case}");
             assert_eq!(state["model_ref"], model_ref, "{case}");
         }
@@ -1454,7 +1457,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(error, "no runtime");
-        let state = crate::state::read_service_state(&request.state_path).unwrap();
+        let state = rocm_engine_protocol::read_service_state(&request.state_path).unwrap();
         assert_eq!(state["status"], "failed");
         // With no state file there is nothing to mark, and none is invented.
         let missing = fake_request(&dir.join("elsewhere"), "qwen-smoke");
@@ -1525,7 +1528,7 @@ mod tests {
             serde_json::from_str::<Value>(&chat.body).unwrap()["model"],
             "qwen-smoke"
         );
-        let state = crate::state::read_service_state(&request.state_path).unwrap();
+        let state = rocm_engine_protocol::read_service_state(&request.state_path).unwrap();
         assert_eq!(state["model_ref"], "qwen-smoke");
         assert_eq!(state["canonical_model_id"], "qwen-smoke");
         assert_eq!(state["status"], "stopped");
@@ -1567,7 +1570,7 @@ mod tests {
         serve_http_resolving(request.clone(), |_| Ok(context)).unwrap();
         server.join().unwrap();
 
-        let state = crate::state::read_service_state(&request.state_path).unwrap();
+        let state = rocm_engine_protocol::read_service_state(&request.state_path).unwrap();
         assert_eq!(
             state["load_response"]["method"], "lemonade-packaged-llama-server",
             "{state}"
@@ -1607,7 +1610,7 @@ mod tests {
         )
         .unwrap();
 
-        let state = crate::state::read_service_state(&request.state_path).unwrap();
+        let state = rocm_engine_protocol::read_service_state(&request.state_path).unwrap();
         assert_eq!(state["backend_state"], "verified", "{state}");
         assert_eq!(state["backend_requested"], "vulkan", "{state}");
         assert_eq!(state["backend_test_run"]["status"], "ok", "{state}");
@@ -1710,7 +1713,7 @@ mod tests {
             error.contains(rocm_core::LLAMACPP_BACKEND_CRASH_FIX_ID),
             "{error}"
         );
-        let state = crate::state::read_service_state(&request.state_path).unwrap();
+        let state = rocm_engine_protocol::read_service_state(&request.state_path).unwrap();
         assert_eq!(state["status"], "failed", "{state}");
         assert_eq!(state["backend_state"], "unusable", "{state}");
     }
@@ -1757,7 +1760,7 @@ mod tests {
 
         assert!(error.contains("will not run"), "{error}");
         assert!(error.contains("exit code 134 (0x00000086)"), "{error}");
-        let state = crate::state::read_service_state(&request.state_path).unwrap();
+        let state = rocm_engine_protocol::read_service_state(&request.state_path).unwrap();
         assert_eq!(state["backend_state"], "unusable", "{state}");
         assert!(
             state["backend_test_run"]["detail"]
@@ -1818,7 +1821,7 @@ mod tests {
         )
         .unwrap();
 
-        let state = crate::state::read_service_state(&request.state_path).unwrap();
+        let state = rocm_engine_protocol::read_service_state(&request.state_path).unwrap();
         assert_eq!(
             state["backend_state"], "verified",
             "the direct route's probe must see the server's own directory on \
@@ -1867,7 +1870,7 @@ mod tests {
         )
         .unwrap_err();
 
-        let state = crate::state::read_service_state(&request.state_path).unwrap();
+        let state = rocm_engine_protocol::read_service_state(&request.state_path).unwrap();
         assert_eq!(
             state["backend_state"], "unusable",
             "the router route must not be probed with the direct route's own \
@@ -2024,7 +2027,7 @@ mod tests {
         );
         assert!(args.contains(&format!("--port\n{port}\n")), "{args}");
         assert!(args.contains("--alias\nqwen-smoke\n"), "{args}");
-        let state = crate::state::read_service_state(&request.state_path).unwrap();
+        let state = rocm_engine_protocol::read_service_state(&request.state_path).unwrap();
         assert_eq!(state["status"], "stopped");
         // The message names the backend of the server it launched, derived from
         // the same path, and says it is not ROCm.
@@ -2125,7 +2128,7 @@ mod tests {
         let text = format!("{error:#}");
         assert!(text.contains("load exploded"), "{text}");
         assert!(text.contains("fallback also failed"), "{text}");
-        let state = crate::state::read_service_state(&request.state_path).unwrap();
+        let state = rocm_engine_protocol::read_service_state(&request.state_path).unwrap();
         assert_eq!(state["status"], "failed", "{state}");
     }
 
@@ -2172,7 +2175,7 @@ mod tests {
             .to_string();
         assert!(error.contains("failed to verify qwen-smoke"), "{error}");
         assert!(!args_file.exists(), "no llama-server may have started");
-        let state = crate::state::read_service_state(&request.state_path).unwrap();
+        let state = rocm_engine_protocol::read_service_state(&request.state_path).unwrap();
         assert_eq!(state["status"], "failed", "{state}");
     }
 
@@ -2215,7 +2218,7 @@ mod tests {
         // The state the router left is settled by the fallback; with no direct
         // route open the failure is final.
         assert_eq!(
-            crate::state::read_service_state(&request.state_path).unwrap()["status"],
+            rocm_engine_protocol::read_service_state(&request.state_path).unwrap()["status"],
             "failed"
         );
         drop(server);

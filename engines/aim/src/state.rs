@@ -8,10 +8,10 @@ use anyhow::{Context, Result};
 use rocm_core::{AppPaths, openai_models_endpoint_has_model, require_nonempty};
 use rocm_engine_protocol::{
     DEFAULT_LOG_TAIL_LINES, DevicePolicy, EndpointRequest, EndpointResponse, EngineRecipeHint,
-    HealthcheckRequest, HealthcheckResponse, LogsRequest, LogsResponse,
+    HealthcheckRequest, HealthcheckResponse, LogsRequest, LogsResponse, endpoint_url,
+    endpoint_url_from_state, inference_verified, read_service_state, value_string,
 };
 use serde_json::{Value, json};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -187,7 +187,7 @@ pub(crate) fn write_running_state(
     // the container, see `crate::process::launch_service`), so redact values
     // before writing it to disk while keeping the keys for visibility.
     let engine_recipe = engine_recipe.map(redact_engine_recipe_extra_env);
-    write_state(
+    rocm_core::write_json_state_file(
         state_path,
         &json!({
             "service_id": service_id,
@@ -220,7 +220,7 @@ pub(crate) fn write_running_state(
             // that launch pinned.
             "gpu_name": gpu_name,
             "engine_recipe": engine_recipe,
-            "started_at_unix_ms": current_unix_millis(),
+            "started_at_unix_ms": rocm_core::unix_time_millis(),
         }),
     )
 }
@@ -288,43 +288,9 @@ pub(crate) fn write_terminal_state(state_path: &Path, status: &str) -> Result<()
         state_path,
         &json!({
             "status": status,
-            "stopped_at_unix_ms": current_unix_millis(),
+            "stopped_at_unix_ms": rocm_core::unix_time_millis(),
         }),
     )
-}
-
-pub(crate) fn read_service_state(path: &Path) -> Result<Value> {
-    let text =
-        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
-}
-
-/// Replace the service's state file whole, under the state directory's lock
-/// and published atomically ([`rocm_core::write_json_state_file`]).
-///
-/// The status writers patch ([`merge_state_field`]) instead. The document this
-/// writes includes a host GPU
-/// probe (`rocm_core::pinned_gpu_name`, up to seconds on Windows), and
-/// `rocmd`'s Anthropic-proxy thread — a thread of *this* process — publishes
-/// its endpoint into the same file in that window. Going through
-/// `write_json_state_file` both orders this against a merge and carries
-/// that publication through the rewrite, the way `engines/lemonade`'s
-/// `write_state` does.
-fn write_state(path: &Path, value: &Value) -> Result<()> {
-    rocm_core::write_json_state_file(path, value)
-}
-
-pub(crate) fn endpoint_url(host: &str, port: u16) -> String {
-    format!("{}/v1", rocm_core::format_http_base_url(host, port))
-}
-
-fn endpoint_url_from_state(state: &Value) -> Option<String> {
-    if let Some(endpoint) = value_string(state, "endpoint_url") {
-        return Some(endpoint);
-    }
-    let host = value_string(state, "host")?;
-    let port = state.get("port")?.as_u64()? as u16;
-    Some(endpoint_url(&host, port))
 }
 
 pub(crate) fn query_loaded_model_endpoint(
@@ -376,38 +342,10 @@ pub(crate) fn query_inference_probe_endpoint(endpoint_url: &str, model_ref: &str
     )
 }
 
-fn inference_verified(
-    state_path: &Path,
-    state: Option<&Value>,
-    endpoint_url: &str,
-    model_ref: &str,
-) -> bool {
-    let endpoint_api_key = rocm_engine_protocol::resolve_endpoint_api_key();
-    rocm_core::engine_state_inference_verified(
-        state_path,
-        state,
-        endpoint_url,
-        model_ref,
-        endpoint_api_key.as_deref(),
-    )
-}
-
-fn value_string(value: &Value, key: &str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-}
-
-fn current_unix_millis() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn endpoint_url_falls_back_to_host_and_port() {
@@ -430,7 +368,7 @@ mod tests {
     #[test]
     fn healthcheck_reports_unknown_for_a_service_with_no_state_file() {
         let response = healthcheck_service(HealthcheckRequest {
-            service_id: format!("svc-never-tracked-{}", current_unix_millis()),
+            service_id: format!("svc-never-tracked-{}", rocm_core::unix_time_millis()),
         })
         .unwrap();
         assert!(!response.model_loaded);
@@ -488,7 +426,7 @@ mod tests {
 
     /// `rocm serve` against a container that is already up reattaches instead
     /// of launching, so it never chooses GPU ordinals — but it still rewrites
-    /// this state file, and [`write_state`] replaces the document whole. The
+    /// this state file, and [`rocm_core::write_json_state_file`] replaces the document whole. The
     /// reattach does not know what the launch that started the container
     /// pinned, so it must carry those forward rather than write an
     /// empty list over them: otherwise `rocm serve` on a running service
@@ -521,7 +459,7 @@ mod tests {
         write(Some(&[1]));
         let mut planted = read_service_state(&path).unwrap();
         planted["gpu_name"] = json!("AMD Instinct MI300X");
-        write_state(&path, &planted).unwrap();
+        rocm_core::write_json_state_file(&path, &planted).unwrap();
 
         // The reattach: same service, no ordinals of its own.
         write(None);
@@ -702,7 +640,7 @@ mod tests {
     fn healthcheck_rpc_answers_with_the_device_the_state_file_describes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("svc-rpc.json");
-        write_state(
+        rocm_core::write_json_state_file(
             &path,
             &json!({
                 "service_id": "svc-rpc",
@@ -731,7 +669,7 @@ mod tests {
     /// `rocm`'s `run_builtin_engine_serve_http` runs `rocmd`'s Anthropic proxy
     /// as a thread of the process running this adapter, and ROCMAI-550 put a
     /// host GPU probe (seconds, on Windows) inside the rewrite — wide enough
-    /// for the publish to land inside it. Routing [`write_state`] through
+    /// for the publish to land inside it. Routing [`rocm_core::write_json_state_file`] through
     /// `rocm_core::write_json_state_file` is what carries it through; putting
     /// the raw `fs::write` back drops the key and fails this.
     #[test]
@@ -798,10 +736,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "rocm-aim-state-test-{}-{}",
             std::process::id(),
-            current_unix_millis()
+            rocm_core::unix_time_millis()
         ));
         let path = dir.join("svc.json");
-        write_state(&path, &json!({"status": "running"})).unwrap();
+        rocm_core::write_json_state_file(&path, &json!({"status": "running"})).unwrap();
         write_terminal_state(&path, "stopped").unwrap();
         let state = read_service_state(&path).unwrap();
         assert_eq!(value_string(&state, "status").as_deref(), Some("stopped"));

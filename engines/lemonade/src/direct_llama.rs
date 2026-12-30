@@ -3446,7 +3446,7 @@ mod tests {
 
             steps.record_ready(4_000_000).unwrap();
 
-            let state = crate::state::read_service_state(&request.state_path).unwrap();
+            let state = rocm_engine_protocol::read_service_state(&request.state_path).unwrap();
             assert_eq!(
                 state.get(rocm_core::BACKEND_ROCM_VERSION_STATE_KEY),
                 Some(&expected),

@@ -5,8 +5,8 @@
 use anyhow::{Context, Result, anyhow, bail};
 use rocm_core::{AppPaths, DEFAULT_LOCAL_PORT, require_nonempty};
 use rocm_engine_protocol::{
-    DevicePolicy, ENGINE_RECIPE_CONTRACT_VERSION, EngineRecipeHint, GpuSelection, LaunchRequest,
-    LaunchResponse, ResolveModelRequest, ResolveModelResponse, StopRequest, StopResponse,
+    DevicePolicy, EngineRecipeHint, LaunchRequest, LaunchResponse, ResolveModelRequest,
+    ResolveModelResponse, StopRequest, StopResponse, accepted_engine_recipe,
 };
 use serde_json::json;
 use std::fs;
@@ -31,7 +31,7 @@ const DEFAULT_VLLM_READY_TIMEOUT: Duration = Duration::from_mins(5);
 
 pub(crate) fn resolve_model_response(request: ResolveModelRequest) -> Result<ResolveModelResponse> {
     let device_policy = normalize_vllm_device_policy(request.device_policy)?;
-    let engine_recipe = accepted_engine_recipe(request.engine_recipe)?;
+    let engine_recipe = accepted_engine_recipe(crate::ENGINE_NAME, request.engine_recipe)?;
     Ok(ResolveModelResponse {
         canonical_model_id: request.model_ref,
         served_model_id: None,
@@ -56,41 +56,9 @@ pub(crate) fn resolve_model_response(request: ResolveModelRequest) -> Result<Res
     })
 }
 
-fn accepted_engine_recipe(
-    engine_recipe: Option<EngineRecipeHint>,
-) -> Result<Option<EngineRecipeHint>> {
-    if let Some(hint) = &engine_recipe {
-        if hint.engine != crate::ENGINE_NAME {
-            bail!(
-                "engine_recipe target `{}` does not match adapter `{}`",
-                hint.engine,
-                crate::ENGINE_NAME
-            );
-        }
-        if hint.contract_version != ENGINE_RECIPE_CONTRACT_VERSION {
-            bail!(
-                "engine_recipe contract `{}` is unsupported; expected `{}`",
-                hint.contract_version,
-                ENGINE_RECIPE_CONTRACT_VERSION
-            );
-        }
-    }
-    Ok(engine_recipe)
-}
-
-pub(crate) fn parse_engine_recipe_json(value: Option<String>) -> Result<Option<EngineRecipeHint>> {
-    value
-        .map(|text| {
-            serde_json::from_str::<EngineRecipeHint>(&text)
-                .context("failed to parse engine recipe JSON")
-        })
-        .transpose()
-        .and_then(accepted_engine_recipe)
-}
-
 pub(crate) fn launch_service(request: LaunchRequest) -> Result<LaunchResponse> {
     let device_policy = normalize_vllm_device_policy(request.device_policy)?;
-    let engine_recipe = accepted_engine_recipe(request.engine_recipe)?;
+    let engine_recipe = accepted_engine_recipe(crate::ENGINE_NAME, request.engine_recipe)?;
     let requested_gpu_indices =
         rocm_engine_protocol::launch_gpu_indices(request.gpu_selection.as_ref());
     let gpu_indices = resolve_serve_gpu_indices(&requested_gpu_indices)?;
@@ -120,7 +88,7 @@ pub(crate) fn launch_service(request: LaunchRequest) -> Result<LaunchResponse> {
     Ok(LaunchResponse {
         service_id: request.service_id,
         pid,
-        endpoint_url: crate::state::endpoint_url(&request.host, request.port),
+        endpoint_url: rocm_engine_protocol::endpoint_url(&request.host, request.port),
         log_path: log_path.display().to_string(),
         state_path: state_path.display().to_string(),
     })
@@ -503,7 +471,7 @@ fn stale_interpreter_hint(command: &Path) -> Option<String> {
 pub(crate) fn stop_service(request: StopRequest) -> Result<StopResponse> {
     require_nonempty(&request.service_id, "service_id")?;
     let files = crate::state::service_files(&request.service_id)?;
-    let state = crate::state::read_service_state(&files.state_path).ok();
+    let state = rocm_engine_protocol::read_service_state(&files.state_path).ok();
     let outcome = state
         .as_ref()
         .and_then(crate::state::identity_from_state)
@@ -578,19 +546,6 @@ pub(crate) fn parse_device_policy_arg(policy: Option<&str>) -> Result<DevicePoli
         other => bail!("unsupported device policy: {other}"),
     }
 }
-/// Parse a `--gpu` CLI value into an optional `GpuSelection` for `LaunchRequest`.
-pub(crate) fn parse_gpu_selection_arg(value: Option<&str>) -> Result<Option<GpuSelection>> {
-    value
-        .map(|raw| GpuSelection::parse_cli_value(raw).map_err(anyhow::Error::msg))
-        .transpose()
-}
-/// Parse a `--gpu` CLI value into explicit device ordinals (empty for `auto`).
-pub(crate) fn parse_gpu_indices_arg(value: Option<&str>) -> Result<Vec<u32>> {
-    Ok(rocm_engine_protocol::launch_gpu_indices(
-        parse_gpu_selection_arg(value)?.as_ref(),
-    ))
-}
-
 pub(crate) fn apply_therock_env(command: &mut ProcessCommand, runtime: &VllmRuntime) -> Result<()> {
     apply_therock_env_with(command, runtime, rocm_core::openmpi::ensure_mpi_cxx_compat)
 }
@@ -1001,6 +956,9 @@ mod tests {
     use super::*;
     use crate::ENGINE_NAME;
     use crate::runtime::VllmRuntime;
+    use rocm_engine_protocol::{
+        ENGINE_RECIPE_CONTRACT_VERSION, parse_gpu_indices_arg, parse_gpu_selection_arg,
+    };
 
     /// A throwaway directory for the shebang cases. Scoped per test and per
     /// thread so the suite can keep running these concurrently.
@@ -2523,7 +2481,7 @@ mod tests {
                 && lines[1].ends_with("signal: 9 (SIGKILL)"),
             "{text}"
         );
-        let state = crate::state::read_service_state(&state).expect("state");
+        let state = rocm_engine_protocol::read_service_state(&state).expect("state");
         assert_eq!(state["status"], "failed");
     }
 
@@ -2542,7 +2500,7 @@ mod tests {
         let status = wait_for_ready_server_to_end(&mut child, &state, None).expect("wait");
 
         assert!(status.success(), "{status}");
-        let recorded = crate::state::read_service_state(&state).expect("state");
+        let recorded = rocm_engine_protocol::read_service_state(&state).expect("state");
         assert_eq!(recorded["status"], "stopped");
 
         let log = dir.path().join("svc.log");
@@ -2562,7 +2520,7 @@ mod tests {
             lines[1].starts_with("rocm: vLLM server (pid ") && lines[1].ends_with("exit status: 0"),
             "{text}"
         );
-        let recorded = crate::state::read_service_state(&state).expect("state");
+        let recorded = rocm_engine_protocol::read_service_state(&state).expect("state");
         assert_eq!(recorded["status"], "stopped");
     }
 
@@ -2677,7 +2635,7 @@ mod tests {
             worker_gone,
             "the worker under the server must be stopped too"
         );
-        let state = crate::state::read_service_state(&state_path).expect("state");
+        let state = rocm_engine_protocol::read_service_state(&state_path).expect("state");
         assert_eq!(state["status"], "failed");
     }
 
@@ -2706,7 +2664,7 @@ mod tests {
             worker_gone,
             "the worker under the server must be stopped too"
         );
-        let state = crate::state::read_service_state(&state_path).expect("state");
+        let state = rocm_engine_protocol::read_service_state(&state_path).expect("state");
         assert_eq!(state["status"], "failed");
     }
 
@@ -2737,7 +2695,7 @@ mod tests {
             signalled.is_empty(),
             "a reaped server's PID must not be signalled: {signalled:?}"
         );
-        let state = crate::state::read_service_state(&state_path).expect("state");
+        let state = rocm_engine_protocol::read_service_state(&state_path).expect("state");
         assert_eq!(state["status"], "failed");
     }
 
@@ -2836,8 +2794,8 @@ mod tests {
             )),
             "{stderr}"
         );
-        let state =
-            crate::state::read_service_state(&dir.path().join("state.json")).expect("state");
+        let state = rocm_engine_protocol::read_service_state(&dir.path().join("state.json"))
+            .expect("state");
         assert_eq!(state["status"], "failed");
 
         let confirmed: u32 = stdout
@@ -2856,8 +2814,8 @@ mod tests {
             !stderr.contains(&format!("process {confirmed} was not confirmed stopped")),
             "a confirmed stop must not warn: {stderr}"
         );
-        let state =
-            crate::state::read_service_state(&dir.path().join("confirmed.json")).expect("state");
+        let state = rocm_engine_protocol::read_service_state(&dir.path().join("confirmed.json"))
+            .expect("state");
         assert_eq!(state["status"], "failed");
 
         assert!(stdout.contains("unwritable reaped=true"), "{stdout}");

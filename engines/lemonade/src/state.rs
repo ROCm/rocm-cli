@@ -2,19 +2,18 @@
 //
 // SPDX-License-Identifier: MIT
 
-use anyhow::{Context, Result, bail};
-use rocm_core::{AppPaths, format_http_base_url};
-use rocm_engine_protocol::{ENGINE_RECIPE_CONTRACT_VERSION, EngineRecipeHint};
+use anyhow::{Context, Result};
+use rocm_core::AppPaths;
+use rocm_engine_protocol::endpoint_url;
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
-use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::device_policy::device_policy_name;
 use crate::install::{LemonadeInstallManifest, LemonadeRuntime};
-use crate::{DEFAULT_MODEL, ENGINE_NAME, ServeHttpRequest, current_unix_millis};
+use crate::{DEFAULT_MODEL, ENGINE_NAME, ServeHttpRequest};
 
 /// Maximum bytes to read from the end of a log file when extracting tail lines.
 /// Prevents reading entire gigabyte-sized logs on startup timeout.
@@ -24,29 +23,6 @@ pub(crate) const MAX_TAIL_READ: u64 = 4 * 1024 * 1024; // 4MB
 pub(crate) struct ServiceFiles {
     pub(crate) state_path: PathBuf,
     pub(crate) log_path: PathBuf,
-}
-
-/// Whether a real inference request has succeeded against this service.
-///
-/// Latch and backoff bookkeeping lives in `rocm-core` so both engines share one
-/// implementation — what counts as *listed* differs per engine, what counts as
-/// *serving* does not.
-pub(crate) fn inference_verified(
-    state_path: &Path,
-    state: Option<&Value>,
-    endpoint_url: &str,
-    model_ref: &str,
-) -> bool {
-    let Some((host, port)) = parse_http_endpoint(endpoint_url) else {
-        return false;
-    };
-    rocm_core::engine_state_inference_verified(
-        state_path,
-        state,
-        &format_http_base_url(&host, port),
-        model_ref,
-        rocm_engine_protocol::resolve_endpoint_api_key().as_deref(),
-    )
 }
 
 pub(crate) fn write_running_state(
@@ -74,7 +50,7 @@ pub(crate) fn write_running_state_for_model(
     status: &str,
     served_model_ref: &str,
 ) -> Result<()> {
-    write_state(
+    rocm_core::write_json_state_file(
         &request.state_path,
         &json!({
             "service_id": request.service_id,
@@ -105,7 +81,7 @@ pub(crate) fn write_running_state_for_model(
             "runtime_executable": runtime.manifest.lemond,
             "log_path": request.log_path.as_ref().map(|path| path.display().to_string()),
             "engine_recipe": request.engine_recipe,
-            "started_at_unix_ms": current_unix_millis(),
+            "started_at_unix_ms": rocm_core::unix_time_millis(),
             // Kernel start-times captured while each PID is alive. Paired with the
             // PIDs, they identify these exact processes across PID recycling so a
             // later stop never signals a reused PID.
@@ -127,45 +103,11 @@ pub(crate) fn service_files(service_id: &str) -> Result<ServiceFiles> {
     })
 }
 
-pub(crate) fn endpoint_url(host: &str, port: u16) -> String {
-    format!("{}/v1", format_http_base_url(host, port))
-}
-
-pub(crate) fn endpoint_url_from_state(state: &Value) -> Option<String> {
-    value_string(state, "endpoint_url").or_else(|| {
-        let host = value_string(state, "host")?;
-        let port = value_u32(state, "port")?;
-        let port = u16::try_from(port).ok()?;
-        Some(endpoint_url(&host, port))
-    })
-}
-
-pub(crate) fn read_service_state(path: &Path) -> Result<Value> {
-    let text =
-        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
-}
-
-/// Replace the service's state file whole. Shares the state directory's lock
-/// with every merge (`rocm_core::write_json_state_file`), so a full rewrite
-/// never lands inside another writer's merge, and publishes atomically, so a
-/// lock-free reader such as `rocm services list` never sees half a document.
-///
-/// It replaces every key merged before it, with one exception that
-/// `write_json_state_file` owns: an Anthropic endpoint published by this very
-/// process is carried through. The proxy that publishes it is a thread of this
-/// process and publishes exactly once, so the rewrite that happens moments
-/// after the server is spawned would otherwise lose it for good — see
-/// `a_running_state_write_keeps_the_anthropic_endpoint_this_process_published`.
-fn write_state(path: &Path, value: &Value) -> Result<()> {
-    rocm_core::write_json_state_file(path, value)
-}
-
 /// Merge `patch` into the service's state file under the lock the healthcheck's
 /// inference latch and `rocmd`'s endpoint publish also take
 /// (`rocm_core::merge_json_state_file`), so no merge drops a key another merge
 /// wrote — `server_pid` above all, which a later stop needs. A full rewrite
-/// ([`write_state`]) is ordered by the same lock but replaces every key.
+/// ([`rocm_core::write_json_state_file`]) is ordered by the same lock but replaces every key.
 ///
 /// A state file that is empty, torn or not a JSON object is an error and left
 /// as it was.
@@ -179,17 +121,9 @@ pub(crate) fn mark_json_status(path: &Path, status: &str) -> Result<()> {
         &json!({
             "engine": ENGINE_NAME,
             "status": status,
-            "stopped_at_unix_ms": current_unix_millis(),
+            "stopped_at_unix_ms": rocm_core::unix_time_millis(),
         }),
     )
-}
-
-pub(crate) fn value_string(value: &Value, key: &str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .map(ToOwned::to_owned)
 }
 
 fn value_u32(value: &Value, key: &str) -> Option<u32> {
@@ -284,38 +218,6 @@ pub(crate) fn parse_http_endpoint(endpoint_url: &str) -> Option<(String, u16)> {
     Some((host.to_owned(), port.parse().ok()?))
 }
 
-pub(crate) fn accepted_engine_recipe(
-    engine_recipe: Option<EngineRecipeHint>,
-) -> Result<Option<EngineRecipeHint>> {
-    if let Some(hint) = &engine_recipe {
-        if hint.engine != ENGINE_NAME {
-            bail!(
-                "engine_recipe target `{}` does not match adapter `{}`",
-                hint.engine,
-                ENGINE_NAME
-            );
-        }
-        if hint.contract_version != ENGINE_RECIPE_CONTRACT_VERSION {
-            bail!(
-                "engine_recipe contract `{}` is unsupported; expected `{}`",
-                hint.contract_version,
-                ENGINE_RECIPE_CONTRACT_VERSION
-            );
-        }
-    }
-    Ok(engine_recipe)
-}
-
-pub(crate) fn parse_engine_recipe_json(value: Option<String>) -> Result<Option<EngineRecipeHint>> {
-    value
-        .map(|text| {
-            serde_json::from_str::<EngineRecipeHint>(&text)
-                .context("failed to parse engine recipe JSON")
-        })
-        .transpose()
-        .and_then(accepted_engine_recipe)
-}
-
 pub(crate) fn resolve_lemonade_model_ref(model_ref: &str) -> String {
     let trimmed = model_ref.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -363,6 +265,9 @@ pub(crate) fn manifest_lock_hash(manifest: &LemonadeInstallManifest) -> String {
 mod tests {
     use super::*;
     use crate::test_support::scratch_dir;
+    use rocm_core::format_http_base_url;
+    use rocm_engine_protocol::{inference_verified, read_service_state};
+    use std::fs;
     use std::io::{Read, Write};
     use std::time::Duration;
 
@@ -378,7 +283,7 @@ mod tests {
     /// `anthropic endpoint:` row.
     ///
     /// This drives the production call, not the primitive underneath it, so it
-    /// also holds the routing: a `write_state` that went back to a plain
+    /// also holds the routing: a state write that went back to a plain
     /// `fs::write` would fail here while `rocm-core`'s own tests stayed green.
     #[test]
     fn a_running_state_write_keeps_the_anthropic_endpoint_this_process_published() {
@@ -646,7 +551,7 @@ mod tests {
         const ROUNDS: u64 = 20;
         let dir = scratch_dir("merge-race");
         let path = dir.join("svc.json");
-        write_state(
+        rocm_core::write_json_state_file(
             &path,
             &json!({
                 "status": "running",
@@ -711,7 +616,7 @@ mod tests {
         let dir = scratch_dir("rewrite-lock");
         let path = dir.join("svc.json");
 
-        let result = write_state(&path, &json!({ "status": "starting" }));
+        let result = rocm_core::write_json_state_file(&path, &json!({ "status": "starting" }));
 
         let locked = has_state_lock_file(&dir);
         let state = read_service_state(&path);
