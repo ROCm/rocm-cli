@@ -19,8 +19,7 @@ use crate::serve_port;
 use crate::serve_recipe::print_shared_memory_default_note;
 use crate::service_hints;
 use crate::services_text::{
-    render_service_action_result, render_service_action_result_with_helper_note,
-    service_stop_unconfirmed,
+    ServiceStopReport, render_service_stop_result, render_service_stop_result_with_helper_note,
 };
 use anyhow::{Context, Result, bail};
 use rocm_core::AppPaths;
@@ -52,7 +51,7 @@ enum AttachOutcome {
 ///
 /// `stop_service` is how Ctrl-C stops the server: the caller passes the managed
 /// stop, so the `service_launch` module does not import the stop path, which
-/// itself imports its spawn helpers. It returns the same `stop_server` answer
+/// itself imports its spawn helpers. It returns the same stop report
 /// [`finish_attached_stop`] reads.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_attached_service(
@@ -71,7 +70,7 @@ pub(crate) fn run_attached_service(
     launch_lock: rocm_core::FileLock,
     require_api_key: bool,
     gpu_refusal_waived_for_reuse: bool,
-    stop_service: impl FnOnce(&AppPaths, &str) -> Result<serde_json::Value>,
+    stop_service: impl FnOnce(&AppPaths, &str) -> Result<ServiceStopReport>,
 ) -> Result<()> {
     let spawn = spawn_managed_engine_child(
         paths,
@@ -499,13 +498,13 @@ fn finish_attached_stop(
     paths: &AppPaths,
     service_id: &str,
     child_pid: u32,
-    stop: Result<serde_json::Value>,
+    stop: Result<ServiceStopReport>,
     signal_child: impl FnOnce(u32) -> Result<()>,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<()> {
     match stop {
-        Ok(result) if service_stop_unconfirmed(&result) => {
+        Ok(report) if !report.stopped => {
             record_cli_audit_event(
                 paths,
                 "service",
@@ -514,12 +513,9 @@ fn finish_attached_stop(
                 format!("stop of attached serve not confirmed service_id={service_id}"),
                 Some(service_id),
             );
-            bail!(
-                "{}",
-                render_service_action_result("stop_server", &result).trim_end()
-            )
+            bail!("{}", render_service_stop_result(&report).trim_end())
         }
-        Ok(result) => {
+        Ok(report) => {
             record_cli_audit_event(
                 paths,
                 "service",
@@ -531,7 +527,7 @@ fn finish_attached_stop(
             write!(
                 out,
                 "{}",
-                render_service_action_result_with_helper_note(paths, "stop_server", &result)
+                render_service_stop_result_with_helper_note(paths, &report)
             )?;
             Ok(())
         }
@@ -595,25 +591,30 @@ mod tests {
     use rocm_core::ManagedServiceRecord;
     use rocm_engine_protocol::DevicePolicy;
 
-    /// A `stop_server` answer whose one recorded process ended with `outcome`.
-    fn stop_answer(confirmed: bool, outcome: &str) -> serde_json::Value {
-        crate::services_text::internal_stop_server_value(serde_json::json!({
-            "service_id": "svc-attached",
-            "status": "ready",
-            "signaled_pids": if outcome == "unverified" { vec![] } else { vec![4242] },
-            "pid_outcomes": [{ "pid": 4242, "role": "supervisor_and_engine", "outcome": outcome }],
+    /// A stop report whose one recorded process ended with `outcome`.
+    fn stop_answer(confirmed: bool, outcome: rocm_core::TerminationOutcome) -> ServiceStopReport {
+        let stop = rocm_core::RecordedPidStop {
+            pid: 4242,
+            role: "supervisor_and_engine",
+            outcome: rocm_core::RecordedPidOutcome::Terminated(outcome),
+        };
+        ServiceStopReport {
+            status: "ready".to_owned(),
+            signaled_pids: if stop.signaled() { vec![4242] } else { vec![] },
+            pid_outcomes: vec![stop],
             // An attached serve on a public bind stores a key; an unconfirmed
             // stop keeps it.
-            "endpoint_key_kept": !confirmed,
-            "stopped": confirmed,
-        }))
+            endpoint_key_kept: !confirmed,
+            stopped: confirmed,
+            ..ServiceStopReport::confirmed_for_test("svc-attached")
+        }
     }
 
     /// Run [`finish_attached_stop`] for `stop`, returning its result, what it
     /// wrote to stdout, the PID it signalled (if any) and the audit event.
     fn finish(
         name: &str,
-        stop: Result<serde_json::Value>,
+        stop: Result<ServiceStopReport>,
     ) -> (Result<()>, String, Option<u32>, serde_json::Value) {
         finish_signalling(name, stop, Ok(()))
     }
@@ -621,7 +622,7 @@ mod tests {
     /// [`finish`], with the direct signal answering `signal_result`.
     fn finish_signalling(
         name: &str,
-        stop: Result<serde_json::Value>,
+        stop: Result<ServiceStopReport>,
         signal_result: Result<()>,
     ) -> (Result<()>, String, Option<u32>, serde_json::Value) {
         let (result, out, _err, signalled, audit) = finish_capturing(name, stop, signal_result);
@@ -631,7 +632,7 @@ mod tests {
     /// [`finish_signalling`], also returning what was written to stderr.
     fn finish_capturing(
         name: &str,
-        stop: Result<serde_json::Value>,
+        stop: Result<ServiceStopReport>,
         signal_result: Result<()>,
     ) -> (Result<()>, String, String, Option<u32>, serde_json::Value) {
         let (root, paths) = test_paths(name);
@@ -666,8 +667,10 @@ mod tests {
 
     #[test]
     fn attached_ctrl_c_reports_a_confirmed_stop_on_stdout() {
-        let (result, out, signalled, audit) =
-            finish("attached-confirmed", Ok(stop_answer(true, "graceful")));
+        let (result, out, signalled, audit) = finish(
+            "attached-confirmed",
+            Ok(stop_answer(true, rocm_core::TerminationOutcome::Graceful)),
+        );
         result.expect("a confirmed stop succeeds");
         assert!(out.contains("Local server stopped"), "{out}");
         assert_eq!(signalled, None);
@@ -683,12 +686,13 @@ mod tests {
         // The same report `rocm services stop` gives, as the error (stderr,
         // non-zero exit), naming no retry; nothing is signalled on the stop's
         // behalf and nothing reaches stdout.
-        let answer = stop_answer(false, "timed_out");
-        let (result, out, signalled, audit) = finish("attached-timed-out", Ok(answer.clone()));
+        let timed_out = rocm_core::TerminationOutcome::TimedOut;
+        let (result, out, signalled, audit) =
+            finish("attached-timed-out", Ok(stop_answer(false, timed_out)));
         let error = format!("{:#}", result.expect_err("an unconfirmed stop fails"));
         assert_eq!(
             error,
-            render_service_action_result("stop_server", &answer).trim_end(),
+            render_service_stop_result(&stop_answer(false, timed_out)).trim_end(),
             "the report is `rocm services stop`'s own"
         );
         assert!(
@@ -714,8 +718,13 @@ mod tests {
 
     #[test]
     fn attached_ctrl_c_names_a_check_for_an_unverified_process() {
-        let (result, out, signalled, audit) =
-            finish("attached-unverified", Ok(stop_answer(false, "unverified")));
+        let (result, out, signalled, audit) = finish(
+            "attached-unverified",
+            Ok(stop_answer(
+                false,
+                rocm_core::TerminationOutcome::Unverified,
+            )),
+        );
         let error = format!("{:#}", result.expect_err("an unverified stop fails"));
         assert!(error.contains("not signaled: process 4242"), "{error}");
         assert!(
@@ -791,10 +800,10 @@ mod tests {
         // One case per branch that writes after deciding: a confirmed stop
         // (stdout) and a stop that itself failed (stderr notes). The write
         // error is returned, but the audit event is already on disk.
-        let cases: [(&str, Result<serde_json::Value>, &str); 2] = [
+        let cases: [(&str, Result<ServiceStopReport>, &str); 2] = [
             (
                 "attached-broken-out",
-                Ok(stop_answer(true, "graceful")),
+                Ok(stop_answer(true, rocm_core::TerminationOutcome::Graceful)),
                 "stopped attached serve service_id=svc-attached",
             ),
             (

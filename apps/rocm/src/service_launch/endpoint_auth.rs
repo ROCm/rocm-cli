@@ -749,7 +749,7 @@ mod tests {
                     service_id,
                     |_| Vec::new(),
                 )?;
-                assert_eq!(report["stopped"], true, "{case}: {report}");
+                assert!(report.stopped, "{case}: {report:?}");
                 let recorded = crate::managed_service_status::load_managed_services(&paths)?;
                 assert!(
                     recorded
@@ -860,8 +860,8 @@ mod tests {
                     service_id,
                     |_| Vec::new(),
                 )?;
-                assert_eq!(report["stopped"], true, "{case}: {report}");
-                assert_eq!(report["status"], "stopped", "{case}: {report}");
+                assert!(report.stopped, "{case}: {report:?}");
+                assert_eq!(report.status, "stopped", "{case}: {report:?}");
                 // As written to disk: a listing's liveness refresh would tidy a
                 // stale stop request away and hide it.
                 let (after, _) =

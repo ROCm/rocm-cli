@@ -11,24 +11,12 @@
 //! hints it prints (`rocm_dash_tui::ui::service_hints`); the tests below hold
 //! that copy to the builders.
 
-use anyhow::{Result, bail};
-
-use crate::SandboxToolArg;
-
 pub(crate) use rocm_core::service_hints::{
     PruneHint, ServiceRef, remote_service_stop_hint, remote_services_list_hint,
     service_action_hint, service_forced_remove_hint, service_logs_follow_hint, service_logs_hint,
     service_stop_hint, services_list_all_hint, services_list_hint, services_logs_hint,
     services_overview_hint, services_prune_hint,
 };
-
-pub(crate) fn sandbox_tool_arg_from_service_tool(tool: &str) -> Result<SandboxToolArg> {
-    match tool {
-        "stop_server" => Ok(SandboxToolArg::StopServer),
-        "restart_server" => Ok(SandboxToolArg::RestartServer),
-        other => bail!("unsupported service tool `{other}`"),
-    }
-}
 
 pub(crate) fn service_action_command(tool: &str) -> &'static str {
     match tool {

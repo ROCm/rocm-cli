@@ -60,7 +60,7 @@ use crate::serve_recipe::{
     shared_memory_default_note,
 };
 use crate::serve_summary;
-use crate::service_control::run_internal_sandbox_tool;
+use crate::service_control::stop_internal_managed_service;
 use crate::service_launch::{
     RequestedRecipe, drop_orphaned_endpoint_key_on_already_running, e2e_simulate_oom_launch,
     ensure_background_helper_running_quiet, ensure_public_bind_engine_supported,
@@ -69,8 +69,8 @@ use crate::service_launch::{
     wait_begin_client_config,
 };
 use crate::{
-    GatedEngineAction, SandboxToolArg, cli_progress, device_policy_name,
-    ensure_engine_allowed_on_os, ensure_engine_allowed_on_platform,
+    GatedEngineAction, cli_progress, device_policy_name, ensure_engine_allowed_on_os,
+    ensure_engine_allowed_on_platform,
 };
 
 /// Whether the reuse pre-gate may run its engine/runtime probe.
@@ -1107,13 +1107,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
         launch_lock,
         require_api_key,
         gpu_refusal_waived_for_reuse,
-        |paths, service_id| {
-            run_internal_sandbox_tool(
-                paths,
-                SandboxToolArg::StopServer,
-                Some(service_id.to_owned()),
-            )
-        },
+        stop_internal_managed_service,
     )
 }
 

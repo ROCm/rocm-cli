@@ -2391,7 +2391,7 @@ mod tests {
             format!("{first:#}").contains("rocm services stop svc-ready-held --yes"),
             "{first:#}"
         );
-        assert_eq!(report["stopped"], false, "{report}");
+        assert!(!report.stopped, "{report:?}");
         assert!(second.forced);
         assert_eq!(left, 0, "the forced removal took the record and its files");
         Ok(())
