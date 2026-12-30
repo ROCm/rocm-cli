@@ -627,3 +627,24 @@ Feature: Chat and endpoint detection
     Then the CLI fails and nothing is printed to standard output
     And the one-shot chat error says the request is larger than the model's context window and what counts toward it
     And the one-shot chat error shows none of the provider's wire detail
+
+  # The reported defect, chat-04's one turn later: asked whether an agent CLI
+  # could be pointed at the local model, the assistant answered that it "should
+  # work perfectly". Nothing in what it was sent mentioned the endpoints a
+  # served model publishes or what they accept, so it answered from
+  # pretraining. The grounding is now in the assistant skill, which the CLI
+  # sends with every turn. Asserts what the CLI sends, not what the model
+  # replies, for chat-04's reason: a 4B model's wording is not deterministic,
+  # but what it is told is entirely ours.
+  @id:chat-assistant-is-told-what-other-apps-can-connect-to @requires-os:linux
+  Scenario: chat-40 - The assistant is told which endpoint another app needs and what it refuses
+    Given a running managed model is available locally
+    When the user opens interactive chat
+    Then the local endpoint is shown for confirmation
+    When the user accepts the local endpoint
+    And the user sends a message to the managed model
+    Then the assistant is told which endpoint an app speaking the Anthropic API needs
+    And the assistant is told the endpoint refuses streaming together with tools
+    And the assistant is told not to promise that a named app will work
+    When the user quits interactive chat
+    Then interactive chat exits successfully

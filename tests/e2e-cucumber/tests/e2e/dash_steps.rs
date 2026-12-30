@@ -4057,6 +4057,47 @@ async fn assistant_told_the_gpu(world: &mut E2eWorld) {
     }
 }
 
+/// The three chat-40 steps read one sent line each, the way the chat-04 steps
+/// above do. A served model publishes an OpenAI-compatible endpoint and an
+/// Anthropic-compatible one, and only the second answers the Anthropic
+/// Messages API; the assistant that was never told so recommended the first
+/// one, and promised an agent CLI would work against it.
+#[then("the assistant is told which endpoint an app speaking the Anthropic API needs")]
+async fn assistant_told_which_endpoint_an_anthropic_app_needs(world: &mut E2eWorld) {
+    let messages = recorded_chat_messages(world).await;
+    let line = sent_fact_line(&messages, "- An app that speaks the Anthropic Messages API");
+    assert!(
+        line.contains("not the OpenAI one"),
+        "the assistant must be told the OpenAI endpoint is the wrong one here: {line}"
+    );
+    // Appending `/v1` to the Anthropic base URL is a 404, and an SDK appends
+    // its own path, so the assistant must not hand the user one carrying it.
+    assert!(
+        line.contains("carries no `/v1`"),
+        "the assistant must be told the anthropic base URL carries no `/v1`: {line}"
+    );
+}
+
+#[then("the assistant is told the endpoint refuses streaming together with tools")]
+async fn assistant_told_streaming_with_tools_is_refused(world: &mut E2eWorld) {
+    let messages = recorded_chat_messages(world).await;
+    let line = sent_fact_line(&messages, "- The anthropic endpoint refuses");
+    assert!(
+        line.contains("streams and carries tools together"),
+        "the assistant must be told which request shape the endpoint refuses: {line}"
+    );
+}
+
+#[then("the assistant is told not to promise that a named app will work")]
+async fn assistant_told_not_to_promise_an_app_works(world: &mut E2eWorld) {
+    let messages = recorded_chat_messages(world).await;
+    let line = sent_fact_line(&messages, "- Never promise that a named app will work");
+    assert!(
+        line.contains("connecting external clients"),
+        "the assistant must be pointed at the docs page instead: {line}"
+    );
+}
+
 #[then("the managed model is shown as loading rather than ready")]
 async fn managed_model_shown_loading(world: &mut E2eWorld) {
     let model = world.model_name.clone().expect("no model name set");

@@ -113,6 +113,30 @@ pub(super) fn loopback_host_key(host: &str) -> String {
     }
 }
 
+/// What the services row prints for a service with no Anthropic endpoint
+/// published: a service that is not up yet, or one whose engine never
+/// published one. A single whitespace-free token, so the assistant reads an
+/// absence rather than a URL it could try to call, and `<none>` rather than a
+/// bare `none` because that is the absence marker the other chat tool rows
+/// already use (`parent: <none>` from `run_chat_path_exists_tool` below) and
+/// the one `summaries::deterministic_rocm_tool_summary` filters out when it
+/// reads a value back.
+const NO_ANTHROPIC_ENDPOINT: &str = "<none>";
+
+/// The services tool's text summary, one row per managed service.
+///
+/// The row carries the Anthropic endpoint beside the OpenAI one because
+/// neither chat surface can be relied on to read the `structuredContent` that
+/// also holds it, and an assistant asked which URL another app needs would
+/// then have only the OpenAI one to offer. `mcp_tool_result_text` below, which
+/// is what the CLI chat hands the model, reads the text items and never
+/// `structuredContent` at all. In the dash TUI, `rocm-dash-tui`'s
+/// `agent::tools::tool_result_plain_text` renders the text items first and
+/// `structuredContent` last, and `cap_tool_result` cuts the tail to
+/// `TOOL_RESULT_CHAR_BUDGET`, so an oversized result loses it.
+/// `summaries::parse_deterministic_service_rows` reads this text back by
+/// whitespace-separated `key=value` and ignores a key it does not know, so a
+/// key added here does not disturb it.
 fn render_services_tool_result_text(records: &[ManagedServiceRecord]) -> String {
     let mut output = String::new();
     let _ = writeln!(output, "managed_services: {}", records.len());
@@ -128,14 +152,18 @@ fn render_services_tool_result_text(records: &[ManagedServiceRecord]) -> String 
     for record in records {
         let _ = writeln!(
             output,
-            "  - service_id={} engine={} model={} canonical_model={} status={} running_state={} endpoint={}",
+            "  - service_id={} engine={} model={} canonical_model={} status={} running_state={} endpoint={} anthropic_endpoint={}",
             record.service_id,
             record.engine,
             record.model_ref,
             record.canonical_model_id,
             record.status,
             managed_service_running_state(&record.status),
-            record.endpoint_url
+            record.endpoint_url,
+            record
+                .anthropic_endpoint_url
+                .as_deref()
+                .unwrap_or(NO_ANTHROPIC_ENDPOINT)
         );
     }
     output
@@ -1305,6 +1333,63 @@ mod tests {
         assert!(rendered.contains("status_meaning: ready/running = running"));
         assert!(rendered.contains("engine=vllm"));
         assert!(rendered.contains("running_state=running"));
+    }
+
+    /// The Anthropic endpoint is in the row, not only in `structuredContent`,
+    /// which the CLI chat never reads and an oversized dash result drops first
+    /// (the renderer's doc comment names both) — an assistant asked which URL
+    /// an Anthropic-API app needs would otherwise have only the OpenAI one and
+    /// invent the rest. The summary assertion is the other
+    /// half: `summaries::parse_deterministic_service_rows` splits the row on
+    /// whitespace, so the added key must leave `endpoint` reading as the
+    /// OpenAI URL and not swallow it.
+    #[test]
+    fn services_tool_result_text_carries_the_anthropic_endpoint_beside_the_openai_one() {
+        let (_root, paths) = test_paths("services-tool-anthropic-endpoint");
+        let mut record = ManagedServiceRecord::new(
+            &paths,
+            "svc-vllm",
+            "vllm",
+            "Qwen/Qwen3.5",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            11435,
+            "managed",
+            std::process::id(),
+            Some("therock-release".to_owned()),
+            None,
+            Some("gpu_required".to_owned()),
+        );
+        record.status = "ready".to_owned();
+        let openai_endpoint = record.endpoint_url.clone();
+        record.anthropic_endpoint_url = Some("http://127.0.0.1:37295".to_owned());
+        record.anthropic_endpoint_mode = Some("proxy".to_owned());
+
+        let rendered = render_services_tool_result_text(std::slice::from_ref(&record));
+
+        assert!(
+            rendered.contains("anthropic_endpoint=http://127.0.0.1:37295"),
+            "the published Anthropic endpoint must be in the row:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("endpoint={openai_endpoint} ")),
+            "the OpenAI endpoint must stay its own whitespace-separated token:\n{rendered}"
+        );
+        let summary = super::super::summaries::deterministic_chat_tool_summary(&paths, &rendered)
+            .expect("the services text still summarizes");
+        assert!(
+            summary.contains(&format!("at {openai_endpoint}.")),
+            "the row parser must still read the OpenAI endpoint:\n{summary}"
+        );
+
+        // A service with none published says so, rather than leaving a bare
+        // `anthropic_endpoint=` the assistant could read as a URL.
+        record.anthropic_endpoint_url = None;
+        let rendered = render_services_tool_result_text(std::slice::from_ref(&record));
+        assert!(
+            rendered.contains("anthropic_endpoint=<none>"),
+            "a service with no Anthropic endpoint must say so:\n{rendered}"
+        );
     }
 
     #[test]
