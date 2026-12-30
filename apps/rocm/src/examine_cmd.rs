@@ -7,6 +7,7 @@
 use anyhow::Result;
 use rocm_core::{AppPaths, ExamineSummary, RocmCliConfig};
 
+use crate::cli_report::print_json;
 use crate::examine_report_text::{examine_concise_report, examine_human_report, next_step_line};
 use crate::runtimes_cmd::{current_runtime_manifest, setup_runtime_paths};
 use crate::therock;
@@ -120,7 +121,7 @@ pub(crate) fn examine(
                 host: &host,
             },
         };
-        println!("{}", serde_json::to_string_pretty(&document)?);
+        print_json(&document)?;
         return exit_unless_ready(check, &host);
     }
     let (text, summary) = if verbose {

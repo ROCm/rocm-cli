@@ -609,7 +609,7 @@ rocm update --json")]
         /// Accepted for consistency with other mutating commands; applying never prompts.
         #[arg(long)]
         yes: bool,
-        /// Print the check result as a single line of JSON instead of text.
+        /// Print the check result as JSON instead of text.
         #[arg(long, conflicts_with_all = ["apply", "dry_run"])]
         json: bool,
         /// Bound the version-check network calls to this many seconds each.

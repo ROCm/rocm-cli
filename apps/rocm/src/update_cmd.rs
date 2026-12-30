@@ -14,6 +14,7 @@ use anyhow::{Context, Result, bail};
 use rocm_core::{AppPaths, ModelRecipeRegistrySource, RocmCliConfig, load_model_recipe_registry};
 
 use crate::cli_audit::record_cli_audit_event;
+use crate::cli_report::print_json;
 use crate::runtimes_cmd::{
     RuntimeActivationResult, activate_runtime, current_runtime_manifest, select_runtime_manifest,
 };
@@ -86,7 +87,7 @@ pub(crate) fn update(
     if json {
         match therock::render_update_json(&paths, timeout_secs) {
             Ok(document) => {
-                println!("{}", serde_json::to_string(&document)?);
+                print_json(&document)?;
                 record_cli_audit_event(
                     &paths,
                     "update",

@@ -1575,7 +1575,7 @@ old date is a hint to look at the driver, not a finding that it is broken. See
 | `--apply` | Installs the update. Never prompts and needs no approval flag, because selecting a runtime to update is the approval. Leaves the active default alone unless you add `--activate`. |
 | `--dry-run` | Previews what `--apply` would do and installs no runtime. Like the check, it can download the managed `uv` on a ROCm 10 or newer wheel runtime. Doesn't require `--apply`. |
 | `--runtime`, `--activate` | Require `--apply` or `--dry-run`. |
-| `--json` | Prints the check result as a single line of JSON instead of text. Conflicts with `--apply` and `--dry-run`. |
+| `--json` | Prints the check result as JSON instead of text. Conflicts with `--apply` and `--dry-run`. |
 | `--timeout-secs` | Bounds the network calls of the check. Requires `--json`. Conflicts with `--apply`. |
 | `--yes` | Accepted for consistency with other mutating commands, but grants nothing on `update`. The approval line the update path prints never credits it. |
 
