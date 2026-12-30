@@ -8384,7 +8384,7 @@ The following component(s) are licensed under Apache License 2.0:
   - jni-macros 0.22.4 <https://github.com/jni-rs/jni-rs>
   - jni-sys-macros 0.4.1 <https://github.com/jni-rs/jni-sys>
   - jni 0.22.4 <https://github.com/jni-rs/jni-rs>
-  - libc 0.2.191 <https://github.com/rust-lang/libc>
+  - libc 0.2.192 <https://github.com/rust-lang/libc>
   - litrs 1.0.0 <https://github.com/LukasKalbertodt/litrs>
   - maud 0.27.0 <https://github.com/lambda-fairy/maud>
   - maud_macros 0.27.0 <https://github.com/lambda-fairy/maud>
@@ -9324,7 +9324,7 @@ MIT License
 ================================================================================
 
 The following component(s) are licensed under MIT License:
-  - mio 1.2.1 <https://github.com/tokio-rs/mio>
+  - mio 1.2.6 <https://github.com/tokio-rs/mio>
 
 Copyright (c) 2014 Carl Lerche and other MIO contributors
 
@@ -10834,7 +10834,7 @@ MIT License
 
 The following component(s) are licensed under MIT License:
   - tokio-util 0.7.20 <https://github.com/tokio-rs/tokio>
-  - tokio 1.54.2 <https://github.com/tokio-rs/tokio>
+  - tokio 1.55.0 <https://github.com/tokio-rs/tokio>
 
 MIT License
 
@@ -11016,7 +11016,7 @@ MIT License
 ================================================================================
 
 The following component(s) are licensed under MIT License:
-  - zip 9.9.0 <https://github.com/zip-rs/zip2>
+  - zip 9.10.0 <https://github.com/zip-rs/zip2>
 
 The MIT License (MIT)
 
