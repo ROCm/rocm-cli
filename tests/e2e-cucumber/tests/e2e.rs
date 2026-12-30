@@ -1864,10 +1864,15 @@ fn derive_subcommand(args: &[&str]) -> String {
         .take_while(|a| !a.starts_with('-'))
         .copied()
         .collect();
-    let base = match words.as_slice() {
-        [] => "rocm".to_string(),
-        [one] => (*one).to_string(),
-        [first, second, ..] => format!("{first} {second}"),
+    // The coverage report's command list is cut at the same length
+    // (`MAX_COMMAND_WORDS`), so a recorded command can always be matched to it.
+    let kept = words
+        .len()
+        .min(e2e_cucumber::command_surface::MAX_COMMAND_WORDS);
+    let base = if kept == 0 {
+        "rocm".to_string()
+    } else {
+        words[..kept].join(" ")
     };
     // Note the behaviour-shaping flags so `serve` vs `serve --engine vllm` vs
     // `serve` (default engine) are distinct rows.
@@ -2379,8 +2384,19 @@ async fn run_suite() {
         })
         .collect();
     let executed: Vec<&str> = actual.iter().map(|(id, _)| id.as_str()).collect();
-    let (post_run, manifest) =
+    let (post_run, mut manifest) =
         lane_verdict::finish_run(cap, versions, &resolved, &executed, gpu_declaration);
+    // The commands of the binary under test, for the coverage report's
+    // denominator.
+    manifest.command_surface =
+        e2e_cucumber::command_surface::of_binary(std::path::Path::new(&rocm_binary()));
+    if manifest.command_surface.is_empty() {
+        eprintln!(
+            "warning: read no commands from `{} --help`, so platform.json has no command \
+             surface and the command coverage report cannot measure this lane",
+            rocm_binary()
+        );
+    }
     print_lane_notes(&post_run.notes);
 
     // Write the platform.json sidecar (probed capability + every resolution,

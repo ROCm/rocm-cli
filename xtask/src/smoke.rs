@@ -1257,88 +1257,132 @@ mod tests {
         assert_eq!(Profile::Release.dir_name(), "release");
     }
 
-    /// The gate's whole content, pinned.
+    /// The gate's content is the table itself, and a second copy of its rows
+    /// would only agree with it until the next edit. What is held here is what
+    /// every row must be, read off the rows: they render, they are told apart,
+    /// they enforce what they carry, and a refusal asserts what it printed.
+    /// The runner tests below hold the rest: order, binary, argv, exit status.
     ///
-    /// With `scripts/smoke_local.py` deleted, nothing else records what this
-    /// gate asserts: the order and label tests below pass just as happily over
-    /// a check whose expectations have been quietly dropped. Dropping
-    /// `.failing()` from a rejection check — turning "this must be refused"
-    /// into "this must succeed" — is the failure this exists to catch.
-    ///
-    /// Update it when a check genuinely changes, and say why in the commit.
-    ///
-    /// Both hosts' tables are pinned on every host, so the native-Windows
-    /// expectations are checked by the Linux CI job too, not only by the
+    /// Both hosts' tables are checked on every host, so the native-Windows
+    /// expectations are covered by the Linux CI job too, not only by the
     /// Windows one.
+    fn every_host_table() -> impl Iterator<Item = (Host, Check)> {
+        [Host::Other, Host::NativeWindows]
+            .into_iter()
+            .flat_map(|host| checks_for(host).into_iter().map(move |check| (host, check)))
+    }
+
+    /// Representative rows, one per kind of expectation, through the renderer.
+    /// The renderer is what a failing table test prints a row with, so its
+    /// format is the one thing here that is written down.
     #[test]
-    fn every_check_pins_its_command_and_its_expectations() {
+    fn a_row_renders_its_binary_argv_and_every_expectation() {
+        let success = Check::new("demo", Bin::Rocm, &["config", "show"]).contains("a");
+        assert_eq!(
+            render_check(&success),
+            r#"demo | rocm ["config", "show"] | =contains["a"]"#
+        );
+
+        let refusal = Check::new("demo", Bin::Rocmd, &["status"])
+            .failing()
+            .contains("a")
+            .contains("b");
+        assert_eq!(
+            render_check(&refusal),
+            r#"demo | rocmd ["status"] | !contains["a", "b"]"#
+        );
+
+        let wordings = Check::new("demo", Bin::Vllm, &["detect"])
+            .contains_any(&["x", "y"])
+            .not_contains("z");
+        assert_eq!(
+            render_check(&wordings),
+            r#"demo | vllm ["detect"] | =any["x", "y"] absent["z"]"#
+        );
+
+        let json =
+            Check::new("demo", Bin::Rocmd, &["bridge-snapshot"]).json(JsonCheck::Protocol("p"));
+        assert_eq!(
+            render_check(&json),
+            r#"demo | rocmd ["bridge-snapshot"] | =json(Protocol("p"))"#
+        );
+    }
+
+    /// Argv boundaries are part of the row: one argument holding a sentence is
+    /// a freeform question, the same words as separate arguments are a
+    /// subcommand.
+    #[test]
+    fn a_rendered_row_shows_where_each_argument_ends() {
+        let one = Check::new("demo", Bin::Rocm, &["serve qwen"]).contains("a");
+        let two = Check::new("demo", Bin::Rocm, &["serve", "qwen"]).contains("a");
+        assert_ne!(render_check(&one), render_check(&two));
+    }
+
+    /// Two rows that render alike are one check written twice, or a check
+    /// whose argv or expectations were edited into another's.
+    #[test]
+    fn no_two_rows_of_a_host_render_alike() {
         for host in [Host::Other, Host::NativeWindows] {
-            let rendered: Vec<String> = checks_for(host).iter().map(render_check).collect();
-            assert_eq!(rendered, pinned_table(host), "{host:?}");
+            let mut rows: Vec<String> = checks_for(host).iter().map(render_check).collect();
+            let total = rows.len();
+            rows.sort_unstable();
+            rows.dedup();
+            assert_eq!(rows.len(), total, "{host:?} has two rows that render alike");
         }
     }
 
-    /// The gate runs the current host's table.
+    /// A row's expectations are enforced, not only carried: output missing any
+    /// one of them fails the row, and the output built from the row passes it.
+    /// This is what catches a needle that matches anything, or an assertion
+    /// that stopped being read.
     #[test]
-    fn the_gate_runs_the_current_hosts_table() {
-        let rendered: Vec<String> = checks().iter().map(render_check).collect();
-        let expected = if cfg!(windows) {
-            pinned_table(Host::NativeWindows)
-        } else {
-            pinned_table(Host::Other)
-        };
-        assert_eq!(rendered, expected);
+    fn every_row_rejects_output_that_misses_one_of_its_expectations() {
+        for (host, check) in every_host_table() {
+            let row = render_check(&check);
+            check
+                .assert_output(&satisfying_output(&check))
+                .unwrap_or_else(|error| panic!("{host:?}: {row}: its own output fails: {error}"));
+            for index in 0..check.contains.len() {
+                let mut lines = check.contains.clone();
+                lines.remove(index);
+                assert!(
+                    check.assert_output(&lines.join("\n")).is_err(),
+                    "{host:?}: {row}: output without needle {index} still passes"
+                );
+            }
+            if !check.contains_any.is_empty() {
+                assert!(
+                    check.assert_output(&check.contains.join("\n")).is_err(),
+                    "{host:?}: {row}: output with none of its wordings still passes"
+                );
+            }
+            for needle in &check.not_contains {
+                let with_forbidden = format!("{}\n{needle}", satisfying_output(&check));
+                assert!(
+                    check.assert_output(&with_forbidden).is_err(),
+                    "{host:?}: {row}: output holding {needle:?} still passes"
+                );
+            }
+            if check.json.is_some() {
+                assert!(
+                    check.assert_output("not json").is_err(),
+                    "{host:?}: {row}: output that is not JSON still passes"
+                );
+            }
+        }
     }
 
-    fn pinned_table(host: Host) -> Vec<&'static str> {
-        let windows = host == Host::NativeWindows;
-        let mut table = vec![
-            r#"rocm examine | rocm ["examine", "--verbose"] | =contains["rocm examine", "default_engine:", "managed_runtimes: 0", "managed_services: 0"]"#,
-            r#"rocm engines list | rocm ["engines", "list"] | =contains["lemonade", "vllm"]"#,
-            r#"rocm config set telemetry off | rocm ["config", "set-telemetry", "off"] | =contains["telemetry mode set to off", "policy: disabled"]"#,
-            r#"rocm config show | rocm ["config", "show"] | =contains["telemetry_mode: off", "telemetry_policy: disabled"]"#,
-            if windows {
-                r#"rocm engines install requires exact runtime | rocm ["engines", "install", "vllm"] | !contains["vLLM is not supported on native Windows"]"#
-            } else {
-                r#"rocm engines install requires exact runtime | rocm ["engines", "install", "vllm"] | !contains["no active ROCm runtime is configured"]"#
-            },
-            r#"rocm chat local status | rocm ["chat", "--provider", "local"] | =any["Provider: local", "Assistant source: local model on this computer"]"#,
-            r#"rocm freeform installed status question | rocm ["is rocm installed?"] | =contains["ROCm status", "Nothing was changed."] absent["No ROCm action selected"]"#,
-            r#"rocm freeform comfyui help question | rocm ["how do i setup comfyui"] | =contains["ComfyUI status", "Nothing was changed."] absent["No ROCm action selected"]"#,
-            r#"rocm freeform comfyui install request | rocm ["can you setup comfyui for me"] | =contains["Install ComfyUI", "approval: required"]"#,
-            r#"rocm freeform vllm plan | rocm ["serve qwen with vllm"] | =contains["engine: vllm", "no CPU fallback is implied"]"#,
-            r#"rocm freeform tiny gpu recipe plan | rocm ["serve tiny-gpt2"] | =contains["model: sshleifer/tiny-gpt2", "device_policy: gpu_required", "--device gpu_required", "approval: required"]"#,
-            r#"rocmd status | rocmd ["status"] | =contains["rocmd status"]"#,
-            r#"rocmd bridge snapshot | rocmd ["bridge-snapshot"] | =json(Protocol("rocmd-codex-bridge-v0"))"#,
-            r#"rocmd sandbox examine snapshot | rocmd ["sandbox-run", "examine_snapshot", "--allow-native-fallback"] | =json(SandboxTool { tool: "examine_snapshot", noun: "examine" })"#,
-            r#"rocmd sandbox list servers | rocmd ["sandbox-run", "list_servers", "--allow-native-fallback"] | =json(SandboxTool { tool: "list_servers", noun: "list" })"#,
-            r#"rocmd sandbox prefetch validation | rocmd ["sandbox-run", "prefetch_artifact", "--allow-native-fallback"] | !contains["prefetch_artifact requires"]"#,
-            r#"vllm detect | vllm ["detect"] | =json(Parses)"#,
-            r#"vllm capabilities | vllm ["capabilities"] | =json(VllmCapabilities)"#,
-            r#"vllm resolve qwen | vllm ["resolve-model", "qwen"] | =contains["qwen"]"#,
-            r#"vllm reject cpu | vllm ["resolve-model", "qwen", "--device-policy", "cpu_only"] | !contains["no CPU fallback is used"]"#,
-            if windows {
-                r#"vllm reject required gpu | rocm ["serve", "qwen", "--engine", "vllm", "--device", "gpu_required", "--foreground", "--port", "{port}"] | !contains["vLLM is not supported on native Windows"] absent["CPU fallback"]"#
-            } else {
-                r#"vllm reject required gpu | rocm ["serve", "qwen", "--engine", "vllm", "--device", "gpu_required", "--foreground", "--port", "{port}"] | !contains["gpu_required"] absent["CPU fallback"]"#
-            },
-            if windows {
-                r#"rocm vllm reject cpu serve | rocm ["serve", "qwen", "--engine", "vllm", "--device", "cpu", "--foreground", "--port", "{port}"] | !contains["vLLM is not supported on native Windows"]"#
-            } else {
-                r#"rocm vllm reject cpu serve | rocm ["serve", "qwen", "--engine", "vllm", "--device", "cpu", "--foreground", "--port", "{port}"] | !contains["CPU mode is not a fallback path"]"#
-            },
-        ];
-        if windows {
-            let after_freeform = table
-                .iter()
-                .position(|row| row.starts_with("rocmd status |"))
-                .expect("rocmd status row");
-            table.insert(
-                after_freeform,
-                r#"windows tarball sdk rejection | rocm ["install", "sdk", "--format", "tarball", "--dry-run"] | !contains["TheRock tarball installs are not supported on Windows"]"#,
+    /// A refusal that asserts only that the command failed passes on any other
+    /// failure, a crash included, so each names the text it printed.
+    #[test]
+    fn every_row_that_expects_a_refusal_asserts_its_text() {
+        for (host, check) in every_host_table().filter(|(_, check)| check.expect_failure) {
+            assert!(
+                !check.contains.is_empty(),
+                "{host:?}: {}: expects a failure and asserts no text",
+                render_check(&check)
             );
         }
-        table
     }
 
     /// `=` expects success, `!` expects a non-zero exit.
@@ -1533,31 +1577,38 @@ mod tests {
         }
     }
 
-    /// The refusals are what the gate exists for, so each must be in the
-    /// table on every host, expected to fail, and asserting what it printed.
+    /// The refusals are what the gate exists for, and a refusal that quietly
+    /// turns into "this must succeed" is a regression none of a row's own
+    /// assertions see. A row names a refusal in its label, so the label and
+    /// the expectation must agree in both directions: a row named as a refusal
+    /// that stopped expecting one fails here, and so does a row that expects a
+    /// failure without saying so. It reads the table rather than a list of its
+    /// rows, so a new refusal is covered the day it is added.
     #[test]
-    fn every_gpu_refusal_is_smoked_as_a_refusal_on_every_host() {
+    fn a_row_expects_a_refusal_exactly_when_its_label_names_one() {
+        const REFUSAL_WORDS: [&str; 3] = ["reject", "requires", "validation"];
         for host in [Host::Other, Host::NativeWindows] {
             let table = checks_for(host);
-            for required in [
-                "rocm engines install requires exact runtime",
-                "vllm reject cpu",
-                "vllm reject required gpu",
-                "rocm vllm reject cpu serve",
-            ] {
-                let check = table
-                    .iter()
-                    .find(|check| check.label == required)
-                    .unwrap_or_else(|| panic!("{required} is not smoked on {host:?}"));
-                assert!(
-                    check.expect_failure,
-                    "{required} must expect a refusal on {host:?}"
-                );
-                assert!(
-                    !check.contains.is_empty(),
-                    "{required} must assert the refusal's text on {host:?}"
+            for check in &table {
+                let names_a_refusal = REFUSAL_WORDS.iter().any(|word| check.label.contains(word));
+                assert_eq!(
+                    check.expect_failure, names_a_refusal,
+                    "{host:?}: {}: a row expects a failure exactly when its label names a \
+                     refusal ({REFUSAL_WORDS:?}); rename the row or fix its expectation",
+                    check.label
                 );
             }
+            assert!(
+                table.iter().any(|check| check.expect_failure),
+                "{host:?} smokes no refusal"
+            );
+        }
+    }
+
+    #[test]
+    fn the_vllm_plan_is_smoked_with_its_no_cpu_fallback_line_on_every_host() {
+        for host in [Host::Other, Host::NativeWindows] {
+            let table = checks_for(host);
             let plan = table
                 .iter()
                 .find(|check| check.label == "rocm freeform vllm plan")

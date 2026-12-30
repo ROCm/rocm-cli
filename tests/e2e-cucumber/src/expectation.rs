@@ -541,6 +541,11 @@ pub struct PlatformManifest<'a> {
     /// when the check passed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lane_failure: Option<String>,
+    /// The leaf commands of the `rocm` under test, read from its help
+    /// ([`crate::command_surface`]): the denominator of the consolidated
+    /// report's command coverage. Left out when the help could not be read.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub command_surface: Vec<String>,
     pub expectations: Vec<ResolvedScenario>,
 }
 
@@ -2695,76 +2700,6 @@ flaky = true
         assert!(ids.is_empty(), "{ids:?}");
     }
 
-    /// Every `.feature` file the suite runs.
-    ///
-    /// `features/` is flat, as `scenarios_of` in `tests/feature_naming.rs` also
-    /// assumes. This refuses to run, rather than quietly cover less, if that
-    /// stops being true.
-    fn feature_files() -> Vec<std::path::PathBuf> {
-        feature_files_in(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("features"))
-    }
-
-    /// The scan itself, split out so the refusals can be driven against a
-    /// temporary tree; against the real `features/` they fire only if someone
-    /// breaks the repository. `feature_files_in` in `tests/feature_naming.rs` and
-    /// `scan_dir` in `tests/escape_steps.rs` are its twins and must keep the same
-    /// shape: a `.feature` file with no stem has
-    /// no extension, so the `Path::extension` test below and a `.feature` suffix
-    /// test would disagree about it.
-    fn feature_files_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-        let mut paths = Vec::new();
-        for entry in std::fs::read_dir(dir).expect("no features directory") {
-            let path = entry.expect("unreadable features directory entry").path();
-            assert!(
-                !path.is_dir(),
-                "features/ has grown a subdirectory ({}), which this scan does not descend \
-                 into: make it recursive, here and in tests/feature_naming.rs and \
-                 tests/escape_steps.rs, before moving any .feature file into one",
-                path.display()
-            );
-            if path.extension().is_some_and(|ext| ext == "feature") {
-                paths.push(path);
-            }
-        }
-        assert!(
-            !paths.is_empty(),
-            "found no .feature files in {}",
-            dir.display()
-        );
-        paths
-    }
-
-    #[test]
-    fn the_feature_scan_takes_the_flat_files_it_finds() {
-        let dir = tempfile::tempdir().expect("no temp dir");
-        std::fs::write(dir.path().join("a.feature"), "Feature: a\n").unwrap();
-        std::fs::write(dir.path().join("notes.md"), "ignored\n").unwrap();
-        // No extension, so neither this scan nor its twin takes it.
-        std::fs::write(dir.path().join(".feature"), "not a feature file\n").unwrap();
-        let found = feature_files_in(dir.path());
-        assert_eq!(found.len(), 1, "{found:?}");
-        assert!(found[0].ends_with("a.feature"), "{found:?}");
-    }
-
-    #[test]
-    #[should_panic(expected = "found no .feature files")]
-    fn the_feature_scan_refuses_a_directory_with_no_feature_files() {
-        // A non-`.feature` file on purpose: what is refused is an empty result,
-        // not only an empty directory.
-        let dir = tempfile::tempdir().expect("no temp dir");
-        std::fs::write(dir.path().join("notes.md"), "ignored\n").unwrap();
-        let _ = feature_files_in(dir.path());
-    }
-
-    #[test]
-    #[should_panic(expected = "has grown a subdirectory")]
-    fn the_feature_scan_refuses_a_subdirectory_rather_than_skipping_it() {
-        let dir = tempfile::tempdir().expect("no temp dir");
-        std::fs::write(dir.path().join("a.feature"), "Feature: a\n").unwrap();
-        std::fs::create_dir(dir.path().join("nested")).unwrap();
-        let _ = feature_files_in(dir.path());
-    }
-
     /// A row whose scenario was renamed or deleted never matches anything, so it
     /// can neither xfail nor go stale: it sits there stating a bug nothing
     /// measures. Resolution is keyed from the scenario to this file, never the
@@ -2772,7 +2707,7 @@ flaky = true
     #[test]
     fn every_expectation_row_names_a_scenario_that_exists() {
         let mut scenario_ids = std::collections::BTreeSet::new();
-        for path in feature_files() {
+        for path in crate::feature_scan::feature_files() {
             let text = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("could not read {}: {e}", path.display()));
             scenario_ids.extend(resolved_scenario_ids(&text));

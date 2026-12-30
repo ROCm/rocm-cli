@@ -205,28 +205,14 @@ fn step_texts<'a>(runs: &[Vec<Step<'a>>]) -> BTreeSet<&'a str> {
         .collect()
 }
 
-/// Scan every `.feature` file directly in `dir`, refusing a subdirectory
-/// rather than covering less, as `feature_files_in` in `feature_naming.rs`
-/// does. Returns the offenders, and refuses to pass when an entry in either
-/// list is used by no step: a reworded step would otherwise drop out of the
-/// check, or leave a stale entry nobody reviews.
+/// Scan every `.feature` file under `dir`, at any depth. Returns the offenders,
+/// and refuses to pass when an entry in either list is used by no step: a
+/// reworded step would otherwise drop out of the check, or leave a stale entry
+/// nobody reviews.
 fn scan_dir(dir: &Path) -> Vec<String> {
     let mut used = BTreeSet::new();
     let mut found = Vec::new();
-    let mut files = 0;
-    for entry in std::fs::read_dir(dir).expect("features dir") {
-        let path = entry.expect("dir entry").path();
-        assert!(
-            !path.is_dir(),
-            "features/ has grown a subdirectory ({}), which this scan does not descend \
-             into: make it recursive, here and in tests/feature_naming.rs and \
-             src/expectation.rs, before moving any .feature file into one",
-            path.display()
-        );
-        if path.extension().is_none_or(|ext| ext != "feature") {
-            continue;
-        }
-        files += 1;
+    for path in e2e_cucumber::feature_scan::feature_files_under(dir) {
         let text = std::fs::read_to_string(&path).expect("feature file");
         let runs = scenario_runs(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         used.extend(step_texts(&runs).into_iter().map(str::to_owned));
@@ -236,7 +222,6 @@ fn scan_dir(dir: &Path) -> Vec<String> {
                 .map(|(line, next)| format!("{}:{line}: followed by {next:?}", path.display())),
         );
     }
-    assert!(files > 0, "found no .feature files in {}", dir.display());
     let unused: Vec<&str> = BARE_ESCAPE_STEPS
         .iter()
         .chain(WAITING_THENS)
@@ -774,19 +759,21 @@ fn a_listed_step_used_only_in_comments_and_doc_strings_is_refused() {
 }
 
 #[test]
-#[should_panic(expected = "found no .feature files")]
-fn a_directory_with_no_feature_files_is_refused() {
-    // A file named exactly `.feature` has no extension, so it is not one.
-    let dir = tempfile::tempdir().expect("no temp dir");
-    std::fs::write(dir.path().join(".feature"), feature_using_all_but("")).unwrap();
-    let _ = scan_dir(dir.path());
-}
-
-#[test]
-#[should_panic(expected = "has grown a subdirectory")]
-fn a_subdirectory_of_features_is_refused_rather_than_skipped() {
+fn a_feature_in_a_subfolder_is_scanned_too() {
+    // A bare escape followed by a step that does not wait, in a subfolder: the
+    // scan must reach it and report it.
     let dir = tempfile::tempdir().expect("no temp dir");
     std::fs::write(dir.path().join("a.feature"), feature_using_all_but("")).unwrap();
     std::fs::create_dir(dir.path().join("nested")).unwrap();
-    let _ = scan_dir(dir.path());
+    let bare = BARE_ESCAPE_STEPS[0];
+    std::fs::write(
+        dir.path().join("nested").join("b.feature"),
+        format!("Scenario: bad\n  When {bare}\n  Then nothing waits for the escape\n"),
+    )
+    .unwrap();
+    let found = scan_dir(dir.path());
+    assert!(
+        found.iter().any(|line| line.contains("nested")),
+        "the subfolder's feature was not scanned: {found:?}"
+    );
 }
