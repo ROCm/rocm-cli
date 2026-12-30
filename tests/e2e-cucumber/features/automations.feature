@@ -60,7 +60,6 @@ Feature: Automation watchers
     Given a pending artifact-download proposal approved for a size just under 1 MiB
     When the user lists automations
     Then the CLI reports the approved size in binary units
-    And the CLI shows no approve or reject controls for the proposal
 
   # Readers of the audit/events/proposals stores take no lock, so one can
   # catch a write mid-append; the cut-off last line that leaves is skipped
@@ -202,3 +201,12 @@ Feature: Automation watchers
     And a GPU thermal alert for the server reaches the daemon again
     Then the daemon records that a stop request is already waiting for the server
     And only one stop request for the server is waiting for review
+
+  # No `/automations approve|reject` command exists, so the listing must not
+  # print one as the way to review a pending proposal. Reviewing is done from
+  # the dashboard or `rocm mcp-call proposal_action`.
+  @id:automations-listing-prints-no-nonexistent-controls
+  Scenario: automations-13 - A pending proposal is listed without approve or reject controls
+    Given a pending artifact-download proposal approved for a size just under 1 MiB
+    When the user lists automations
+    Then the CLI shows no approve or reject controls for the proposal

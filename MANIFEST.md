@@ -653,12 +653,13 @@ from the workspace source. The user-facing binaries are:
 - `rocm` (`apps/rocm`) — the main CLI binary; user-facing commands for SDK
   install, engine management, configuration, and the TUI dashboard. The three
   first-party serving engines (`lemonade`, `vllm`, `aim`) are compiled into it
-  and run in process
+  and run in-process
 - `rocmd` (`apps/rocmd`) — the background daemon; `rocm` starts it on demand by
   re-running itself as `rocm daemon`, and the standalone `rocmd` binary runs the
-  same code. It runs the enabled automation watchers, supervises and health-checks managed
-  model servers, and serves a local MCP server over stdio. It starts engines
-  through `rocm`, not through separate engine binaries
+  same code. It runs the enabled automation watchers and supervises and
+  health-checks managed model servers. Its stdio MCP server (`rocmd mcp-server`)
+  is started by an MCP client, not by that autostart. It starts engines through
+  `rocm`, not through separate engine binaries
 
 The engine crates under `engines/` also build standalone `rocm-engine-<name>`
 binaries (for example `rocm-engine-lemonade`, `rocm-engine-vllm`). They are not

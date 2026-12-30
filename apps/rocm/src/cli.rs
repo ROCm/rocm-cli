@@ -916,10 +916,12 @@ rocm logs --search error timeout")]
     ///   - runs the TheRock update check every 6h when the `therock-update`
     ///     watcher is in `contained` mode, as an ordinary `rocm update` child
     ///     process (no sandbox)
-    ///   - health-checks and auto-recovers managed local model servers
-    ///     (Lemonade, vLLM) when the `server-recover` watcher is enabled
+    ///   - health-checks and auto-recovers managed local model servers when
+    ///     the `server-recover` watcher is enabled
     ///   - records GPU metrics roughly every 60s when the `gpu-metrics` or
-    ///     `gpu-thermal-protect` watcher is enabled
+    ///     `gpu-thermal-protect` watcher is enabled; `gpu-thermal-protect` also
+    ///     watches GPU temperature and memory pressure and, outside `observe`
+    ///     mode, queues a request to stop a served model for your review
     ///   - opens no webhook listener: that exists only when `rocmd run` is
     ///     started directly with `--local-webhook-port`, which `rocm daemon`
     ///     does not pass. The driver-plan and artifact-prefetch watchers react

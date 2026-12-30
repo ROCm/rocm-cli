@@ -7,7 +7,7 @@ SPDX-License-Identifier: MIT
 # Engine Plugins
 
 The first-party engines (`lemonade`, `vllm`, `aim`) are compiled into `rocm` and
-run in process. Release bundles ship only `rocm` and `rocmd`; no
+run in-process. Release bundles ship only `rocm` and `rocmd`; no
 `rocm-engine-<engine>` binary is packaged or installed today.
 
 The engine code still looks for an optional external adapter, an executable named
