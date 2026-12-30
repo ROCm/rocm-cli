@@ -11,7 +11,7 @@ publish = false
 workspace = true
 
 [dependencies]
-maud = "0.27"
+maud = "0.28"
 serde.workspace = true
 serde_json.workspace = true
 
