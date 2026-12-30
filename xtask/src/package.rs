@@ -242,6 +242,14 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// bit) is bundled as executable as one straight from cargo, which already is.
 /// `verify-dist` refuses a Linux bundle whose binary is not executable. A Windows
 /// file has no such bit.
+#[cfg_attr(
+    not(unix),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "without the Unix block there is nothing here that is not const; the Unix \
+                  one reads and sets a file mode"
+    )
+)]
 fn ensure_executable(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
