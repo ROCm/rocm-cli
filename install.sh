@@ -223,17 +223,19 @@ fetch() {
 }
 
 # Pinned production release signing public keys (trust roots). The CURRENT slot
-# holds the published release key, whose canonical copy is
-# docs/keys/rocm-cli-release-current-public.pem; the NEXT slot stays "" until a
-# rotation key is published. resolve_public_keys falls back to these keys
-# whenever ROCM_CLI_SIGNING_PUBLIC_KEY_PATH and ROCM_CLI_SIGNING_PUBLIC_KEY_PEM
+# holds the key that releases up to the signing-key rotation were signed with,
+# whose canonical copy is docs/keys/rocm-cli-release-current-public.pem; the NEXT
+# slot holds the key that signs releases since, whose canonical copy is
+# docs/keys/rocm-cli-release-next-public.pem. resolve_public_keys falls back to
+# these keys whenever ROCM_CLI_SIGNING_PUBLIC_KEY_PATH and ROCM_CLI_SIGNING_PUBLIC_KEY_PEM
 # are unset, so while a release key is pinned every install on any channel
 # except a pr-<number> channel verifies the detached signature and a missing
 # .sig sidecar fails it, whether ROCM_CLI_REQUIRE_SIGNATURE is unset or 0. A
 # pr-<number> channel installs an unsigned CI bundle and empties this list. A key supplied through those env
 # vars replaces these keys rather than adding to them. Two slots support
 # zero-downtime key rotation: a release signed with either the current or the
-# pre-staged next key verifies, so the next key is trusted before its first use.
+# next key verifies, so releases published before the rotation keep verifying
+# and the next key was trusted before its first use.
 PINNED_RELEASE_PUBLIC_KEY_CURRENT="-----BEGIN PUBLIC KEY-----
 MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxuyScR/BzV+kuXqWAHtE
 +9xiPCWURUYnsio9MOrf2Xe01mBngP7qPcF13+5nrfT3EnuxOn5rSCYwjOndlS+c
@@ -243,7 +245,15 @@ pScZAZoy0LL3Afhn5Hiv71trfbfnnboVSdhnCoMmisl6/sK55zR7VM8hWDTTowl3
 ultUtiz4emTfXDCb2RptOgoydBA+mu9z6O4eVF8S5dVr/S834SK6dD2fWHNnT0dc
 JwIDAQAB
 -----END PUBLIC KEY-----"
-PINNED_RELEASE_PUBLIC_KEY_NEXT=""
+PINNED_RELEASE_PUBLIC_KEY_NEXT="-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwc0JnO8ZVa5ZXk33G/ws
+E0M+njW09r4wKt5P/vYHAhd0gCn/WlDtYSJI19rNw/BYufQSzhbS7GCXrZ6Km8je
+uErYy/nFRab0sybTFGegoZRjO9cpzkztKzXTqUZdVV798z+5gah70XQCfw/KK+nw
+1q+MxOJ4CxlhJGOshQmfy/FDHkJfnWk4wmMUDO40686IquoyRKClzMeJILpBHwXT
+/7fZGo47UdMD4WNIDDKsSaNrPYYOqcUjyryPyw016kyYEEOogNwB90ItfUy0jKdL
+QvnuL8ASGvOn3tTig73gS+sN84Ks/cG/viwMMAuTXTadUNkzFOzH1qzWZNtXGppP
+jQIDAQAB
+-----END PUBLIC KEY-----"
 # Keep each slot to the single assignment above: `cargo xtask verify-pinned-keys`
 # compares exactly that assignment with docs/keys/ and requires this readonly
 # line, which makes any later write fail instead of silently replacing the

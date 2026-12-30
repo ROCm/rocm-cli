@@ -1058,6 +1058,32 @@ async fn when_fixture_has_valid_rotation_key(world: &mut E2eWorld) {
     write_pinned_key_installer_fixture(world, MALFORMED_PUBLIC_KEY, &public_key);
 }
 
+/// A committed canonical release public key: well-formed, and not the key a
+/// scenario generates, so a fixture holding it exercises the "valid key that
+/// does not match" path rather than the malformed-key path.
+fn committed_release_key(file: &str) -> String {
+    let path = workspace_root().join("docs/keys").join(file);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
+}
+
+#[when(
+    "an installer fixture has the committed current release key and the generated public key next"
+)]
+async fn when_fixture_has_well_formed_current_and_generated_next(world: &mut E2eWorld) {
+    let public_key = std::fs::read_to_string(&state(world).public_key)
+        .expect("failed to read generated public key");
+    let current = committed_release_key("rocm-cli-release-current-public.pem");
+    write_pinned_key_installer_fixture(world, &current, &public_key);
+}
+
+#[when("an installer fixture has the committed current and next release keys")]
+async fn when_fixture_has_only_committed_keys(world: &mut E2eWorld) {
+    let current = committed_release_key("rocm-cli-release-current-public.pem");
+    let next = committed_release_key("rocm-cli-release-next-public.pem");
+    write_pinned_key_installer_fixture(world, &current, &next);
+}
+
 #[when("an installer fixture has malformed current and next keys")]
 async fn when_fixture_has_all_malformed_keys(world: &mut E2eWorld) {
     write_pinned_key_installer_fixture(world, MALFORMED_PUBLIC_KEY, MALFORMED_PUBLIC_KEY);

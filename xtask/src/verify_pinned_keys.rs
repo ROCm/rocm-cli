@@ -10,9 +10,10 @@
 //! configured in its environment (see `cargo xtask verify-dist`) while
 //! installers and the binary trust a *separately embedded* copy. If those diverge,
 //! CI can bless a release that installers then reject, since installers verify
-//! every install against the pinned release key unless the user supplies
-//! another. This check enforces a single source of truth: the committed
-//! `docs/keys/*.pem` files.
+//! every install against the pinned release keys (the current and the next key;
+//! a release signed with either verifies) unless the user supplies another. This
+//! check enforces a single source of truth: the committed `docs/keys/*.pem`
+//! files.
 //!
 //! Design notes:
 //!
@@ -80,12 +81,14 @@
 //! - **CI cross-check.** When a CI signing public key is configured — the file
 //!   named by `ROCM_CLI_SIGNING_PUBLIC_KEY_PATH`, else the inline
 //!   `ROCM_CLI_SIGNING_PUBLIC_KEY_PEM` release/nightly CI wires from the secret —
-//!   it must equal the canonical *current* release key, so the key CI verifies
-//!   against is exactly the one users pin. Both environment sources are resolved
-//!   in the same order `cargo xtask verify-dist` uses (path before PEM). An
-//!   explicit `--public-key` passed to the gate is not visible here, and this
-//!   runs as its own workflow step, so a *relative* path would resolve against
-//!   each process's own working directory. No workflow does either today.
+//!   it must equal the canonical *current* or *next* release key, so the key CI
+//!   verifies against is one users pin. After a rotation CI signs with the next
+//!   key while the current key stays pinned for releases signed before it. Both
+//!   environment sources are resolved in the same order `cargo xtask verify-dist`
+//!   uses (path before PEM). An explicit `--public-key` passed to the gate is
+//!   not visible here, and this runs as its own workflow step, so a *relative*
+//!   path would resolve against each process's own working directory. No
+//!   workflow does either today.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -96,6 +99,7 @@ const PEM_BEGIN: &str = "-----BEGIN PUBLIC KEY-----";
 const PEM_END: &str = "-----END PUBLIC KEY-----";
 
 const CURRENT_RELEASE_KEY: &str = "release-current";
+const NEXT_RELEASE_KEY: &str = "release-next";
 
 /// The key sources, in the order `cargo xtask verify-dist` resolves them. The names
 /// are `verify-dist`'s own constants, so the two cannot read different variables.
@@ -146,7 +150,7 @@ const PINNED_KEYS: &[PinnedKey] = &[
         ],
     },
     PinnedKey {
-        name: "release-next",
+        name: NEXT_RELEASE_KEY,
         canonical: "docs/keys/rocm-cli-release-next-public.pem",
         sources: &[
             Source {
@@ -658,10 +662,11 @@ fn pinned_pem_body(
 fn check_pinned_keys(root: &Path, ci_public_key: Option<&str>) -> Result<Vec<String>> {
     let mut messages = Vec::new();
     let mut current_release_body: Option<String> = None;
+    let mut next_release_body: Option<String> = None;
 
     for entry in PINNED_KEYS {
-        let canonical_path = root.join(entry.canonical);
-        let canonical_body = match std::fs::read_to_string(&canonical_path) {
+        let canonical_file = root.join(entry.canonical);
+        let canonical_body = match std::fs::read_to_string(&canonical_file) {
             Ok(text) if !text.trim().is_empty() => Some(pem_body(&text).with_context(|| {
                 format!(
                     "{}: {} is not a valid PUBLIC KEY PEM",
@@ -672,6 +677,8 @@ fn check_pinned_keys(root: &Path, ci_public_key: Option<&str>) -> Result<Vec<Str
         };
         if entry.name == CURRENT_RELEASE_KEY {
             current_release_body.clone_from(&canonical_body);
+        } else if entry.name == NEXT_RELEASE_KEY {
+            next_release_body.clone_from(&canonical_body);
         }
 
         for source in entry.sources {
@@ -750,12 +757,16 @@ fn check_pinned_keys(root: &Path, ci_public_key: Option<&str>) -> Result<Vec<Str
     messages.extend(check_ci_public_key(
         ci_public_key,
         current_release_body.as_deref(),
+        next_release_body.as_deref(),
     )?);
     Ok(messages)
 }
 
-/// When a CI signing public key is configured, it must equal the canonical current
-/// release key — the key CI verifies release artifacts against.
+/// When a CI signing public key is configured, it must equal a canonical release
+/// key the installers pin, the current or the next one — the key CI verifies
+/// release artifacts against. During and after a key rotation CI signs with the
+/// next key while the current key stays pinned for releases signed before it, so
+/// either is a key users trust; any other key is one no installer trusts.
 ///
 /// An absent key is reported rather than passed over in silence. This check cannot
 /// *demand* one: `ci.yml` never exposes the signing secret, so requiring it would
@@ -764,6 +775,7 @@ fn check_pinned_keys(root: &Path, ci_public_key: Option<&str>) -> Result<Vec<Str
 fn check_ci_public_key(
     ci_public_key: Option<&str>,
     current_release_body: Option<&str>,
+    next_release_body: Option<&str>,
 ) -> Result<Vec<String>> {
     let env_pem = ci_public_key.unwrap_or_default();
     if env_pem.trim().is_empty() {
@@ -773,23 +785,41 @@ fn check_ci_public_key(
     }
     let env_body = pem_body(env_pem)
         .context("the configured CI signing public key is not a valid PUBLIC KEY PEM")?;
-    let Some(current) = current_release_body else {
+    if current_release_body.is_none() && next_release_body.is_none() {
         return Ok(vec![
-            "ci public key: configured, but no canonical current release key to compare \
-             against yet — skipped"
+            "ci public key: configured, but no canonical release key to compare against \
+             yet — skipped"
                 .to_owned(),
         ]);
-    };
-    if env_body != current {
-        bail!(
-            "the CI signing public key does not match the canonical current release key \
-             ({}); CI would verify against a different key than installers pin",
-            PINNED_KEYS[0].canonical
-        );
     }
-    Ok(vec![
-        "ci public key: matches the canonical current release key".to_owned(),
-    ])
+    for (label, body) in [
+        ("current", current_release_body),
+        ("next", next_release_body),
+    ] {
+        if body == Some(env_body.as_str()) {
+            return Ok(vec![format!(
+                "ci public key: matches the canonical {label} release key"
+            )]);
+        }
+    }
+    bail!(
+        "the CI signing public key matches neither canonical release key ({} or {}); CI \
+         would verify against a different key than installers pin",
+        canonical_path(CURRENT_RELEASE_KEY),
+        canonical_path(NEXT_RELEASE_KEY)
+    )
+}
+
+/// The canonical file of the pinned key called `name`, found by name so a
+/// reordered [`PINNED_KEYS`] cannot make a message or test name the wrong file.
+fn canonical_path(name: &str) -> &'static str {
+    PINNED_KEYS
+        .iter()
+        .find(|entry| entry.name == name)
+        .map_or_else(
+            || panic!("{name} is not a pinned key"),
+            |entry| entry.canonical,
+        )
 }
 
 /// Resolve the CI signing public key the way `verify-dist`'s
@@ -2086,7 +2116,7 @@ mod tests {
         // No CI key configured -> nothing to assert, but the skip is reported so an
         // unset/rotated-away secret does not read as a passing cross-check.
         for absent in [None, Some("   "), Some("")] {
-            let reported = check_ci_public_key(absent, Some(&current)).unwrap();
+            let reported = check_ci_public_key(absent, Some(&current), None).unwrap();
             assert!(
                 reported.iter().any(|m| m.contains("not configured")),
                 "absent CI key should report a skip, got {reported:?}"
@@ -2094,18 +2124,43 @@ mod tests {
         }
 
         // Configured but no canonical current key yet -> skipped, not an error.
-        let skipped = check_ci_public_key(Some(SAMPLE), None).unwrap();
+        let skipped = check_ci_public_key(Some(SAMPLE), None, None).unwrap();
         assert!(skipped.iter().any(|m| m.contains("skipped")));
 
         // Matching CI key -> accepted.
-        assert!(check_ci_public_key(Some(SAMPLE), Some(&current)).is_ok());
+        assert!(check_ci_public_key(Some(SAMPLE), Some(&current), None).is_ok());
 
         // Mismatched CI key -> rejected (CI would verify against a different key).
         let other = SAMPLE.replace("test", "diff");
-        assert!(check_ci_public_key(Some(&other), Some(&current)).is_err());
+        assert!(check_ci_public_key(Some(&other), Some(&current), None).is_err());
 
         // Malformed CI key -> rejected.
-        assert!(check_ci_public_key(Some("not a pem"), Some(&current)).is_err());
+        assert!(check_ci_public_key(Some("not a pem"), Some(&current), None).is_err());
+
+        // After a rotation CI verifies with the next key while the current one stays
+        // pinned: a CI key equal to either pinned release key is accepted and the
+        // log names which, and a key equal to neither is still rejected.
+        let next = pem_body(&other).unwrap();
+        let matched_next = check_ci_public_key(Some(&other), Some(&current), Some(&next)).unwrap();
+        assert!(
+            matched_next
+                .iter()
+                .any(|m| m.contains("canonical next release key")),
+            "{matched_next:?}"
+        );
+        let matched_current =
+            check_ci_public_key(Some(SAMPLE), Some(&current), Some(&next)).unwrap();
+        assert!(
+            matched_current
+                .iter()
+                .any(|m| m.contains("canonical current release key")),
+            "{matched_current:?}"
+        );
+        let third = SAMPLE.replace("test", "third");
+        assert!(check_ci_public_key(Some(&third), Some(&current), Some(&next)).is_err());
+        // A next key alone (nothing canonical for current) is still a key to compare.
+        assert!(check_ci_public_key(Some(&other), None, Some(&next)).is_ok());
+        assert!(check_ci_public_key(Some(&third), None, Some(&next)).is_err());
     }
 
     /// This cross-check and `cargo xtask verify-dist` must resolve the same key
@@ -2208,7 +2263,7 @@ mod tests {
         // ...and that resolved key is what reaches the comparison: a path key that
         // disagrees with the canonical one must fail rather than skip.
         let canonical = pem_body(&other).unwrap();
-        assert!(check_ci_public_key(Some(&resolved), Some(&canonical)).is_err());
+        assert!(check_ci_public_key(Some(&resolved), Some(&canonical), None).is_err());
 
         // The PEM is still used when no path is named.
         assert_eq!(
@@ -2322,7 +2377,7 @@ mod tests {
         let error = run_with(&root, env(wrong.to_str(), None))
             .expect_err("a path key that disagrees with docs/keys must fail the run");
         assert!(
-            format!("{error:#}").contains("does not match the canonical current release key"),
+            format!("{error:#}").contains("matches neither canonical release key"),
             "unexpected failure for a mismatched path key: {error:#}"
         );
 
@@ -2335,6 +2390,17 @@ mod tests {
                 .iter()
                 .any(|m| m.contains("matches the canonical current release key")),
             "a path key equal to docs/keys must be reported as a match, got {matched:?}"
+        );
+
+        // The next release key is one the installers pin too, so a CI key equal to it
+        // passes and is reported as the next key.
+        let next = root.join("docs/keys/rocm-cli-release-next-public.pem");
+        let matched_next = run_with(&root, env(next.to_str(), None)).expect("next key matches");
+        assert!(
+            matched_next
+                .iter()
+                .any(|m| m.contains("matches the canonical next release key")),
+            "a path key equal to the next release key must be reported as a match, got {matched_next:?}"
         );
 
         // The PEM source still reaches the comparison too, and loses to the path.
@@ -2382,7 +2448,7 @@ mod tests {
     /// The canonical current release key exactly as committed, so the checks
     /// below run against the real trust root rather than a fixture.
     fn canonical_release_key_text() -> String {
-        std::fs::read_to_string(repo_root().join(PINNED_KEYS[0].canonical))
+        std::fs::read_to_string(repo_root().join(canonical_path(CURRENT_RELEASE_KEY)))
             .expect("the canonical current release key is committed")
     }
 
@@ -2441,8 +2507,11 @@ mod tests {
     fn release_layout(canonical: &str, sh: &str, ps1: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(dir.path().join("docs/keys")).expect("create docs/keys");
-        std::fs::write(dir.path().join(PINNED_KEYS[0].canonical), canonical)
-            .expect("write canonical key");
+        std::fs::write(
+            dir.path().join(canonical_path(CURRENT_RELEASE_KEY)),
+            canonical,
+        )
+        .expect("write canonical key");
         let rust = dir.path().join(rs_path());
         std::fs::create_dir_all(rust.parent().expect("a parent"))
             .expect("create the Rust source dir");
@@ -2630,7 +2699,7 @@ mod tests {
             &install_sh(&canonical, ""),
             &install_ps1(&canonical, ""),
         );
-        let next_canonical = root.path().join(PINNED_KEYS[1].canonical);
+        let next_canonical = root.path().join(canonical_path(NEXT_RELEASE_KEY));
 
         let cases = [
             (
@@ -2711,8 +2780,11 @@ mod tests {
 
         // Publish the key and pin it in install.sh, so the missing install.ps1
         // is the only fault left.
-        std::fs::write(root.path().join(PINNED_KEYS[0].canonical), &canonical)
-            .expect("write canonical key");
+        std::fs::write(
+            root.path().join(canonical_path(CURRENT_RELEASE_KEY)),
+            &canonical,
+        )
+        .expect("write canonical key");
         std::fs::write(root.path().join("install.sh"), install_sh(&canonical, ""))
             .expect("pin the key in install.sh");
         std::fs::remove_file(root.path().join("install.ps1")).expect("remove install.ps1");
