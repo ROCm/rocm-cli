@@ -2005,10 +2005,11 @@ mod tests {
             ("PCI\\VEN_1002&DEV_1681&SUBSYS_33333333", "gfx1035", true),
             ("PCI\\VEN_1002&DEV_164E&SUBSYS_44444444", "gfx1036", true),
             ("PCI\\VEN_1002&DEV_13C0&SUBSYS_88771043", "gfx1036", true),
-            // RDNA3 / RDNA3.5 iGPUs: Phoenix, Strix Point, Krackan.
+            // RDNA3 / RDNA3.5 iGPUs: Phoenix, Strix Point, Krackan, Strix Halo.
             ("PCI\\VEN_1002&DEV_15BF&SUBSYS_55555555", "gfx1103", true),
             ("PCI\\VEN_1002&DEV_150E&SUBSYS_00301F66", "gfx1150", true),
             ("PCI\\VEN_1002&DEV_1114&SUBSYS_66666666", "gfx1152", true),
+            ("PCI\\VEN_1002&DEV_1586&SUBSYS_10431043", "gfx1151", true),
             // Discrete cards through the same door, so a blanket `true` fails
             // here too: Navi 21 / 22 / 23 / 24 and Navi 48.
             ("PCI\\VEN_1002&DEV_73A0&SUBSYS_77777777", "gfx1030", false),
