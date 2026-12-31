@@ -203,7 +203,12 @@ fn select_tarball_candidate(
             Some((file.clone(), version))
         })
         .collect::<Vec<_>>();
-    if version_selector.is_some() {
+    // Only a release-line pin can admit more than one candidate (see
+    // `RuntimeVersionSelector::names_a_release_line`'s doc comment), so only
+    // it needs ordering by version first: an exact `Version` pin or a
+    // `BuildDate` pin already narrows to (at most) the one build it named,
+    // and for that case upload time stays the tiebreak it always was.
+    if version_selector.is_some_and(RuntimeVersionSelector::names_a_release_line) {
         candidates.sort_by(|left, right| {
             compare_version_strings(&left.1, &right.1).then_with(|| {
                 left.0
@@ -484,6 +489,46 @@ mod tests {
             )
             .map(|(_, version)| version),
             Some("10.1.3a20261201".to_owned())
+        );
+    }
+
+    /// A `--build-date` pin, unlike a release-line pin, still takes whichever
+    /// matching archive the catalog uploaded last — ordering by version first
+    /// is only for a release-line pin, which is the one shape that can admit
+    /// more than one published release and needs the newest of them picked
+    /// deliberately (see the release-line test above). Two different
+    /// versions can embed the same build date (`runtime_version_build_date`
+    /// reads any embedded `YYYYMMDD` run), so this is a real, not merely
+    /// hypothetical, case: the mtimes below disagree with version order on
+    /// purpose, the same way the release-line test's do, but a build-date pin
+    /// must still resolve the higher-mtime `10.1.0...`, not the higher-version
+    /// `10.2.0...`.
+    #[test]
+    fn a_build_date_tarball_pin_still_prefers_the_most_recently_uploaded_match() {
+        let platform = platform_tarball_token();
+        let prefix = format!("therock-dist-{platform}-gfx120X-all-");
+        let files = vec![
+            TarballIndexFile {
+                name: format!("{prefix}10.2.0a20261201.tar.gz"),
+                mtime: 1.0,
+            },
+            TarballIndexFile {
+                name: format!("{prefix}10.1.0a20261201.tar.gz"),
+                mtime: 2.0,
+            },
+        ];
+        let pin = RuntimeVersionSelector::build_date("2026-12-01").unwrap();
+
+        assert_eq!(
+            select_tarball_candidate(
+                &files,
+                TheRockChannel::Nightly,
+                SourceLayout::Next,
+                "gfx120X-all",
+                Some(&pin),
+            )
+            .map(|(_, version)| version),
+            Some("10.1.0a20261201".to_owned())
         );
     }
 

@@ -193,6 +193,21 @@ impl RuntimeVersionSelector {
             Self::BuildDate(date) => runtime_version_build_date(version).as_deref() == Some(date),
         }
     }
+
+    /// Whether this selector is a bare `major.minor` pin, which (per
+    /// [`Self::matches_version`]'s own doc comment) can admit several
+    /// published releases of one line rather than the single exact build an
+    /// exact `Version` or a `BuildDate` pin admits.
+    ///
+    /// Only a release-line pin needs its caller to order candidates by
+    /// version rather than by upload time — an exact pin or a build-date pin
+    /// already narrows to (at most) the one build it named, so any ordering
+    /// serves it. `resolve/tarball.rs`'s `select_tarball_candidate` uses this
+    /// to scope its version-first sort to exactly the case it exists for,
+    /// rather than to every pinned install.
+    pub(super) fn names_a_release_line(&self) -> bool {
+        matches!(self, Self::Version(requested) if parse_version_pin(requested).is_some_and(|pin| pin.release_line.is_some()))
+    }
 }
 
 impl TheRockChannel {

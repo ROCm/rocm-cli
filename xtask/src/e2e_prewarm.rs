@@ -561,11 +561,14 @@ fn slugify_like_runtime_key(pin: &str) -> String {
 
 /// Whether `runtime_key` names the exact pin the caller asked for.
 ///
-/// Unlike `rocm install sdk --version`, this tool's own `--version` (see its
-/// doc comment above in the `Prewarm` variant) only ever accepts one exact
-/// build, never a bare `major.minor` release line — so there is no line-pin
-/// shape for this match to diverge from, and nothing here needs to change if
-/// that ever does.
+/// Nothing in this repository invokes this tool's own `--version`
+/// (`Command::E2ePrewarm`'s `version` field in `xtask/src/main.rs`) with a
+/// release-line (bare `major.minor`) value today. That is not a restriction
+/// this tool enforces, though: `version` is a plain `Option<String>`
+/// forwarded verbatim into a real `rocm install sdk --version <value>` call
+/// (`run()`, below), and `rocm install sdk` now accepts a release-line pin
+/// too. Whether this function would then still match the right runtime is
+/// untested and not analyzed here.
 ///
 /// Runtime keys are slugified (`runtime_key`/`wheel_runtime_key` in
 /// `apps/rocm/src/therock.rs` both dash-join their fields), so a dotted

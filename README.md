@@ -679,12 +679,13 @@ newest nightly build from `nightly.repo.amd.com`. Earlier releases stay
 installable by pinning them: `--version 7.14.1` installs the ROCm 7.14.1 release,
 and `--channel nightly --build-date 2026-08-19` installs a nightly from before
 the nightly channel moved on 2026-08-23. A pin can also name a release line
-instead of one build: `--version 10.1` installs the newest release of the 10.1
-line — `10.1.2` rather than `10.1.0` once both are published — and never a
-pre-release of it, while `--version 10.1.0` installs that one build and nothing
-else. If ROCm CLI can't tell which exact GPU architecture this computer has, or
-you want a different one, also add `--family` with the raw `gfx` code from
-`rocm examine --verbose`. For example: `--family gfx1200`.
+instead of one build, for any major: `--version 10.1` installs the newest
+release of the 10.1 line — `10.1.2` rather than `10.1.0` once both are
+published — and never a prerelease of it, the same way `--version 7.14` installs
+the newest release of the 7.14 line, while `--version 10.1.0` installs that one
+build and nothing else. If ROCm CLI can't tell which exact GPU architecture this
+computer has, or you want a different one, also add `--family` with the raw
+`gfx` code from `rocm examine --verbose`. For example: `--family gfx1200`.
 
 On WSL, wheel runtime installs and updates (`rocm install sdk`,
 `rocm update --apply`) also link `librocdxg.so` to the runtime's own
