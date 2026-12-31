@@ -78,7 +78,8 @@ requirements = [
   "torchvision==0.28.0+rocm10.1.0",
   "torchaudio==2.11.0.2+rocm10.1.0",
   "vllm==0.29.*",
-  "flash-attn==2.8.*",
+  # One build, like torch: AMD tags this version's wheels by ROCm line.
+  "flash-attn==2.8.3+rocm10.1.0",
   "amd-aiter==0.1.*",
 ]
 
