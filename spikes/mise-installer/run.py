@@ -457,9 +457,23 @@ def hostile_home(home):
         "MISE_DISABLE_TOOLS": "demo-app",
     }
     if WINDOWS:
+        # mise asks Windows for the home directory, whatever USERPROFILE says. These
+        # are the variables it reads instead.
+        env |= {"XDG_CONFIG_HOME": str(home / ".config")}
+        env |= {"XDG_STATE_HOME": str(home / ".local/state")}
         env |= {"LOCALAPPDATA": str(local), "APPDATA": str(home / "AppData/Roaming")}
         env |= {"TEMP": str(local / "Temp"), "TMP": str(local / "Temp")}
     return env
+
+
+def real_user_directories():
+    """Where this machine's own mise would keep its files."""
+    home = Path.home()
+    if WINDOWS:
+        local, temp = Path(os.environ["LOCALAPPDATA"]), Path(os.environ["TEMP"])
+        return [home / ".config/mise", local / "mise", temp / "mise", temp / "mise-tmp"]
+    # The data directory can hold gigabytes of tools, so only its shims are read.
+    return [home / ".config/mise", home / ".local/share/mise/shims"]
 
 
 def claim_7(new):
@@ -467,6 +481,7 @@ def claim_7(new):
     home = new.root / "c7-home"
     env = hostile_home(home)
     before = tree_digest(home)
+    real = [tree_digest(p) for p in real_user_directories()]
     # Below the home directory, so the user's own mise.toml is a parent config.
     box = new("c7-home/rocm-private", base_env=env)
     box.use("demo-25.1.0")
@@ -476,6 +491,8 @@ def claim_7(new):
         "SPIKE_LEAK" not in box.run("env", "--json").stdout, "read the parent mise.toml"
     )
     check(tree_digest(home, skip=box.root) == before, "the user's files changed")
+    after = [tree_digest(p) for p in real_user_directories()]
+    check(after == real, "files of this machine's own mise changed")
 
     # Controls: without each protection, the same user breaks the install.
     for number, setting in enumerate(("MISE_DISABLE_TOOLS", "MISE_CONFIG_DIR")):
