@@ -1,0 +1,83 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+# Temporary: runs the mise installer trial (spikes/mise-installer/README.md) where
+# its author has no machine. It runs on this one branch and is never merged.
+name: Spike - mise installer
+
+on:
+  push:
+    branches: [spike/mise-installer]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Core checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      # The checks compare file hashes, so Git must not rewrite line endings.
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Lemonade links these and does not ship them.
+      - name: Install Lemonade's system libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libdrm-amdgpu1 libssl3t64
+      - name: Run the core checks
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          python3 -V
+          python3 spikes/mise-installer/run.py --suite core --root "$RUNNER_TEMP/s"
+
+  wsl2:
+    name: Core checks (WSL2)
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Ubuntu in WSL2
+        shell: pwsh
+        env:
+          WSL_UTF8: "1"
+        run: |
+          wsl --set-default-version 2
+          if ($LASTEXITCODE -ne 0) { throw "could not select WSL2" }
+          wsl --install -d Ubuntu-24.04 --no-launch --web-download
+          if ($LASTEXITCODE -ne 0) { throw "could not install Ubuntu" }
+          wsl -d Ubuntu-24.04 -u root -- uname -a
+          if ($LASTEXITCODE -ne 0) { throw "WSL did not start" }
+          $list = wsl --list --verbose
+          $list
+          if (-not ($list -match "Ubuntu-24\.04\s+\S+\s+2\s*$")) { throw "not running as WSL2" }
+          wsl -d Ubuntu-24.04 -u root -- apt-get update
+          if ($LASTEXITCODE -ne 0) { throw "apt-get update failed" }
+          wsl -d Ubuntu-24.04 -u root -- apt-get install -y libdrm-amdgpu1 libssl3t64
+          if ($LASTEXITCODE -ne 0) { throw "could not install Lemonade's system libraries" }
+      - name: Run the core checks
+        shell: pwsh
+        env:
+          WSL_UTF8: "1"
+        run: |
+          $src = (wsl -d Ubuntu-24.04 -u root -- wslpath -a ($pwd.Path -replace '\\', '/')).Trim()
+          wsl -d Ubuntu-24.04 -u root -- python3 "$src/spikes/mise-installer/run.py" --suite core --root /root/s
+          exit $LASTEXITCODE

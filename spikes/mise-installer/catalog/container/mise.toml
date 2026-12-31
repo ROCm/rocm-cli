@@ -1,0 +1,19 @@
+# One container, run by mise's experimental daemon support. pitchfork is the
+# supervisor mise uses for it.
+[settings]
+experimental = true
+lockfile = true
+lockfile_platforms = ["linux-x64"]
+
+[tools]
+"github:jdx/pitchfork" = "2.42.0"
+
+[daemons.rocm]
+# rocm/rocm-terminal, by digest: mise.lock does not record images.
+image = "docker.io/rocm/rocm-terminal@sha256:72b323c5d56c511ea75f7353d0fee04e637390dd4874d414020284627a658014"
+command = ["sleep", "infinity"]
+# rocm-cli passes Docker the render group's number here. Rootless podman refuses
+# that and needs keep-groups.
+runtime_args = ["--ipc=host", "--device=/dev/kfd", "--device=/dev/dri", "--group-add=keep-groups"]
+proxy = false
+ready_cmd = "{{ runtime }} exec {{ container }} rocminfo"

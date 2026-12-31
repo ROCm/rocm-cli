@@ -1,0 +1,8 @@
+# uv is pinned as in runtimes/mise.toml; the plugin runs it to install the lock.
+[settings]
+lockfile = true
+lockfile_platforms = ["linux-x64", "windows-x64"]
+
+[tools]
+"aqua:astral-sh/uv" = "0.13.6"
+demo-app = "25.1.0"
