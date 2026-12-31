@@ -30,8 +30,8 @@ downloads and the digest it checks from them, so the two can only move
 together. The Python locks are not yet read by an installer; see
 [What reads the locks](#what-reads-the-locks). Until they are, the installers
 keep their own version tables, and tests in
-[`profiles.rs`](../xtask/src/deps/profiles.rs) hold each profile's pins to them.
-Those tests compare versions, not indexes: the vLLM adapter installs its ROCm
+[`profiles.rs`](../xtask/src/deps/profiles.rs) check that each profile pins
+versions those tables accept. They compare versions, not indexes: the vLLM adapter installs its ROCm
 10.1 build from AMD's staging host, while the lock resolves from the release
 host.
 
@@ -118,8 +118,9 @@ OS, on every re-lock. Two things follow:
 
 - locks are generated on GitHub-hosted runners. The `runtime-locks` job in
   [`ci.yml`](../.github/workflows/ci.yml) re-locks on a pull request that can
-  change a lock, and nowhere else; everywhere else the gate is the offline
-  `deps check`;
+  change a lock, and the weekly update re-locks for itself. Everywhere else the
+  gate is the offline `deps check`, which cannot tell whether uv would still
+  resolve to the locked packages;
 - the job is not a required check. It also goes red when AMD publishes a new
   build of a package no cutoff holds back, whatever the pull request changed.
 
@@ -168,10 +169,9 @@ new ROCm line, is a reviewed edit to `profiles.toml`.
 
 Dependabot cannot take this over: it does not read `mise.toml`
 ([dependabot-core#12320](https://github.com/dependabot/dependabot-core/issues/12320)),
-its `uv` support reads only `pyproject.toml` and `uv.lock`, and it has open bugs
-with explicit and per-package indexes
-([dependabot-core#13094](https://github.com/dependabot/dependabot-core/issues/13094),
-[#14397](https://github.com/dependabot/dependabot-core/issues/14397)).
+its `uv` support reads only `pyproject.toml` and `uv.lock`, and it has an open
+bug with an index chosen per package
+([dependabot-core#14397](https://github.com/dependabot/dependabot-core/issues/14397)).
 Renovate reads `mise.toml` but needs an organisation-level app install.
 
 ## What reads the locks
@@ -189,8 +189,10 @@ follow-ups, each its own change with its own scenarios:
    for that one file, with an expiry, in
    [.trivyignore.yaml](../.github/scan_tools_configs/.trivyignore.yaml). This
    step must not ship them unpatched.
-3. uv itself is downloaded at the version and digest in `mise.lock` instead
-   of `latest`.
+3. The uv rocm-cli installs takes its version and digest from `mise.lock`,
+   replacing the separate pin in [`uv.rs`](../crates/rocm-core/src/uv.rs). That
+   pin is held back on purpose, and its comment says why; the weekly update has
+   no such limit, so it needs one first.
 4. ComfyUI and the llama.cpp backend Lemonade aligns move into `mise.toml`.
 5. Nightly channels stay unlocked: their indexes delete old builds, so they
    resolve at install time against the profile's ranges, and the resolved

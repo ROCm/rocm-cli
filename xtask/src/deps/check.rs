@@ -127,12 +127,14 @@ pub(crate) fn lock_problems(
     let mut versions: BTreeMap<String, &str> = BTreeMap::new();
     for package in &lock.packages {
         let package_name = &package.name;
+        out.extend(source_problems(package));
+        // A refused name or version is reported alone: the checks on the files
+        // compare them with it, so they wait until it is fixed.
         if !pylock::is_valid_name(package_name) {
             out.push(format!("{package_name:?}: is not a valid package name"));
             continue;
         }
         let key = normalize_name(&package.name);
-        out.extend(source_problems(package));
         let Some(version) = package.version.as_deref() else {
             out.push(format!("{}: no version", package.name));
             continue;
@@ -233,7 +235,7 @@ fn package_problems(
             .vendor_hosts
             .iter()
             .any(|allowed| allowed == host);
-        // Every artifact comes from an index `uv.toml` names: AMD's or PyPI's.
+        // Every artifact comes from PyPI or one of the policy's `vendor-hosts`.
         // A lock is written by a job that ran upstream code, and the update's
         // summary shows versions and a short digest but no URLs or hosts, so a
         // repointed download would otherwise go unseen.
@@ -273,16 +275,15 @@ fn package_problems(
 }
 
 /// Whether an artifact's file name (`torch-2.13.0%2Brocm10.1.0-cp314-….whl`,
-/// `rocm-10.1.0.tar.gz`) is a build of `name` at `version`. The version must be
-/// spelled as the lock spells it, which is what uv writes: it reads the version
-/// from this file name.
+/// `rocm-10.1.0.tar.gz`) is a build of `name` at `version`.
 fn file_is_for(file: &str, name: &str, version: &str) -> bool {
     let file = file.replace("%2B", "+").replace("%21", "!");
     let is_name = |text: &str| normalize_name(text) == normalize_name(name);
+    let is_version = |text: &str| version_parts(text) == version_parts(version);
     if let Some(stem) = file.strip_suffix(".whl") {
         // A wheel's name and version have no `-` of their own.
         let mut parts = stem.split('-');
-        return parts.next().is_some_and(is_name) && parts.next() == Some(version);
+        return parts.next().is_some_and(is_name) && parts.next().is_some_and(is_version);
     }
     let Some(stem) = file
         .strip_suffix(".tar.gz")
@@ -292,7 +293,39 @@ fn file_is_for(file: &str, name: &str, version: &str) -> bool {
     };
     // An older sdist's name may have one.
     stem.match_indices('-')
-        .any(|(at, _)| is_name(&stem[..at]) && stem[at + 1..] == *version)
+        .any(|(at, _)| is_name(&stem[..at]) && is_version(&stem[at + 1..]))
+}
+
+/// A version's numbers, words and `+`/`!`, so two spellings of one version
+/// compare equal: a lock holds the normalised `2023.7.22` or `1.0rc1` for a file
+/// named `2023.07.22` or `1.0-RC.1`. Separators only split, which is enough to
+/// tell versions apart and is not a PEP 440 comparison.
+fn version_parts(version: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut last = None;
+    for c in version.chars() {
+        let kind = match c {
+            '.' | '-' | '_' => None,
+            c if c.is_ascii_digit() => Some(0),
+            c if c.is_alphabetic() => Some(1),
+            _ => Some(2),
+        };
+        if kind.is_some() {
+            let c = c.to_ascii_lowercase();
+            match parts.last_mut() {
+                Some(part) if last == kind => part.push(c),
+                _ => parts.push(c.to_string()),
+            }
+        }
+        last = kind;
+    }
+    for part in &mut parts {
+        if part.len() > 1 && part.starts_with('0') {
+            let trimmed = part.trim_start_matches('0');
+            *part = if trimmed.is_empty() { "0" } else { trimmed }.to_owned();
+        }
+    }
+    parts
 }
 
 /// Whether a wheel file name's platform tag can install on `os`: `any`, or
@@ -708,7 +741,14 @@ linux = "x86_64-manylinux_2_28"
 
     #[test]
     fn a_version_outside_pep_440_characters_is_refused() {
-        for bad in ["2.3.0|x", "2.3.0 x", "v2.3.0", "2.3é", "2.3.0\n| `x` | y |"] {
+        for bad in [
+            "2.3.0|x",
+            "2.3.0 x",
+            "v2.3.0",
+            "2.3é",
+            "1_www.x.example",
+            "2.3.0\n| `x` | y |",
+        ] {
             let text = lock_text("2.13.0+rocm10.1.0", "stable.repo.amd.com").replacen(
                 "version = \"2.3.0\"",
                 &format!("version = {bad:?}"),
@@ -734,7 +774,7 @@ linux = "x86_64-manylinux_2_28"
         // Every allowed character, in names and versions, is accepted.
         for (name, version) in [
             ("zope.interface", "1.0-1"),
-            ("a_b", "1.0+a_b"),
+            ("a_b", "1.0+a.b"),
             ("a-b", "1!2.3.0"),
         ] {
             assert!(pylock::is_valid_name(name), "{name}");
@@ -884,12 +924,7 @@ linux = "x86_64-manylinux_2_28"
     /// A tag spelled another way than uv writes it still names its line.
     #[test]
     fn a_build_for_another_rocm_line_is_reported_however_its_tag_is_spelled() {
-        for tag in [
-            "ROCM10.2.0",
-            "Rocm10.2.0",
-            "git1-rocm10.2.0",
-            "git1_rocm10.2.0",
-        ] {
+        for tag in ["ROCM10.2.0", "Rocm10.2.0", "git1-rocm10.2.0"] {
             let version = format!("2.13.0+{tag}");
             let found = problems_of(&lock_text(&version, "stable.repo.amd.com"));
             let expected =
@@ -935,6 +970,13 @@ linux = "x86_64-manylinux_2_28"
             ("amd_aiter-0.1.22-1-py3-none-any.whl", "amd-aiter", "0.1.22"),
             ("ruamel.yaml-0.18.tar.gz", "ruamel-yaml", "0.18"),
             ("old-style-1.0.zip", "old-style", "1.0"),
+            // Spelled another way than the lock's normalised version.
+            (
+                "certifi-2023.07.22-py3-none-any.whl",
+                "certifi",
+                "2023.7.22",
+            ),
+            ("a-1.0-RC.1.tar.gz", "a", "1.0rc1"),
         ] {
             assert!(file_is_for(file, name, version), "{file}");
         }
@@ -950,6 +992,9 @@ linux = "x86_64-manylinux_2_28"
                 "2.13.0+rocm10.1.0",
             ),
             ("torch-2.13.0", "torch", "2.13.0"),
+            ("a-1.01.tar.gz", "a", "1.0.1"),
+            ("a-1.0.10.tar.gz", "a", "1.0.1"),
+            ("a-1.0b1.tar.gz", "a", "1.0a1"),
             ("torch.whl", "torch", "2.13.0"),
             ("", "torch", "2.13.0"),
         ] {

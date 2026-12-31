@@ -5,8 +5,8 @@
 //! `cargo xtask deps verify-downloads`: re-hash every binary
 //! `runtimes/mise.lock` records.
 //!
-//! Lemonade publishes no build attestation, so its digests come from mise's
-//! own version index (`checksum_source = "mise-versions"`), and that digest
+//! Lemonade publishes no build attestation, so mise takes its digests from its
+//! own version index (`checksum_source = "mise-versions"`), and the locked digest
 //! is the only check the Lemonade adapter applies to a download. mise locks
 //! uv with `provenance = "github-attestations"`, but that string is written
 //! by the weekly update's job that runs upstream code, so nothing here takes
@@ -15,22 +15,21 @@
 //! checked against the real release asset.
 
 use std::path::Path;
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
 use super::mise_lock::{self, LockedAsset, MISE_LOCK};
 
-/// Fetches a URL to a file.
+/// Fetches a URL to a file and returns the SHA-256 of what arrived.
 pub(crate) trait Fetch {
-    fn fetch(&self, url: &str, destination: &Path) -> Result<()>;
+    fn fetch(&self, url: &str, destination: &Path) -> Result<String>;
 }
 
 struct Http;
 
 impl Fetch for Http {
-    fn fetch(&self, url: &str, destination: &Path) -> Result<()> {
-        rocm_core::download_file_to_path(url, destination, Duration::from_mins(10))
+    fn fetch(&self, url: &str, destination: &Path) -> Result<String> {
+        crate::bump_pins::download(url, destination)
             .with_context(|| format!("failed to download {url}"))
     }
 }
@@ -99,12 +98,9 @@ fn verify(root: &Path, work: &Path, fetch: &dyn Fetch) -> Result<Vec<String>> {
 }
 
 fn fetched_sha256(fetch: &dyn Fetch, asset: &LockedAsset, file: &Path) -> Result<String> {
+    let sha256 = fetch.fetch(&asset.url, file);
     let _ = std::fs::remove_file(file);
-    fetch.fetch(&asset.url, file)?;
-    let bytes =
-        std::fs::read(file).with_context(|| format!("failed to read {}", file.display()))?;
-    let _ = std::fs::remove_file(file);
-    Ok(rocm_core::crypto::sha256_hex(&bytes))
+    sha256
 }
 
 #[cfg(test)]
@@ -121,14 +117,14 @@ mod tests {
     }
 
     impl Fetch for Fake {
-        fn fetch(&self, url: &str, destination: &Path) -> Result<()> {
+        fn fetch(&self, url: &str, destination: &Path) -> Result<String> {
             self.fetched.borrow_mut().push(url.to_owned());
             let body = self
                 .bodies
                 .get(url)
                 .with_context(|| format!("no such url {url}"))?;
             std::fs::write(destination, body)?;
-            Ok(())
+            Ok(hex(body))
         }
     }
 

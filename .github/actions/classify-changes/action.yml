@@ -1,7 +1,7 @@
 name: Classify changed paths
 description: >-
   Sort a pull request's changed files into the categories that gate CI jobs.
-  Every category is forced on when the event is not a pull request, or when a
+  Every category but `runtimes` is forced on when the event is not a pull request, or when a
   changed file is in no category and not in the inert list (files no gated
   job reads). Shared by the `changes` job of ci.yml and of
   e2e-selfhosted.yml, so the two cannot drift apart.
@@ -12,7 +12,8 @@ description: >-
 # `pull-requests: read` on the calling job.
 #
 # Every output is the string 'true' or 'false'. A category is 'true' when the
-# pull request touches it, or when the run is forced. A run is forced off
+# pull request touches it, or, for every category but `runtimes`, when the run
+# is forced; the comment on the `runtimes` filter says why. A run is forced off
 # pull_request (push, merge_group, workflow_dispatch), so post-merge `main` and
 # the merge queue always run the full suite and a required check is never
 # starved in the queue. It is also forced on a pull request that changes a
@@ -269,9 +270,9 @@ runs:
           # they build into `rocm` but cannot change serve behaviour.)
           serve:
             - 'engines/**'
-            # Lemonade's pinned version and digest, compiled in from
-            # runtimes/mise.lock.
-            - 'runtimes/**'
+            # Lemonade's pinned version and digest, compiled in. Not all of
+            # `runtimes/`: no engine reads the Python locks.
+            - 'runtimes/mise.lock'
             - 'crates/rocm-core/**'
             - 'crates/rocm-engine-protocol/**'
             - 'apps/rocm/**'

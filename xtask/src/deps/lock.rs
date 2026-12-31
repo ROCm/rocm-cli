@@ -58,6 +58,9 @@ pub(crate) trait Uv {
     fn index_page(&self, url: &str) -> Result<String>;
 }
 
+/// The most an index page may hold; AMD's list a few hundred projects.
+const MAX_INDEX_PAGE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// The `uv` on PATH.
 struct SystemUv {
     /// Where fetched index pages are written.
@@ -78,7 +81,9 @@ impl Uv for SystemUv {
     fn index_page(&self, url: &str) -> Result<String> {
         fs::create_dir_all(&self.work)?;
         let page = self.work.join("index-page.html");
-        rocm_core::download_file_to_path(url, &page, Duration::from_mins(2))
+        let mut request = rocm_core::DownloadRequest::new(url, &page, Duration::from_mins(2));
+        request.max_bytes = Some(MAX_INDEX_PAGE_BYTES);
+        rocm_core::download_file_streaming(&request)
             .with_context(|| format!("failed to list {url}"))?;
         Ok(fs::read_to_string(&page)?)
     }
@@ -384,8 +389,8 @@ fn uv_version(stdout: &str) -> Option<&str> {
 /// exempted: the common packages those indexes also mirror (setuptools,
 /// numpy) fall through to PyPI under `unsafe-first-match`, and keep the
 /// cooldown there. An AMD-only dependency missing from `vendor-packages`
-/// fails resolution loudly rather than slipping past the cooldown — add it to
-/// the policy, which `deps check` then also enforces.
+/// fails resolution, or is taken from PyPI if a project of that name exists
+/// there; add it to the policy, which `deps check` then also enforces.
 fn cooldown_exemptions(profiles: &Profiles, served: BTreeSet<String>) -> BTreeSet<String> {
     served
         .into_iter()
@@ -621,8 +626,13 @@ linux = "x86_64-manylinux_2_28"
             "UV_INDEX",
             "UV_TORCH_BACKEND",
             "UV_CONSTRAINT",
+            "UV_CACHE_DIR",
+            "UV_SYSTEM_CERTS",
             "UV_NO_CACHE",
             "UV_HTTP_TIMEOUT",
+            "UV_CONCURRENT_DOWNLOADS",
+            "UV_NATIVE_TLS",
+            "UV_PYTHON_INSTALL_DIR",
             "PATH",
             "HOME",
         ]

@@ -2,9 +2,10 @@
 # and the tooling that locks the Python runtime stacks (uv).
 #
 # `crates/rocm-deps/build.rs` generates Lemonade's version, URLs and digests
-# from the generated `mise.lock` beside this file; the Lemonade adapter checks
-# downloads against those digests, so no non-test source holds a second copy of
-# the version or digests. The Python runtime stacks are pinned separately,
+# from the generated `mise.lock` beside this file, and the Lemonade adapter checks
+# downloads against those digests. One digest is written again, in
+# `LINUX_LEMOND_NEEDS` (engines/lemonade/src/install.rs), to say which archive
+# those host needs were read from; a test there holds it to the lock. The Python runtime stacks are pinned separately,
 # in `profiles.toml`, because mise's `pypi` backend cannot lock them
 # (docs/runtime-dependencies.md says why).
 #

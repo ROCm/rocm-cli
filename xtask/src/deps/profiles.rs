@@ -677,6 +677,9 @@ windows = "x86_64-pc-windows-msvc"
             "-e\t==1",
             "-torch==1",
             "torch-==1",
+            // Whitespace the name and version rules would trim away.
+            "torch\n==1",
+            "torch== 1",
         ] {
             assert!(Requirement::parse(bad).is_err(), "{bad} should be refused");
         }

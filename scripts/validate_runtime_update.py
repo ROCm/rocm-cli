@@ -50,9 +50,10 @@ ALLOWED = re.compile(
     r"^(summary\.md|mise\.toml|mise\.lock|locks/pylock\.[a-z0-9-]+\.toml)$"
 )
 REQUIRED = ("summary.md", "mise.toml", "mise.lock")
-# A version cell starts with a digit (or is `—` for added/removed), so it can
-# hold nothing GitHub would turn into a link, such as `www.example.com`.
-_CELL = r"(?:[0-9][0-9A-Za-z.+!_-]*|—)"
+# A version cell starts with a digit (or is `—` for added/removed) and has no
+# `_`, after which GitHub links a `www.` too, so it can hold nothing GitHub would
+# turn into a link.
+_CELL = r"(?:[0-9][0-9A-Za-z.+!-]*|—)"
 SUMMARY_ROW = re.compile(
     rf"^\| `[A-Za-z0-9._-]+` \| `[A-Za-z0-9._:/-]+` \| {_CELL} \| {_CELL} \|$"
 )
@@ -294,6 +295,13 @@ def self_test() -> None:
             "version cell holding a link GitHub would render",
             BASE,
             TABLE.replace("| 0.13.7 |", "| www.evil.example |"),
+            None,
+            "summary.md row",
+        ),
+        (
+            "link after an underscore in a version cell",
+            BASE,
+            TABLE.replace("| 0.13.7 |", "| 1_www.evil.example |"),
             None,
             "summary.md row",
         ),

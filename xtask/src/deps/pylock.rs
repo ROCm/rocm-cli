@@ -95,14 +95,15 @@ pub(crate) fn is_valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-/// PEP 440's characters only (ASCII letters, digits, `. + ! _ -`), starting
-/// with a digit. Not the full grammar: what matters is that the version, too,
-/// goes as-is into the update's Markdown table.
+/// PEP 440's characters (ASCII letters, digits, `. + ! -`), starting with a
+/// digit. Not the full grammar: what matters is that the version, too, goes
+/// as-is into the update's Markdown table. `_`, which uv normalises away, is
+/// refused: GitHub links a `www.` that follows one.
 pub(crate) fn is_valid_version(version: &str) -> bool {
     version.starts_with(|c: char| c.is_ascii_digit())
         && version
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '!' | '_' | '-'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '!' | '-'))
 }
 
 impl Package {
@@ -281,11 +282,13 @@ wheels = [{ url = "https://files.pythonhosted.org/numpy-2.3.0-cp314-cp314-win_am
 
     #[test]
     fn a_local_artifact_is_refused() {
-        let url = "\"https://files.pythonhosted.org/";
-        for local in [
-            "\"file:///home/u/wheels/",
-            "\"FILE:///home/u/",
-            "\"../wheels/",
+        let wheel = "\"https://files.pythonhosted.org/";
+        let sdist = "\"https://stable.repo.amd.com/";
+        for (url, local) in [
+            (wheel, "\"file:///home/u/wheels/"),
+            (wheel, "\"FILE:///home/u/"),
+            (wheel, "\"../wheels/"),
+            (sdist, "\"file:///home/u/"),
         ] {
             let raw = RAW.replace(url, local);
             assert_ne!(raw, RAW);

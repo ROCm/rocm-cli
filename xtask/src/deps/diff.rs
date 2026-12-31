@@ -874,7 +874,11 @@ mod tests {
     #[test]
     fn the_summary_refuses_a_base_that_names_no_commit() {
         let repo = runtimes_repo();
-        assert!(summary(repo.path(), "0123456789abcdef0123456789abcdef01234567").is_err());
+        let err = summary(repo.path(), "0123456789abcdef0123456789abcdef01234567").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("does not name a commit"),
+            "{err:#}"
+        );
     }
 
     #[test]

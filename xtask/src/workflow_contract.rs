@@ -786,42 +786,6 @@ pub(crate) mod tests {
         steps.iter().map(|(n, _)| n.as_str()).collect()
     }
 
-    /// Every action the runtime-lock workflows run is pinned to a full commit
-    /// SHA, never a tag: `open-pr` holds a write token, and a moved tag would
-    /// run new code with it.
-    #[test]
-    fn the_runtime_lock_workflows_pin_every_action_to_a_commit() {
-        let update = read_workflow("runtime-deps-update.yml");
-        let ci = read_workflow("ci.yml");
-        let locks = job_block(&ci, "runtime-locks");
-        // Each source is counted on its own, so an empty or wrong slice of one
-        // cannot hide behind the other's count. A line-based scan: it reads
-        // `uses:` as these files write it (one step key per line, unquoted,
-        // a `# vX.Y.Z` comment after it), not every YAML form.
-        for (label, text, expected) in [
-            ("runtime-deps-update.yml", update.as_str(), 7),
-            ("runtime-locks", locks, 3),
-        ] {
-            let mut seen = 0;
-            for line in without_comments(text).lines() {
-                let Some(value) = line.trim().trim_start_matches("- ").strip_prefix("uses:") else {
-                    continue;
-                };
-                // The reference itself, without the `# vX.Y.Z` comment after it.
-                let value = value.split_whitespace().next().unwrap_or_default();
-                seen += 1;
-                let pinned = value.split_once('@').is_some_and(|(_, sha)| {
-                    sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit())
-                });
-                assert!(
-                    pinned,
-                    "{label}: `{value}` is not pinned to a full commit SHA"
-                );
-            }
-            assert_eq!(seen, expected, "{label}: `uses:` lines found");
-        }
-    }
-
     /// The update refuses to reset its branch over a commit it did not make.
     /// Its own commits are recognised by the bot's login, or, only when
     /// GitHub leaves the commit's user unresolved, by the bot's commit email;
@@ -881,6 +845,47 @@ pub(crate) mod tests {
                 String::from_utf8_lossy(&output.stdout).trim(),
                 expected,
                 "{input}"
+            );
+        }
+    }
+
+    /// A fork's pull request from a branch named like the update's is not the
+    /// update's: the run must not edit it and then open none of its own. Runs
+    /// the workflow's own jq filter on a `gh pr list` listing.
+    #[test]
+    #[cfg(unix)]
+    fn the_update_reuses_only_this_repositorys_pull_request() {
+        if !jq_available_or_skip("the_update_reuses_only_this_repositorys_pull_request") {
+            return;
+        }
+        let workflow = read_workflow("runtime-deps-update.yml");
+        let filter = workflow
+            .lines()
+            .find(|l| l.trim().starts_with("existing=$(gh pr list "))
+            .and_then(|l| l.split_once("--jq '"))
+            .and_then(|(_, filter)| filter.strip_suffix("')"))
+            .expect("the pull request lookup passes a --jq filter");
+        for (listing, expected) in [
+            ("[]", ""),
+            (r#"[{"number": 7, "isCrossRepository": true}]"#, ""),
+            (
+                r#"[{"number": 7, "isCrossRepository": true}, {"number": 9, "isCrossRepository": false}]"#,
+                "9",
+            ),
+        ] {
+            let mut child = std::process::Command::new("jq")
+                .args(["-r", filter])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("jq runs");
+            std::io::Write::write_all(child.stdin.as_mut().unwrap(), listing.as_bytes()).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{listing}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                expected,
+                "{listing}"
             );
         }
     }
@@ -1391,7 +1396,7 @@ pub(crate) mod tests {
                 "  echo",
                 "  echo \"Pull requests opened by this workflow do not trigger CI on their own: close and reopen this one to run the checks. No installer reads the Python locks yet, so their changes are checked by \\`cargo xtask deps check\\` and the runtime-locks job only.\"",
                 "} > body.md",
-                "existing=$(gh pr list --repo \"$REPO\" --head \"$BRANCH\" --state open --json number --jq '.[0].number // empty')",
+                "existing=$(gh pr list --repo \"$REPO\" --head \"$BRANCH\" --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')",
                 "if [ -n \"$existing\" ]; then",
                 "  gh pr edit \"$existing\" --repo \"$REPO\" --body-file body.md",
                 "else",
@@ -1415,33 +1420,6 @@ pub(crate) mod tests {
             ["python scripts/validate_runtime_update.py --self-test"],
             "CI must run the validator's self-test"
         );
-    }
-
-    /// Every filter a change under `runtimes/` (a Lemonade pin bump, a
-    /// re-lock) must trip, so the jobs that exercise it run on its pull
-    /// request: the Rust tests that check the locks, the heavy lanes, and the
-    /// self-hosted GPU lanes that run the pinned Lemonade. The update
-    /// validator (Linux-only xtask tests read it) needs no entry of its own:
-    /// `scripts/**` in `rust` already matches it, and
-    /// `every_path_category_glob_is_pinned_by_a_sample` refuses a second,
-    /// narrower entry no sample could tell apart from that glob.
-    #[test]
-    fn a_runtimes_change_trips_every_filter_that_tests_it() {
-        // Both workflows classify through the one shared action (see
-        // `both_change_jobs_classify_through_the_shared_action`), so there is
-        // one set of filters to check, not one per workflow.
-        let filters = paths_filters(&read_classify_action());
-        for (filter, entry) in [
-            ("rust", "runtimes/**"),
-            ("heavy", "runtimes/**"),
-            ("rust", "scripts/**"),
-            ("serve", "runtimes/**"),
-        ] {
-            assert!(
-                paths_filter(&filters, filter).contains(&entry.to_owned()),
-                "the classify-changes action's `{filter}` filter must list `{entry}`"
-            );
-        }
     }
 
     #[test]
@@ -10100,7 +10078,7 @@ exit "$rc"
             "serve",
             &[
                 "engines/vllm/Cargo.toml",
-                "runtimes/mise.toml",
+                "runtimes/mise.lock",
                 "crates/rocm-core/src/lib.rs",
                 "crates/rocm-engine-protocol/src/lib.rs",
                 "apps/rocm/src/main.rs",

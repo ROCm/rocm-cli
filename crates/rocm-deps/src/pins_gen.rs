@@ -239,6 +239,22 @@ mod tests {
         )));
     }
 
+    /// The lock's text ends up in Rust source the build compiles, so a quote
+    /// in it must not end the literal.
+    #[test]
+    fn a_locked_value_cannot_leave_its_string_literal() {
+        let url = r#"https://x/a\";const X:u8=0;//"#;
+        let out = render(&lock("1.0").replace("https://x/demo-linux.tar.gz", url)).unwrap();
+        assert!(out.contains(&format!("URL: &str = \"{url}\";")), "{out}");
+        let version = r#"1.0\";const X:u8=0;//"#;
+        let quoted = lock("1.0").replace("\"1.0\"", &format!("\"{version}\""));
+        let out = render(&quoted).unwrap();
+        assert!(
+            out.contains(&format!("VERSION: &str = \"{version}\";")),
+            "{out}"
+        );
+    }
+
     #[test]
     fn tooling_only_pins_generate_nothing() {
         let out = render(&lock("1.0")).unwrap();

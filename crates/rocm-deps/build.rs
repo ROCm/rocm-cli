@@ -6,7 +6,7 @@
 //! written to `$OUT_DIR/pins.rs`, which `src/lib.rs` includes. The generator
 //! itself lives in `src/pins_gen.rs` so the crate's tests can exercise it.
 //! Generating at build time (rather than committing a generated source file)
-//! leaves no second copy of the pin in non-test source to drift. A lock this
+//! leaves no generated copy of the pin in the tree to drift. A lock this
 //! generator cannot read — wrong format, a missing or unsupported platform, a
 //! non-https URL, a malformed digest, an unsafe tool name — is a build error;
 //! where a download comes from is checked by `cargo xtask deps check`, which

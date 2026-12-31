@@ -22,8 +22,9 @@ vendor-hosts = ["stable.repo.amd.com", "rocm.frameworks.amd.com"]
 # refuses a lock that takes one of them from any other host, so a missing ROCm
 # build can never be silently replaced by a same-named package from PyPI; and
 # `deps lock` exempts them from its `exclude-newer` cutoff, since AMD's
-# indexes publish no upload times. An AMD-only dependency missing from this
-# list makes the weekly update fail; add it here. A `*` is a wildcard at the end
+# indexes publish no upload times. Add an AMD-only dependency here: missing
+# from this list it makes the update fail or, if PyPI has a project of that name,
+# is taken from there. A `*` is a wildcard at the end
 # of a name only.
 vendor-packages = [
   "rocm",

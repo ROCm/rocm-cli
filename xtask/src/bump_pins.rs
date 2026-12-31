@@ -213,7 +213,8 @@ const fn download_request<'a>(url: &'a str, destination: &'a Path) -> DownloadRe
     request
 }
 
-fn download(url: &str, destination: &Path) -> Result<String> {
+/// Download a release archive, capped, and return its SHA-256 in lowercase hex.
+pub(crate) fn download(url: &str, destination: &Path) -> Result<String> {
     let outcome = download_file_streaming(&download_request(url, destination))?;
     Ok(outcome.sha256)
 }
@@ -552,7 +553,9 @@ fn rewrite_config(text: &str, version: &Version) -> Result<String> {
 
 /// `runtimes/mise.lock` with what it records for Lemonade replaced: the
 /// version of each entry, and the URLs and digest of each archive. Every other
-/// line, other tools' included, stays as mise wrote it.
+/// line stays as mise wrote it, `checksum_source` included: the digest now comes
+/// from a download, but the mark only stops mise from reusing a cached file on
+/// the digest's word.
 fn rewrite_lock(text: &str, version: &Version, archives: &[NewArchive<'_>]) -> Result<String> {
     enum Table<'a> {
         Entry,
@@ -1068,6 +1071,18 @@ lockfile_platforms = ["linux-x64", "windows-x64"]
                 "{file}"
             );
         }
+    }
+
+    /// The rules of the build that reads the lock apply too.
+    #[test]
+    fn a_lock_the_build_would_reject_is_refused() {
+        refuse_a_lock_deps_check_would(CONFIG, &old_lock()).expect("a good lock");
+        let newer = old_lock().replace("lockfile_version = 3", "lockfile_version = 4");
+        let error = refuse_a_lock_deps_check_would(CONFIG, &newer).expect_err("refused");
+        assert!(
+            format!("{error:#}").contains("lockfile_version"),
+            "{error:#}"
+        );
     }
 
     /// A release list naming an asset outside Lemonade's repository would lock
