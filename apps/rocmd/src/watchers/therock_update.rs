@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The `therock-update` watcher: the scheduled update check, run read-only in
-//! contained mode, and the notification it records when an update is available.
+//! The `therock-update` watcher: the scheduled update check, run in contained
+//! mode, and the notification it records when an update is available.
 
 use super::policy::{WatcherPolicyAction, queue_proposal, watcher_policy_action};
 use anyhow::{Context, Result, bail};

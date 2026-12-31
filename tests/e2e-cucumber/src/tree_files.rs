@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The files under a folder, for a scenario asserting a command left none behind.
+
 use std::path::{Path, PathBuf};
 
 /// Every file under `dir`, found by walking its subfolders, for a scenario that

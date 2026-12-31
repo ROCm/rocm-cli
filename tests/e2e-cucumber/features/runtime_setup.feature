@@ -10,12 +10,24 @@ Feature: Runtime configuration
   # disagree: what the install recorded, and what the diagnostic tells the user
   # it recorded. The toolchain is now something a user can end up without, so
   # `rocm examine` staying silent about it is its own defect.
+  #
+  # ROCMAI-780. This is also the one real install that runs with no flag, so it
+  # is where a plain `rocm install sdk` is held to ending with a summary that
+  # says which version and target is now active, and to leaving the package plan
+  # out: a first-run user could not tell from 30-odd lines of metadata that the
+  # install had worked. The summary's version and target are compared with what
+  # `rocm runtimes list` shows for the active runtime, so a summary of the right
+  # shape over a runtime that was never activated fails. Scenario
+  # `runtime-install-sdk-verbose-ends-with-the-summary` holds `--verbose` to the
+  # same ending with the plan present.
   @id:runtime-install-sdk-active @requires-gpu @nightly
   Scenario: runtime-01 - Installing the SDK makes it the active runtime
     Given a machine with no CLI-managed runtimes
     When the user installs the SDK
     Then a runtime is registered
     And the runtime is set as active
+    And the install ends by naming what was installed as the active runtime and what to run next
+    And the install output leaves out the package plan
     And the runtime includes an inference engine
     And the runtime excludes the compiler toolchain
     And the inspection reports the active runtime has no compiler toolchain
@@ -340,25 +352,14 @@ Feature: Runtime configuration
   #
   # Which route a lane takes depends on its SDK. A release SDK other than
   # Lemonade's packaged pin (2026.47.1's TheRock 10.1.0) is meant to be aligned,
-  # with the CLI saying so. On Windows, the only OS this scenario runs on, that
-  # route has been seen to fail: on the 2026-11-27 nightly's 10.2.0 SDK the
-  # pinned llama.cpp build had no ROCm 10.2 archive, the newest build with one
-  # did not resolve against the SDK, and the install reverted to the packaged
-  # pin. An SDK that already is the packaged pin (ROCm 10.1) needs no
-  # alignment and gets none; a nightly SDK is never aligned and keeps the
-  # packaged pin. The Then accepts each route and fails a revert, or an
-  # alignment the install does not report:
-  # it reads the pin the installed runtime tree holds and compares it with the
-  # active runtime's version. `--reinstall` re-extracts the packaged embeddable,
-  # resetting `backend_versions.json` to its pinned defaults, so this does not
-  # depend on what an earlier scenario left in a shared runtime tree.
-  # `expectations.toml` carries a Windows xfail row for this scenario
-  # (ROCMAI-899), first written for Lemonade 11.5.1, which could not fetch a
-  # 7.14.x TheRock tarball. It XPASSed on the 2026-11-18 nightly, when the
-  # Windows jobs ran on a 10.1.0 release SDK and a dated nightly SDK, neither of
-  # which is aligned, and failed as expected again on the 2026-11-27 nightly's
-  # 10.2.0 SDK; the comment above the row says why it stays and when to delete
-  # it.
+  # with the CLI saying so. An SDK that already is the packaged pin (ROCm 10.1)
+  # needs no alignment and gets none; a nightly SDK is never aligned and keeps
+  # the packaged pin. The Then accepts each route and fails a revert, or an
+  # alignment the install does not report: it reads the pin the installed
+  # runtime tree holds and compares it with the active runtime's version.
+  # `--reinstall` re-extracts the packaged embeddable, resetting
+  # `backend_versions.json` to its pinned defaults, so this does not depend on
+  # what an earlier scenario left in a shared runtime tree.
   #
   # `@requires-engine:lemonade` because vLLM shares the SDK's own runtime
   # environment and has no llama.cpp backend to align; `@nightly` for the same
@@ -788,7 +789,7 @@ Feature: Runtime configuration
   #
   # `@requires-no-gpu`: on a host that detects a GPU the target is determined and
   # the preview is rightly a success. The real install's refusal text (no
-  # `--dry-run` advice, the command it names is `rocm examine`) is asserted by the
+  # `--dry-run` advice; the command it names is `rocm examine --verbose`) is asserted by the
   # unit test `the_undetermined_target_refusal_offers_no_dead_end` in
   # `apps/rocm/src/therock.rs`; a real install here would first have to prepare a
   # Python.
@@ -806,41 +807,29 @@ Feature: Runtime configuration
   # names the likely cause, and points at `rocm diagnose` before it offers any
   # family.
   #
-  # The refusal names `rocm diagnose` as the way to find the cause, so the
-  # scenario also runs it and requires a ranked cause: a pointer to a command
-  # that found nothing would not clear what printed it. No `--family` is passed,
-  # so the refusal comes from host detection. `@requires-no-gpu` because a
-  # runner with a GPU resolves a family and never reaches it, and
-  # `@requires-os:linux` because the likely-cause line and `rocm diagnose`'s
-  # ranking are the Linux ones, and `@requires-bare-metal` because a WSL host
-  # with the Windows-side driver reports its gfx target even when the distro has
-  # no path to the device, so the install resolves a family there (the
-  # Strix Halo WSL2 lane did) while the harness counts that host as GPU-less.
-  # The WSL and Windows cause lines are covered by
-  # `no_detected_gpu_message_names_cause_and_diagnose_before_families` in
-  # apps/rocm/src/therock/family.rs only.
-  @id:runtime-install-sdk-without-gpu-names-cause @requires-no-gpu @requires-bare-metal @requires-os:linux
+  # A simulated Linux host blacklists amdgpu so the catalog's
+  # `check_5_amdgpu_blacklisted` can identify a specific GPU-path finding.
+  # The test-host override is read by `hardware_root::host_path`.
+  # WSL and Windows wording is covered by `each_platform_names_its_own_no_gpu_cause`
+  # and `native_windows_no_gpu_message_does_not_name_diagnose` in family.rs.
+  @id:runtime-install-sdk-without-gpu-names-cause @requires-os:linux
   Scenario: runtime-35 - An SDK install on a host with no visible GPU says why and points at diagnose
-    When the user installs the SDK without naming a package family
+    Given a simulated Linux host with amdgpu blacklisted
+    When the user installs the SDK without naming a package family on that host
     Then the install is refused because no AMD GPU was detected
     And the refusal names the likely cause and `rocm diagnose` before any package family
-    And running `rocm diagnose` reports a ranked cause
+    And the refusal explains the pinned install needs a GPU without suggesting a preview
+    And running `rocm diagnose` identifies the amdgpu blacklist on that host
 
-  # ROCMAI-783. The second refusal, from a pinned install whose device target
-  # cannot be determined, said to run `rocm examine` and nothing more. When the
-  # cause is that no GPU target was detected it now also names `rocm diagnose`,
-  # and the scenario runs it for a ranked cause. Bare-metal Linux only, for the
-  # reasons runtime-35 gives: a WSL host reports a target of another family, which
-  # `rocm diagnose` does not rank, so that refusal leaves the pointer out
-  # (`the_undetermined_target_refusal_names_diagnose_only_for_a_missing_gpu` in
-  # `apps/rocm/src/therock.rs`).
-  @id:runtime-install-preview-refusal-points-at-diagnose @requires-no-gpu @requires-bare-metal @requires-os:linux
+  @id:runtime-install-preview-refusal-points-at-diagnose @requires-os:linux
   Scenario: runtime-36 - A refused SDK install for want of a GPU target points at diagnose
     Given a canonical release pip index fixture
+    And a simulated Linux host with amdgpu blacklisted
     When the user tries to preview a wheel SDK install for family gfx120X-all pinned to an earlier ROCm 7 release
     Then the install fails
     And the refusal says no GPU target was detected and points at `rocm diagnose`
-    And running `rocm diagnose` reports a ranked cause
+    And the preview says a real install would fail for want of a GPU target, and still shows the plan
+    And running `rocm diagnose` identifies the amdgpu blacklist on that host
 
   # ROCMAI-1850. runtime-35 and runtime-36 name `rocm diagnose` and leave the user
   # to run it. The refusals now also quote the finding it ranks first, with no
@@ -892,3 +881,219 @@ Feature: Runtime configuration
     And the runtime's SDK resolves the HIP and hipBLAS libraries to files on disk
     And the runtime's manifest records a working SDK probe and the SDK distributions it installed
     And the runtime holds torch, torchvision, torchaudio and the SDK distributions
+
+  # `rocm install sdk` runs its own Python through `uv`, and when that step failed the
+  # error opened with the command line (`uv python install 3.12 failed with exit
+  # status: 1`), which says what ran and not what the install was doing. The error now
+  # opens with a sentence naming the step, the Python the SDK runs on, and keeps the
+  # command line beneath it for anyone searching for it. The Then steps check the words
+  # and the state together: the sentence is the first line of the error, the command
+  # follows it, and the failed step left no managed Python record and no runtime behind,
+  # which is what saying the step failed claims.
+  #
+  # `fake-uv` fails every command here, so the Python step is the first thing the
+  # install asks of it; the pip index fixture lets the install get that far. Linux only,
+  # for the same empty-`PATH` host as uninstall-28. The wording is also unit-tested in
+  # `apps/rocm/src/therock/python.rs`, on Unix hosts only: that test is `cfg(unix)`
+  # because its stand-in `uv` is a shell script, so no test of this message runs on
+  # Windows.
+  @id:runtime-install-sdk-python-failure-names-the-step @requires-os:linux
+  Scenario: runtime-40 - An SDK install whose managed Python cannot be prepared says which step failed and leaves nothing behind
+    Given a canonical release pip index fixture
+    And a host with no usable Python and a recording uv
+    And the recording uv fails every command
+    When the user installs a wheel SDK for arch gfx1200 pinned to an earlier ROCm 7 release
+    Then the install fails
+    And uv was asked to install a managed Python
+    And the failure opens by saying the Python the SDK runs on could not be prepared, with the uv command beneath it
+    And no managed Python was recorded and no runtime was installed
+
+  # The package lookup for ROCm 10 and newer failed with "published ROCm X package
+  # metadata is not jointly installable", and nothing on the screen said what "ROCm X"
+  # is: X is the Roman numeral, not a version anyone types. The messages now say "ROCm
+  # 10 and newer", the words the documentation uses, and the first cause the error lists
+  # is a sentence naming the lookup (the headline above it is the resolver's own "failed
+  # to resolve ... runtime", which this change leaves as it is). The Then steps check the
+  # words and the state together: that first cause names the lookup, "ROCm X" is in
+  # neither stream, the recording uv's log shows `uv pip compile` is what failed, and the
+  # preview installed nothing. A preview is used because it runs the same lookup as an install and needs
+  # no Python, as runtime-27 shows with a uv that answers.
+  #
+  # Linux only, for the same empty-`PATH` host as runtime-27. The wording is also
+  # unit-tested in `apps/rocm/src/therock/resolve/wheel.rs`, on Unix hosts only: that
+  # test is `cfg(unix)` because its stand-in `uv` is a shell script, so no test of
+  # this message runs on Windows.
+  @id:runtime-install-rocm-10-lookup-failure-names-the-lookup @requires-os:linux
+  Scenario: runtime-41 - A failed package lookup for ROCm 10 and newer says what it was looking up in words
+    Given a canonical release pip index fixture and a ROCm 10 pip index fixture
+    And a host with no usable Python and a recording uv
+    And the recording uv fails every command
+    When the user tries to preview a wheel SDK install for arch gfx1200 pinned to ROCm 10.0.0
+    Then the install fails
+    And the first cause the failure lists says the package versions for ROCm 10 and newer could not be looked up
+    And the recording uv was asked to compile the package versions
+    And the preview installed no runtime
+
+  # ROCMAI-780. A finished install now prints a short summary unless `--verbose`
+  # asks for the metadata, so the flag has to be findable where a user looks for
+  # it. The help also says a preview always shows its plan, which is a claim
+  # about behavior: `runtime-install-preview-verbose-prints-the-plan` proves it.
+  # No runtime state is needed, so this runs on the mock lane.
+  @id:runtime-install-sdk-help-offers-verbose
+  Scenario: runtime-42 - Stating in --help what --verbose adds to an SDK install
+    When the user asks for SDK install help
+    Then the help offers a flag that adds the install's details and says a preview always shows its plan
+
+  # ROCMAI-780. The plan is what a preview exists to show, so asking for details
+  # changes nothing about it: the same source, index and layout lines print, and
+  # nothing claims an install happened. The preview of therock-next-01 is the
+  # same request without the flag. No uv is installed on purpose: the plan is
+  # then partly unresolved, which still prints every line asserted here and
+  # needs no download.
+  @id:runtime-install-preview-verbose-prints-the-plan
+  Scenario: runtime-43 - Previewing an SDK install with --verbose still prints the whole plan
+    Given a canonical release pip index fixture and a ROCm 10 pip index fixture
+    When the user previews a wheel SDK install for arch gfx1200 with no version pin, asking for its details
+    Then the preview resolves the ROCm 10 pip index
+    And the preview reports the next source layout generation
+    And the preview is marked as a dry run and claims nothing was installed
+
+  # ROCMAI-780. The ending is the same with the flag as without it: a user who
+  # asks for the details still gets told, last, what was installed and what to do
+  # next. Reinstalls over an active runtime like runtime-12, and is on its lane
+  # for the same reason: a real second SDK install.
+  @id:runtime-install-sdk-verbose-ends-with-the-summary @requires-gpu @nightly
+  Scenario: runtime-44 - An SDK install run with --verbose prints its details and still ends with the summary
+    Given a managed runtime is active
+    When the user reinstalls the SDK with --yes and asks for its details
+    Then the install output carries the package plan and the folders it wrote
+    And the install ends by naming what was installed as the active runtime and what to run next
+
+  # ROCMAI-778. A ROCm 10 preview has `uv pip compile` read the package index. When
+  # that fails on the certificate the preview used to say the published metadata
+  # "is not jointly installable", a version conflict that no change to the
+  # environment clears. It now says the metadata could not be read, and names
+  # `SSL_CERT_FILE`. Run again with `UV_SYSTEM_CERTS=true`, the other variable the
+  # guidance offers, the preview completes with the success runtime-27 asserts. The
+  # recording `uv` does not read the certificates `UV_SYSTEM_CERTS` selects.
+  #
+  # Linux only, for the same empty-`PATH` host as runtime-23.
+  @id:runtime-install-preview-untrusted-certificate-is-not-a-conflict @requires-os:linux
+  Scenario: runtime-45 - A ROCm 10 preview that uv fails on an untrusted certificate is not reported as a version conflict
+    Given a canonical release pip index fixture and a ROCm 10 pip index fixture
+    And a host with no usable Python and a recording uv
+    And the recording uv answers uv pip compile with the ROCm 10 fixture's versions
+    And the network re-signs HTTPS with a certificate uv does not trust
+    When the user tries to preview a wheel SDK install for arch gfx1200 pinned to ROCm 10.0.0, keeping the environment for a second try
+    Then the install fails
+    And the failure says the package metadata could not be read and names SSL_CERT_FILE, and does not call it a version conflict
+    And the failure does not suggest another channel or format
+    And the preview installed no runtime
+    When the user previews again with UV_SYSTEM_CERTS set to true
+    Then the preview requests the gfx1200 device extras
+    And uv was asked to resolve the versions twice and the second try completed the preview
+
+  # ROCMAI-778. runtime-45 shows `UV_SYSTEM_CERTS` clears the failure; the guidance
+  # also names `UV_NATIVE_TLS=true` for a uv older than 0.11, and this shows that
+  # variable clears it as well: the same preview, run again with it set, completes
+  # with the success runtime-45 asserts. The recording `uv` does not read the
+  # certificates `UV_NATIVE_TLS` selects.
+  #
+  # Linux only, for the same empty-`PATH` host as runtime-23.
+  @id:runtime-install-preview-untrusted-certificate-cleared-by-the-older-uv-variable @requires-os:linux
+  Scenario: runtime-46 - A ROCm 10 preview that uv fails on an untrusted certificate is cleared by the variable older uv versions read
+    Given a canonical release pip index fixture and a ROCm 10 pip index fixture
+    And a host with no usable Python and a recording uv
+    And the recording uv answers uv pip compile with the ROCm 10 fixture's versions
+    And the network re-signs HTTPS with a certificate uv does not trust
+    When the user tries to preview a wheel SDK install for arch gfx1200 pinned to ROCm 10.0.0, keeping the environment for a second try
+    Then the install fails
+    And the failure names UV_NATIVE_TLS as the variable for an older uv
+    And the failure does not suggest another channel or format
+    And the preview installed no runtime
+    When the user previews again with UV_NATIVE_TLS set to true
+    Then the preview requests the gfx1200 device extras
+    And uv was asked to resolve the versions twice and the second try completed the preview
+
+  # ROCMAI-778. runtime-45 and runtime-46 cover `uv`; this covers the CLI's own
+  # downloads. Behind a proxy that re-signs HTTPS, the CLI's read of the package
+  # index fails with `invalid peer certificate: UnknownIssuer`, and the failure
+  # now ends with what to do: add the root certificate to the operating system's
+  # certificate store, or set `SSL_CERT_FILE` to a PEM file that holds it.
+  #
+  # The index is served over real TLS by a certificate authority the CLI does not
+  # know, so the error text comes from the CLI's HTTP client and not from a
+  # string the test wrote, and the advice is checked against what the CLI does:
+  # the same preview, run again with `SSL_CERT_FILE` naming the authority's file,
+  # gets past the certificate check. The server's own log backs both halves: it
+  # records the first preview refusing its certificate, and no second refusal.
+  # The test server cannot answer a folder URL with the folder's `index.html`, so
+  # the second preview still fails, on the layout of the index it is given; only
+  # how far it got is asserted. The Given clears `SSL_CERT_FILE` and
+  # `SSL_CERT_DIR` from the CLI's environment so a runner that sets one cannot
+  # make the first preview pass. `uv` is not involved: the recording `uv` only
+  # gives the host the empty-`PATH` shape of runtime-23, and a preview never
+  # runs it.
+  #
+  # Linux only: the fixture makes its certificates and serves them by running the
+  # `openssl` command-line tool, and fails the scenario, naming it, where that is
+  # missing. The guidance for the operating system's store, and its Windows
+  # spelling, are unit-tested in `crates/rocm-core/src/untrusted_certificate.rs`.
+  @id:runtime-install-preview-untrusted-index-certificate-names-the-fix @requires-os:linux
+  Scenario: runtime-47 - A preview that cannot verify the package index's certificate names the fix for the CLI's own downloads, and it works
+    Given the canonical release pip index served over HTTPS by a certificate authority the CLI does not trust
+    And a host with no usable Python and a recording uv
+    When the user tries to preview a wheel SDK install for arch gfx1200 pinned to an earlier ROCm 7 release, keeping the environment for the next try
+    Then the install fails
+    And the failure ends with the CLI's guidance for a certificate authority it does not trust
+    And the failure does not suggest another channel or format
+    And the preview installed no runtime
+    And the server logged the CLI refusing its certificate
+    When the user previews again with SSL_CERT_FILE naming the certificate authority's file
+    Then the second preview got past the certificate check and read the package index
+
+  # A failed read of the package index that is not a certificate failure used to
+  # reach the user as the bare transport error, with nothing saying which step
+  # of the install was reading it. It now starts with the sentence every other
+  # failure of that resolution starts with, and keeps the cause after it. The
+  # index is a real loopback server that holds no listing, so the 404 is the
+  # server's own answer and not a string the test wrote.
+  #
+  # The host has no usable Python and a recording `uv`, as in runtime-47, so what
+  # the preview reports about Python does not depend on the machine it runs on;
+  # a preview never runs that `uv`, and `--family` is named, so no GPU is needed.
+  @id:runtime-install-preview-index-not-found-names-the-step
+  Scenario: runtime-48 - A preview whose package index has no listing says which step could not read it
+    Given a release package index that has no listing for any package
+    And a host with no usable Python and a recording uv
+    When the user tries to preview a wheel SDK install for arch gfx1200 with no version pin
+    Then the install fails
+    And the failure names the step that read the package index and says the index answered not found
+    And the preview installed no runtime
+
+  # The same for the tarball catalog, whose failed read named no step either. The
+  # catalog's address is one nothing listens on, so the failure is a refused
+  # connection and not an HTTP status: the sentence has to name the step and the
+  # address whatever the cause was.
+  #
+  # Linux only: `--format tarball` is rejected outright on Windows.
+  @id:runtime-install-preview-catalog-unreachable-names-the-step @requires-os:linux
+  Scenario: runtime-49 - A preview whose tarball catalog cannot be reached says which step could not read it
+    Given a release tarball catalog at an address nothing listens on
+    When the user tries to preview a tarball SDK install for arch gfx1200 with no version pin
+    Then the install fails
+    And the failure names the step that read the tarball catalog and the catalog's address
+    And the preview installed no runtime
+
+  # A request pinned into the earlier release stream reads that stream's `rocm`
+  # listing first, ahead of choosing a Python, and that read named no step
+  # either. Same server and same sentence as runtime-48, reached by the other
+  # route.
+  @id:runtime-install-preview-pinned-index-not-found-names-the-step
+  Scenario: runtime-50 - A preview pinned to an earlier release whose package index has no listing says which step could not read it
+    Given a release package index that has no listing for any package
+    And a host with no usable Python and a recording uv
+    When the user tries to preview a wheel SDK install for arch gfx1200 pinned to an earlier ROCm 7 release, keeping the environment for the next try
+    Then the install fails
+    And the failure names the step that read the package index and says the index answered not found
+    And the preview installed no runtime

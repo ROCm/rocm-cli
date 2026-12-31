@@ -6,9 +6,7 @@
 //!
 //! The report groups its expectation grid by feature and orders rows by the
 //! `<feature-key>-<NN>` index in each scenario's name, so that convention is
-//! load-bearing, not cosmetic. It had already drifted once — indexes restarting
-//! at 1 in every file, `examine` numbered 1, 2, 5, 3, 4, a stray `6b` in
-//! `model_serving`, and no indexes at all in `install_lifecycle`.
+//! load-bearing, not cosmetic.
 //!
 //! This runs in the ordinary `cargo test` set (unlike the `e2e` target, which
 //! needs a real `rocm` binary), so a mis-numbered scenario is caught without a
@@ -21,11 +19,12 @@
 )]
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// The short key each feature file's scenarios and ids are prefixed with.
 /// Adding a `.feature` file means adding its key here — deliberately explicit,
-/// so a new file can't quietly opt out of the convention.
+/// so a new file can't quietly opt out of the convention. A file in a subfolder
+/// of `features/` is listed by its path below it (`folder/name.feature`).
 const FEATURE_KEYS: &[(&str, &str)] = &[
     ("artifact_prefetch.feature", "artifact-prefetch"),
     ("automations.feature", "automations"),
@@ -72,78 +71,14 @@ const FEATURE_KEYS: &[(&str, &str)] = &[
 ];
 
 fn features_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("features")
+    e2e_cucumber::feature_scan::features_dir()
 }
 
-/// Every `.feature` file actually present, by file name.
-///
-/// Flat, not recursive, and it refuses to run rather than quietly cover less if
-/// that stops being true. `feature_files` in `src/expectation.rs` makes the same
-/// assumption, and a subdirectory that made one scan fail while the other
-/// skipped it would be the worst of both.
+/// Every `.feature` file actually present, as its path under `features/` with
+/// `/` separators: the bare file name for a file directly in it, which is what
+/// `FEATURE_KEYS` lists, and `folder/name.feature` for one in a subfolder.
 fn feature_files() -> Vec<String> {
-    feature_files_in(&features_dir())
-}
-
-/// The scan itself, split out so the refusals can be driven against a temporary
-/// tree. It is the twin of `feature_files_in` in `src/expectation.rs` and of
-/// `scan_dir` in `tests/escape_steps.rs`, with the same refusals and the same
-/// `Path::extension` test, not a `.feature` suffix test: a file named exactly
-/// `.feature` has no extension, and the scans would otherwise cover different
-/// sets.
-fn feature_files_in(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    for entry in std::fs::read_dir(dir).expect("features dir") {
-        let path = entry.expect("dir entry").path();
-        assert!(
-            !path.is_dir(),
-            "features/ has grown a subdirectory ({}), which this scan does not descend \
-             into: make it recursive, here and in src/expectation.rs and tests/escape_steps.rs, \
-             before moving any .feature file into one",
-            path.display()
-        );
-        if path.extension().is_some_and(|ext| ext == "feature") {
-            let name = path.file_name().expect("dir entry name").to_string_lossy();
-            names.push(name.into_owned());
-        }
-    }
-    assert!(
-        !names.is_empty(),
-        "found no .feature files in {}",
-        dir.display()
-    );
-    names.sort();
-    names
-}
-
-#[test]
-fn the_feature_scan_takes_the_flat_files_it_finds() {
-    let dir = tempfile::tempdir().expect("no temp dir");
-    std::fs::write(dir.path().join("b.feature"), "Feature: b\n").unwrap();
-    std::fs::write(dir.path().join("a.feature"), "Feature: a\n").unwrap();
-    std::fs::write(dir.path().join("notes.md"), "ignored\n").unwrap();
-    // No extension, so neither this scan nor its twin takes it.
-    std::fs::write(dir.path().join(".feature"), "not a feature file\n").unwrap();
-    assert_eq!(feature_files_in(dir.path()), ["a.feature", "b.feature"]);
-}
-
-#[test]
-#[should_panic(expected = "found no .feature files")]
-fn the_feature_scan_refuses_a_directory_with_no_feature_files() {
-    // A non-`.feature` file on purpose: what is refused is an empty result, not
-    // only an empty directory.
-    let dir = tempfile::tempdir().expect("no temp dir");
-    std::fs::write(dir.path().join("notes.md"), "ignored\n").unwrap();
-    let _ = feature_files_in(dir.path());
-}
-
-#[test]
-#[should_panic(expected = "has grown a subdirectory")]
-fn the_feature_scan_refuses_a_subdirectory_rather_than_skipping_it() {
-    let dir = tempfile::tempdir().expect("no temp dir");
-    std::fs::write(dir.path().join("a.feature"), "Feature: a\n").unwrap();
-    std::fs::create_dir(dir.path().join("nested")).unwrap();
-    let _ = feature_files_in(dir.path());
+    e2e_cucumber::feature_scan::feature_names_under(&features_dir())
 }
 
 /// The `@id:` tags and scenario names in one feature file, paired in declaration

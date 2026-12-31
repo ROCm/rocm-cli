@@ -38,12 +38,9 @@ ignore = [
 # A waived rule checks nothing anywhere in that file, so new code in these files
 # is reviewed by hand against the rule stated on the entry.
 #
-# A blind `except` must report the failure, fall back, or keep the error for a
-# later message.
-"scripts/comfyui_therock_gpu_test.py" = ["BLE001"] # blind-except
 # The skills/rocm-doctor/ entries stay waived rather than edited: a change there on
 # main opens a "Bump rocm-doctor" pull request in amd/skills through its
-# workflow (see the `skills/rocm-doctor/` part of AGENTS.md).
+# workflow (docs/skill-quality.md describes that workflow).
 #
 # ARG001 covers only the unused `workspace` and `case` parameters of setup() and
 # teardown(); any other unused argument in the file is removed. `_active` is the

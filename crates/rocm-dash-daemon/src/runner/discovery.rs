@@ -3,12 +3,8 @@
 // SPDX-License-Identifier: MIT
 
 //! What the runner's discovery passes remember between ticks, and how a pass
-//! reconciles what a source reports against it: the per-instance telemetry the
-//! loop carries ([`TelemetryState`]), what each source has live
-//! ([`DiscoveryState`]), how the managed-service registry's reads have gone
-//! ([`RegistryHealth`]), and the upsert/announce/retire steps every source shares
-//! ([`Reconcile`]). Split out of `runner.rs` to keep it within the module-size
-//! limit; `run_loop` drives all of it.
+//! reconciles what a source reports against it ([`Reconcile`]). Used by
+//! `run_loop` in `runner.rs`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

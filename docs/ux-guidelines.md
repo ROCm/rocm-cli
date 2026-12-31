@@ -37,16 +37,8 @@ These guidelines are project constraints for user-facing ROCm CLI flows.
 
 - First-time setup choices must persist across runs.
 - Store user-facing setup settings in JSON under the user's home `.rocm`
-  directory, for example `~/.rocm/config.json`.
+  directory (`config_path` in [paths.rs](../crates/rocm-core/src/paths.rs)).
 - Keep the persisted format readable and recoverable.
-
-## Permissions
-
-- Default mode asks before changing local state.
-- Full access mode is explicit opt-in, explained in plain English, and
-  resettable at any time with `/permissions`.
-- Full access skips rocm-cli confirmation prompts only. It does not bypass OS
-  elevation, driver requirements, missing GPU support, or no-fallback rules.
 
 ## Main TUI
 
@@ -77,10 +69,6 @@ These guidelines are project constraints for user-facing ROCm CLI flows.
   job in the job console or Home activity feed, counts as the active focus and
   uses cyan/accent. A background in-progress state the user is not necessarily
   watching, such as an instance still starting up, uses yellow/orange/warn.
-  Exception: the LOGS dock renders a running job's entire streamed output in
-  its status color, not just a small badge, so it keeps `Running` neutral
-  rather than accent there — full-width saturated cyan would hurt readability
-  of the log body itself (see `dock::logs_dock`).
 - Do not show a persistent Activity pane by default.
 - Do not show a prompt/composer on screens where no assistant or server session
   exists. Use a main menu with clickable/arrow-key rows until the user starts or
@@ -152,11 +140,8 @@ not append raw command reports to the transcript as the primary experience.
 Hidden compatibility aliases should follow the same navigability rules when
 typed, even when they are intentionally left out of completions and help.
 
-Current navigable surfaces include `/home`, `/examine`, `/setup`, `/permissions`,
-`/runtimes`, `/engine`, `/model`, `/plan`, `/config`, `/automations`,
-`/reviews`, `/approve`, `/reject`, `/edit`, `/install`, `/services`, `/logs`,
-`/gpu`, `/update`, `/daemon`, `/chat`, `/provider`, `/uninstall`, `/comfyui`,
-and `/serve`.
+The slash commands are handled in `handle_slash_command` in
+[slash.rs](../crates/rocm-dash-tui/src/app/slash.rs).
 
 Acceptance for each command surface: opening the command shows a stable screen,
 Up/Down and Tab/Shift+Tab move the current choice when there is more than one
@@ -167,11 +152,6 @@ will change before approval.
 
 Command navigability follow-up notes:
 
-- No locally tracked TUI command navigability gaps are open after the
-  provider-key, Logs/service detail, all-command navigability, model-picker,
-  install-completion, Shift+Tab reverse-navigation, completion simplification,
-  default-runtime validation, progress-label, engine-detail, setup-cancel,
-  body-visible error, and async Examine background-blocking follow-ups.
 - Keep primary panes free of raw backend labels after new command surfaces are
   added; raw command output belongs in Logs or explicit help/debug views.
 - Hide advanced file locations in TUI first views by default and expose them
@@ -180,10 +160,106 @@ Command navigability follow-up notes:
   daemon policy out of first-visible TUI screens unless the user opens an
   explicit advanced/debug view.
 
-## Machine-Readable Output
+## Default Command Output
 
-- Text for a person is the default; `--json` is an explicit opt-in per command.
-- With `--json`, stdout carries one JSON document and nothing else. Progress,
-  warnings and diagnostics go to stderr so a piped document stays parseable.
-- Which commands have `--json`, the frozen contracts, and the rules for
-  changing a documented field are in [json-output.md](json-output.md).
+The sections above are about the interactive screens: guided setup and the
+dashboard. This section is the style of every other command, the ones that print
+to a terminal and exit, such as `rocm install sdk`, `rocm serve`,
+`rocm services` and `rocm examine`. It describes what those commands do today.
+The flags, defaults and exact wording of one command belong to its `--help`
+text, and the shared pieces to the files linked below, so they are named here and
+not copied. The audience rules at the top apply to this output too.
+
+### What happened
+
+- Say what the command did or found in words a user would use, then stop. A
+  command that finishes a change ends with a short summary of what was installed
+  or changed and what is now active. Anything else it has to report, such as a
+  warning or a note about something it left in place, comes before the summary,
+  so the summary is the last thing on screen.
+- A completion report is a headline with no indent and its details as indented
+  `key: value` lines ([cli_report.rs](../apps/rocm/src/cli_report.rs),
+  `ActionReport`). A listing is a heading per item with indented `key: value`
+  rows under it, as in `rocm services list`. A listing that marks a row with a
+  glyph explains it in a `legend:` line (`write_marked_row`, same file).
+- The default output is short. `rocm examine` prints a result that fits one
+  screen and names the commands for the longer forms. Detail a user does not need
+  in order to act, such as folders, runtime keys and package lists, is left to
+  `--verbose` or to the listing command that owns it.
+- A command that asks before it changes the machine says what it will change,
+  then asks `[y/N]` on stdout. An empty answer is no. `--yes` approves ahead of
+  time. With neither a terminal on stdin and stdout nor `--yes`, the command
+  refuses and changes nothing ([confirm.rs](../crates/rocm-core/src/confirm.rs),
+  `require_yes_or_interactive`). `--dry-run`, where a command has it, prints the
+  plan and changes nothing.
+
+### The next command
+
+- When there is one obvious next step, the output ends with a line naming it, as
+  `rocm examine` and `rocm diagnose` do: ``Next step: run `rocm install sdk`.`` The
+  command is written as the user would type it, with a `<placeholder>` only for a
+  value the user has to choose. Where no `rocm` command applies, the line is left
+  out rather than filled with a vague one. A completion report carries it as the
+  last detail row of the report, `  next step: run ...` in lowercase, as the
+  `rocm install sdk` summary does.
+- A listing row carries the command for that row: `rocm services list` ends each
+  server with `logs:` and `stop:` or `restart:` lines, and `rocm diagnose` gives
+  each cause an `apply with:` line.
+- A refusal that knows the one command which clears it ends with a blank line and
+  `Try: <command>`, built by [recovery_hint.rs](../crates/rocm-core/src/recovery_hint.rs).
+  The footer names one command. Advice that takes two steps is written by hand.
+- Every command the CLI advises must exist and accept the flags it is given;
+  [advised_commands.rs](../apps/rocm/src/advised_commands.rs) runs the advice
+  through the real argument parser ([AGENTS.md](../AGENTS.md) section 3 states
+  the rule).
+
+### `--verbose`
+
+`--verbose` is a flag of single commands, not a global one, and a command's
+`--help` says whether it has the flag and what it adds. Without it a command
+prints the short form above. It is not one behaviour: on `rocm examine`,
+`rocm model` and `rocm install sdk` it adds detail to the same output, while on
+`rocm serve` it keeps the terminal attached to the server and streams the engine
+log, the same as `--foreground`.
+
+### `--json`
+
+[json-output.md](json-output.md) owns `--json`: which commands have it and the
+rules they follow.
+
+### Streams, terminals and colour
+
+- stdout carries the result the user asked for and, today, the `[y/N]` prompt.
+  stderr carries errors, progress and status. An error is printed as
+  `Error: <message>` on stderr and the command exits 1. Terminal control
+  characters are removed from it first, because an error can quote text the CLI
+  did not write (`render_error_for_terminal` in
+  [main.rs](../apps/rocm/src/main.rs)).
+- A spinner or status line for a long operation is drawn on stderr, and only when
+  stderr is a terminal ([cli_progress.rs](../apps/rocm/src/cli_progress.rs)).
+  Piped or redirected, nothing is drawn and no control characters are written.
+- A command can print a different form when stdout is not a terminal. `rocm serve`
+  shows an animated summary on a terminal and plain `key: value` lines, ending in
+  `readiness: <status>`, when piped (`print_managed_launch_plain` in
+  [start.rs](../apps/rocm/src/service_launch/start.rs)). The plain form leaves
+  out the notes that only the summary carries.
+- The CLI's own text has no colour. The escape sequences it writes are the cursor
+  control of the terminal-only spinner and of `rocm logs --service <id> --follow`
+  when stdout is a terminal. Help and usage errors are styled by clap's defaults.
+  Colour that carries meaning is a dashboard rule, above.
+- Text the CLI writes is kept to plain ASCII (`...` for an ellipsis, `-` for a
+  dash), because a Windows console on a legacy code page turns other punctuation
+  into garbage once output is redirected. Tests check this for several commands.
+  The spinner is the exemption; the module doc of `cli_progress.rs` says why.
+
+### Exit codes
+
+- 0 is success. 1 is a failure, with the error on stderr. 2 is a command line the
+  argument parser rejects, with a usage message on stderr before the command runs.
+- A command that needs more says so in its own documentation: `rocm examine
+  --check` exits 3 when the machine is not ready to run a model, and `rocm fix`
+  publishes a set of its own.
+- A typed no at a `[y/N]` prompt exits 5 in the commands that
+  `DECLINED_EXIT_CODE` in [confirm.rs](../crates/rocm-core/src/confirm.rs) lists.
+  A refusal for lack of a terminal and `--yes` exits 1 in those commands, and 5
+  in `rocm fix`.

@@ -71,6 +71,7 @@ Feature: Stopping a managed service
     When the daemon's stop_server tool stops that server
     Then the tool reports the server stopped, naming the process it stopped
     And the tool asked the engine to stop and the engine answered
+    And the service's log notes that rocmd requested the stop
     And the recorded process is no longer running
     And the server's record reads stopped and names no process
     And the server's endpoint key file is gone
@@ -174,7 +175,7 @@ Feature: Stopping a managed service
   #
   # No required CI job runs this scenario; "Windows host check" in
   # docs/manual-testing.md says how to run it and what no test reaches on
-  # Windows. Select the Linux scenarios with `-n "service-stop-(0[1-689]|1[0-6])"`,
+  # Windows. Select the Linux scenarios with `-n "service-stop-(0[1-689]|1[0-7])"`,
   # not `-n "service-stop"`, which would run this one on Linux, where it fails
   # for want of PowerShell. No scenario records a matching token before the tree
   # kill, the path a record written by this version takes; it rests on
@@ -351,3 +352,18 @@ Feature: Stopping a managed service
     And the refusal names the command that restarts it with approval given
     And the service record on disk is not marked stopped
     And the server is still listed as running
+
+  # A stop is asked for in the manifest (`stop_requested_unix_ms`) and also in the
+  # service's own log, beside the engine's output. A reader of that log alone,
+  # such as a failed scenario's report, can then tell an engine that was stopped
+  # on request from one that crashed or was killed. The daemon's half is checked
+  # in service-stop-02. The planted record has no process to signal, so this
+  # proves the note and the stop's own verdict, not that a real engine was
+  # signalled.
+  @id:service-stop-notes-the-request-in-the-service-log
+  Scenario: service-stop-17 - A stop requested with `rocm services stop` is noted in the service's log
+    Given a managed service that is running
+    When the user stops it with --yes
+    Then the CLI reports the service as stopped
+    And the service record on disk is marked stopped
+    And the service's log notes that rocm requested the stop

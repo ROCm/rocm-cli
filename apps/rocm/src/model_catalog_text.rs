@@ -2,40 +2,26 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The `rocm model` (alias `models`) catalog renderer: the curated list of
-//! recommended models grouped by hardware target
-//! (`render_model_registry_text_with_context_and_host`) and the verbose
-//! per-recipe diagnostics behind `rocm model --verbose`
-//! (`render_model_registry_verbose_text_with_context_and_host`), which cover
-//! artifact and download-rule metadata, host-RAM and GPU fit, manual-alternative
-//! recommendations, and per-engine support and adapter-availability notes.
-//! `format_bytes`, the human-readable size formatter the verbose listing uses,
-//! lives here too and is also read from `storage.rs` and `automations.rs`.
+//! The `rocm model` (alias `models`) catalog renderer, plain and `--verbose`.
+//!
+//! Both renderers take the host's memory as `model_fit.rs`'s `ListingGpuMemory`,
+//! so the figure is printed with which kind of memory it is.
 //!
 //! Two items here exist so that nothing has to read a listing back as prose:
 //! `text_is_model_catalog_listing` recognises either listing from the header
 //! each one writes, and `model_recipe_engine_availability` answers "can this
-//! host run this recipe's preferred engines" as values. `chat/summaries.rs`
-//! uses both to build the chat's deterministic model summary, which used to be
-//! parsed out of the verbose listing's `aliases=[…] min_gpu_mem=…` rows.
+//! host run this recipe's preferred engines" as values.
 //!
-//! Relocated verbatim from `examine_report_text.rs`, which keeps the
-//! `rocm examine` report and the engine-inventory listing. The two halves do not
-//! call each other: this module reaches only the engine-availability helpers in
-//! `engine_ipc.rs`, `PlatformRuleOut` and the platform-gate functions that
-//! `main.rs` re-imports from `model_fit.rs`, and `serve_engine_select.rs`'s
-//! `select_serve_engine`.
-//!
-//! The two renderers and `format_bytes` are `pub(crate)`; `main.rs` imports them
-//! and `chat/mcp_bridge.rs`, `storage.rs` and `automations.rs` reach them as
-//! `crate::<name>`. Every other item is private.
+//! The `rocm examine` report and the engine-inventory listing are in
+//! `examine_report_text.rs`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use rocm_core::human_format::{GibRounding, format_gib};
 use rocm_core::{
     AppPaths, GfxSupport, ModelRecipeRecord, ModelRecipeRegistry, ModelRecipeRegistrySource,
-    builtin_model_recipes, detect_host_gfx_target, engine_recipe_gfx_support,
+    builtin_model_recipes, detect_host_gfx_target, engine_recipe_gfx_support, format_bytes,
     load_model_recipe_registry, model_artifact_cache_status, model_catalog_platforms,
     model_recipe_featured, model_recipe_target_platform_label, normalize_therock_family,
     platform_matches_gfx_family,
@@ -68,7 +54,7 @@ const MODEL_CATALOG_VERBOSE_HEADER: &str = "model recipes";
 /// deciding whether a narrowed list will hold, is about the figure used: it is
 /// a ceiling on memory shared with the operating system rather than memory set
 /// aside for the model.
-pub(crate) const SHARED_POOL_NOTE: &str = " That figure is a ceiling on memory this GPU shares with the operating system, not memory \
+const SHARED_POOL_NOTE: &str = " That figure is a ceiling on memory this GPU shares with the operating system, not memory \
      set aside for it: how much is free depends on what else is running.";
 
 /// Whether `text` is one of the two `rocm model` listings this module renders.
@@ -128,7 +114,7 @@ pub(crate) fn model_recipe_engine_availability(
 /// Each of `recipe`'s preferred engines, in order, with where its adapter is
 /// and what the platform gate says. `docker_reachable` is injected so a caller
 /// listing the whole catalog answers one `docker info` for all of it.
-pub(crate) fn model_recipe_engine_availability_with(
+fn model_recipe_engine_availability_with(
     recipe: &ModelRecipeRecord,
     paths: Option<&AppPaths>,
     docker_reachable: &dyn Fn() -> bool,
@@ -329,7 +315,6 @@ fn recipe_engine_gfx_unsupported(
         })
 }
 
-#[allow(dead_code)]
 pub(crate) fn render_model_registry_text_with_context_and_host(
     _paths: Option<&AppPaths>,
     gpu_memory: Option<ListingGpuMemory>,
@@ -624,7 +609,6 @@ fn model_catalog_header(registry: &ModelRecipeRegistry) -> String {
     }
 }
 
-#[allow(dead_code)]
 fn append_model_recipe_registry_source(output: &mut String, registry: &ModelRecipeRegistry) {
     match &registry.source {
         ModelRecipeRegistrySource::BuiltIn => {
@@ -636,20 +620,19 @@ fn append_model_recipe_registry_source(output: &mut String, registry: &ModelReci
         ModelRecipeRegistrySource::SignedIndex {
             index_path,
             signature_path,
-            public_key_path,
+            public_key,
         } => {
             let _ = writeln!(
                 output,
                 "  source: signed model recipe index path={} signature={} public_key={}",
                 index_path.display(),
                 signature_path.display(),
-                public_key_path.display()
+                public_key
             );
         }
     }
 }
 
-#[allow(dead_code)]
 fn append_model_recipe_metadata_lines(
     output: &mut String,
     recipe: &ModelRecipeRecord,
@@ -671,7 +654,6 @@ fn append_model_recipe_metadata_lines(
     append_model_artifact_lines(output, recipe, paths);
 }
 
-#[allow(dead_code)]
 fn append_model_engine_recipe_settings_lines(output: &mut String, recipe: &ModelRecipeRecord) {
     if recipe.engine_recipes.is_empty() {
         let _ = writeln!(output, "      engine_recipes: <none>");
@@ -735,7 +717,6 @@ fn append_model_engine_recipe_settings_lines(output: &mut String, recipe: &Model
     }
 }
 
-#[allow(dead_code)]
 fn format_list_or_none(values: &[String]) -> String {
     if values.is_empty() {
         "<none>".to_owned()
@@ -744,7 +725,6 @@ fn format_list_or_none(values: &[String]) -> String {
     }
 }
 
-#[allow(dead_code)]
 fn format_string_map_or_none(values: &BTreeMap<String, String>) -> String {
     if values.is_empty() {
         "<none>".to_owned()
@@ -757,7 +737,6 @@ fn format_string_map_or_none(values: &BTreeMap<String, String>) -> String {
     }
 }
 
-#[allow(dead_code)]
 fn append_model_artifact_lines(
     output: &mut String,
     recipe: &ModelRecipeRecord,
@@ -870,31 +849,6 @@ fn artifact_source_policy_label(policy: &str) -> &str {
     }
 }
 
-/// Human-readable size, for `rocm storage`'s cache report and the automations
-/// proposal history. Both report values routinely in the tens of megabytes,
-/// so the intermediate tiers matter: a bare byte count is unreadable there.
-pub(crate) fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    // `{:.1}` rounds, so from 1023.95 of a unit upwards the text already reads
-    // as a full 1024 of it. Step up there rather than printing "1024.0 KiB".
-    const ROUNDS_UP_TO_NEXT_UNIT: f64 = 1023.95;
-
-    let value = bytes as f64;
-    if value < KIB {
-        return format!("{bytes} bytes");
-    }
-    let kib = value / KIB;
-    if kib < ROUNDS_UP_TO_NEXT_UNIT {
-        return format!("{kib:.1} KiB");
-    }
-    let mib = kib / KIB;
-    if mib < ROUNDS_UP_TO_NEXT_UNIT {
-        return format!("{mib:.1} MiB");
-    }
-    format!("{:.1} GiB", mib / KIB)
-}
-
-#[allow(dead_code)]
 fn append_model_host_ram_fit_lines(
     output: &mut String,
     recipe: &ModelRecipeRecord,
@@ -916,8 +870,8 @@ fn append_model_host_ram_fit_lines(
             let _ = writeln!(
                 output,
                 "      system_ram_reason: host RAM {} meets recipe recommendation {}",
-                format_gib(available),
-                format_gib(f64::from(required))
+                format_gib(available, GibRounding::Floor),
+                format_gib(f64::from(required), GibRounding::Ceil)
             );
         }
         Some(available) => {
@@ -925,13 +879,13 @@ fn append_model_host_ram_fit_lines(
             let _ = writeln!(
                 output,
                 "      system_ram_reason: host RAM {} is below recipe recommendation {}",
-                format_gib(available),
-                format_gib(f64::from(required))
+                format_gib(available, GibRounding::Floor),
+                format_gib(f64::from(required), GibRounding::Ceil)
             );
             let _ = writeln!(
                 output,
                 "      system_ram_action: consider a smaller recipe or a host with at least {} system RAM for smoother serving",
-                format_gib(f64::from(required))
+                format_gib(f64::from(required), GibRounding::Ceil)
             );
         }
         None => {
@@ -948,7 +902,6 @@ fn append_model_host_ram_fit_lines(
     }
 }
 
-#[allow(dead_code)]
 fn append_model_fit_lines(
     output: &mut String,
     recipe: &ModelRecipeRecord,
@@ -992,8 +945,8 @@ fn append_model_fit_lines(
                 let _ = writeln!(
                     output,
                     "      reason: {memory_label} {} meets recipe minimum {}",
-                    format_gib(available),
-                    format_gib(f64::from(required))
+                    format_gib(available, GibRounding::Floor),
+                    format_gib(f64::from(required), GibRounding::Ceil)
                 );
                 // The row a user acts on, and the last place this qualification
                 // was missing. `assess_model_readiness` answers `Degraded` for
@@ -1034,8 +987,8 @@ fn append_model_fit_lines(
                 let _ = writeln!(
                     output,
                     "      reason: {memory_label} {} is below recipe minimum {}",
-                    format_gib(available),
-                    format_gib(f64::from(required))
+                    format_gib(available, GibRounding::Floor),
+                    format_gib(f64::from(required), GibRounding::Ceil)
                 );
                 // An integrated GPU's pool is BIOS and driver policy, not a
                 // card, so "use a GPU with at least N" is advice its owner
@@ -1046,14 +999,14 @@ fn append_model_fit_lines(
                     writeln!(
                         output,
                         "      action: choose a recipe with min_gpu_mem <= {} -- the figure above is the pool this machine allows its integrated graphics, not a card that can be swapped for a larger one",
-                        format_gib(available)
+                        format_gib(available, GibRounding::Floor)
                     )
                 } else {
                     writeln!(
                         output,
                         "      action: choose a recipe with min_gpu_mem <= {} or use a GPU with at least {} before serving",
-                        format_gib(available),
-                        format_gib(f64::from(required))
+                        format_gib(available, GibRounding::Floor),
+                        format_gib(f64::from(required), GibRounding::Ceil)
                     )
                 };
                 append_manual_alternative_lines(output, recipe, gpu_memory_gib);
@@ -1090,7 +1043,6 @@ fn append_model_fit_lines(
     }
 }
 
-#[allow(dead_code)]
 fn append_manual_alternative_lines(
     output: &mut String,
     recipe: &ModelRecipeRecord,
@@ -1121,7 +1073,6 @@ fn append_manual_alternative_lines(
 /// predicate and the wording: `/model` asks only whether the VRAM minimum is
 /// met, while `diagnose --model` asks the whole readiness question, and each is
 /// right for its own report.
-#[allow(dead_code)]
 fn manual_alternative_recommendations(
     recipe: &ModelRecipeRecord,
     gpu_memory_gib: Option<f64>,
@@ -1147,7 +1098,10 @@ fn manual_alternative_recommendations(
                 candidate_ref,
                 candidate.min_gpu_mem_gb.map_or_else(
                     || "CPU-only".to_owned(),
-                    |value| format!("{} min GPU", format_gib(f64::from(value)))
+                    |value| format!(
+                        "{} min GPU",
+                        format_gib(f64::from(value), GibRounding::Ceil)
+                    )
                 )
             )
         } else {
@@ -1157,7 +1111,6 @@ fn manual_alternative_recommendations(
     .collect()
 }
 
-#[allow(dead_code)]
 fn recipe_is_manual_fit(recipe: &ModelRecipeRecord, gpu_memory_gib: Option<f64>) -> bool {
     match recipe.min_gpu_mem_gb {
         None => true,
@@ -1172,7 +1125,6 @@ fn once_per_call(probe: impl Fn() -> bool) -> impl Fn() -> bool {
     move || *cached.get_or_init(&probe)
 }
 
-#[allow(dead_code)]
 fn append_model_engine_support_lines(
     output: &mut String,
     recipe: &ModelRecipeRecord,
@@ -1230,7 +1182,6 @@ fn append_model_engine_support_lines(
     );
 }
 
-#[allow(dead_code)]
 const fn model_registry_adapter_availability_note(
     ruled_out: PlatformRuleOut,
 ) -> Option<&'static str> {
@@ -1251,12 +1202,10 @@ const fn model_registry_adapter_availability_note(
 /// One definition, shared with `rocm diagnose --model`: a model named in a
 /// suggestion has to be a string the user can paste back into `rocm serve`, and
 /// two answers to "what do I call this recipe" is one too many.
-#[allow(dead_code)]
 fn recipe_display_ref(recipe: &ModelRecipeRecord) -> &str {
     rocm_core::model_readiness::recipe_display_ref(recipe)
 }
 
-#[allow(dead_code)]
 fn preferred_engine_action_target(
     recipe: &ModelRecipeRecord,
     host_gpu: &std::cell::OnceCell<rocm_core::HostGpuSummary>,
@@ -1275,7 +1224,6 @@ fn preferred_engine_action_target(
     crate::serve_engine_select::select_serve_engine(None, None, Some(recipe), Some(host)).engine
 }
 
-#[allow(dead_code)]
 fn model_registry_reason(reason: String) -> String {
     reason
         .replace(
@@ -1288,15 +1236,6 @@ fn model_registry_reason(reason: String) -> String {
         )
 }
 
-#[allow(dead_code)]
-fn format_gib(value: f64) -> String {
-    if (value.fract()).abs() < f64::EPSILON {
-        format!("{value:.0} GiB")
-    } else {
-        format!("{value:.1} GiB")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1307,107 +1246,6 @@ mod tests {
 
     use super::*;
     use crate::tests::test_paths;
-
-    /// Just below a unit boundary the value rounds up to a full 1024 of the
-    /// SMALLER unit, which has to be reported as 1.0 of the larger one — the
-    /// same defect `rocm_core::format_bytes` had. Each pair is the last input
-    /// that still belongs to the smaller unit and the first that `{:.1}` rounds
-    /// up to 1024.0 of it; the second used to print "1024.0 KiB" / "1024.0 MiB".
-    #[test]
-    fn format_bytes_steps_up_instead_of_printing_1024_of_the_smaller_unit() {
-        assert_eq!(format_bytes(1023), "1023 bytes");
-        assert_eq!(format_bytes(1024), "1.0 KiB");
-        assert_eq!(format_bytes(1_048_524), "1023.9 KiB");
-        assert_eq!(format_bytes(1_048_525), "1.0 MiB");
-        assert_eq!(format_bytes(1_048_575), "1.0 MiB");
-        assert_eq!(format_bytes(1_048_576), "1.0 MiB");
-        assert_eq!(format_bytes(1_073_689_395), "1023.9 MiB");
-        assert_eq!(format_bytes(1_073_689_396), "1.0 GiB");
-        assert_eq!(format_bytes(1_073_741_823), "1.0 GiB");
-        // GiB is the top unit: nothing to promote to, so 1024 GiB stays in it.
-        assert_eq!(format_bytes(1_099_511_627_776), "1024.0 GiB");
-    }
-
-    /// The units `format_bytes` prints, smallest first.
-    const BYTE_UNITS: [&str; 4] = ["bytes", "KiB", "MiB", "GiB"];
-
-    /// Byte counts that actually visit the unit boundaries. A uniform `u64`
-    /// almost always lands far above the top unit, so on its own it never
-    /// samples the band where `{:.1}` rounding reaches 1024.0. The other arms
-    /// draw uniformly within one unit's range, and from a window just below
-    /// each rounded boundary (KiB→MiB, MiB→GiB) that scales with the boundary,
-    /// as the band does — see `rocm_core::disk_space`'s generator for the full
-    /// reasoning.
-    fn byte_count_strategy() -> impl proptest::strategy::Strategy<Value = u64> {
-        use proptest::prelude::*;
-        prop_oneof![
-            any::<u64>(),
-            (0u32..=3).prop_flat_map(|exponent| {
-                let low = if exponent == 0 {
-                    0
-                } else {
-                    1024u64.pow(exponent)
-                };
-                low..1024u64.pow(exponent + 1)
-            }),
-            (2u32..=3).prop_flat_map(|exponent| {
-                let boundary = 1024u64.pow(exponent);
-                (boundary - boundary / 16384)..=(boundary + 1)
-            }),
-        ]
-    }
-
-    proptest::proptest! {
-        /// A size is rendered in the unit it belongs to, which has two edges.
-        ///
-        /// Upper: below the top unit, the printed mantissa is under 1024.0 —
-        /// otherwise the size is shown in a unit it has outgrown.
-        ///
-        /// Lower: above `bytes`, the printed mantissa is at least 1.0, and the
-        /// next smaller unit would have printed 1024.0 or more — otherwise the
-        /// size was promoted before it reached a whole unit.
-        ///
-        /// Both edges compare the mantissa as printed, in tenths: that is the
-        /// quantity a reader sees, so it is the one the scaling has to decide on.
-        #[test]
-        fn format_bytes_renders_a_size_in_its_own_unit(
-            bytes in byte_count_strategy(),
-        ) {
-            let rendered = format_bytes(bytes);
-            let (value, unit) = rendered
-                .split_once(' ')
-                .expect("rendered size is `<number> <unit>`");
-            let value: f64 = value.parse().expect("numeric part parses");
-            let tenths = (value * 10.0).round();
-            let exponent = BYTE_UNITS
-                .iter()
-                .position(|name| *name == unit)
-                .expect("rendered unit is one of the known units");
-            if exponent + 1 < BYTE_UNITS.len() {
-                proptest::prop_assert!(
-                    tenths < 10_240.0,
-                    "{bytes} rendered as {rendered}, which should have been \
-                     promoted to the next unit",
-                );
-            }
-            if exponent > 0 {
-                proptest::prop_assert!(
-                    tenths >= 10.0,
-                    "{bytes} rendered as {rendered}, which was promoted before \
-                     it reached a whole unit",
-                );
-                // Dividing by a power of two is exact, so this is the value the
-                // smaller unit would have printed, not an approximation of it.
-                let smaller = (1..exponent).fold(bytes as f64, |value, _| value / 1024.0);
-                proptest::prop_assert!(
-                    (smaller * 10.0).round() >= 10_240.0,
-                    "{bytes} rendered as {rendered}, but still fits the smaller \
-                     unit as {smaller:.1} {}",
-                    BYTE_UNITS[exponent - 1],
-                );
-            }
-        }
-    }
 
     #[test]
     fn model_catalog_platform_heading_marks_the_host_gpu_in_ascii() {
@@ -2042,7 +1880,9 @@ mod tests {
             source: ModelRecipeRegistrySource::SignedIndex {
                 index_path: PathBuf::from("/etc/rocm/recipes.json"),
                 signature_path: PathBuf::from("/etc/rocm/recipes.json.sig"),
-                public_key_path: PathBuf::from("/etc/rocm/recipes.pub"),
+                public_key: rocm_core::TrustKeySource::EnvPath(PathBuf::from(
+                    "/etc/rocm/recipes.pub",
+                )),
             },
         };
         assert_eq!(
@@ -2053,6 +1893,29 @@ mod tests {
         // carry non-ASCII punctuation that mojibakes on a Windows OEM code page.
         assert!(model_catalog_header(&builtin).is_ascii());
         assert!(model_catalog_header(&configured).is_ascii());
+    }
+
+    #[test]
+    fn the_source_line_of_a_signed_index_names_its_key_file() {
+        let registry = ModelRecipeRegistry {
+            recipes: Vec::new(),
+            platforms: Vec::new(),
+            source: ModelRecipeRegistrySource::SignedIndex {
+                index_path: PathBuf::from("/etc/rocm/recipes.json"),
+                signature_path: PathBuf::from("/etc/rocm/recipes.json.sig"),
+                public_key: rocm_core::TrustKeySource::EnvPath(PathBuf::from(
+                    "/etc/rocm/recipes.pub",
+                )),
+            },
+        };
+        let mut output = String::new();
+        append_model_recipe_registry_source(&mut output, &registry);
+
+        assert_eq!(
+            output,
+            "  source: signed model recipe index path=/etc/rocm/recipes.json \
+             signature=/etc/rocm/recipes.json.sig public_key=/etc/rocm/recipes.pub\n"
+        );
     }
 
     #[test]
@@ -2097,6 +1960,46 @@ mod tests {
             rendered.is_ascii(),
             "rocm model --verbose output must be ASCII-only; non-ASCII punctuation renders \
              as mojibake on a Windows console using the OEM code page (ROCMAI-543): {rendered}"
+        );
+    }
+
+    /// The artifact size is worded by the shared byte formatter: a count under
+    /// 1 KiB in `B`, a terabyte in `TiB` (it used to read `1024.0 GiB`), and an
+    /// unrecorded size as `<unknown>`.
+    #[test]
+    fn model_recipe_artifact_sizes_use_the_shared_byte_units() {
+        let artifact = |id: &str, size_bytes: Option<u64>| rocm_core::ModelRecipeArtifactRecord {
+            artifact_id: id.to_owned(),
+            kind: "huggingface".to_owned(),
+            uri: format!("https://huggingface.co/example/{id}"),
+            revision: None,
+            sha256: None,
+            size_bytes,
+            license: None,
+            gated: None,
+            quantization: None,
+            engines: Vec::new(),
+            source_policy: None,
+        };
+        let mut recipe = resolve_builtin_model_recipe("qwen").expect("qwen recipe");
+        recipe.artifacts = vec![
+            artifact("tiny", Some(512)),
+            artifact("huge", Some(1_099_511_627_776)),
+            artifact("unrecorded", None),
+        ];
+        let mut output = String::new();
+
+        append_model_artifact_lines(&mut output, &recipe, None);
+
+        assert!(
+            output.contains("artifact tiny ") && output.contains("size=512 B "),
+            "{output}"
+        );
+        assert!(output.contains("size=1.0 TiB "), "{output}");
+        assert!(output.contains("size=<unknown> "), "{output}");
+        assert!(
+            !output.contains("1024.0 GiB") && !output.contains("512 bytes"),
+            "{output}"
         );
     }
 
@@ -2183,6 +2086,47 @@ mod tests {
         assert!(rendered.contains("system_ram_fit: below_recommendation"));
         assert!(rendered.contains("host RAM 32 GiB is below recipe recommendation 64 GiB"));
         assert!(rendered.contains("host with at least 64 GiB system RAM for smoother serving"));
+    }
+
+    /// A host that reports 15.98 GiB is below a 16 GiB recommendation, so the
+    /// line must not print it as `16.0 GiB` beside the `16 GiB` it falls short
+    /// of; the fit state on the line above says the same thing it does.
+    #[test]
+    fn host_ram_just_under_a_recommendation_is_not_printed_as_meeting_it() {
+        let rendered =
+            render_model_registry_verbose_text_with_context_and_host(None, None, Some(15.98));
+
+        assert!(
+            rendered.contains("host RAM 15.9 GiB is below recipe recommendation 16 GiB"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("host RAM 16.0 GiB"), "{rendered}");
+        assert!(
+            !rendered.contains("host RAM 15.9 GiB meets recipe recommendation 16 GiB"),
+            "{rendered}"
+        );
+    }
+
+    /// A card that reports 11.98 GiB is below a 12 GiB minimum, so neither the
+    /// reason nor the advice may print it as `12.0 GiB`: the advice would offer
+    /// recipes needing up to 12 GiB to a card that cannot run them.
+    #[test]
+    fn gpu_memory_just_under_a_minimum_is_not_printed_as_meeting_it() {
+        let rendered = render_model_registry_verbose_text_with_context_and_host(
+            None,
+            Some(ListingGpuMemory::dedicated(11.98)),
+            None,
+        );
+
+        assert!(
+            rendered.contains("aggregate GPU VRAM 11.9 GiB is below recipe minimum 12 GiB"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("choose a recipe with min_gpu_mem <= 11.9 GiB"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("12.0 GiB"), "{rendered}");
     }
 
     #[test]

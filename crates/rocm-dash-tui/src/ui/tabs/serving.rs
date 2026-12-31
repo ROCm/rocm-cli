@@ -14,6 +14,7 @@ use ratatui::layout::Rect;
 
 use super::pane::{self, Verb};
 use crate::app::{AppState, KeyAction};
+use crate::ui::service_hints;
 use crate::ui::theme::Theme;
 
 /// The Serving Actions list, in display order. The last row is display-only.
@@ -59,7 +60,7 @@ pub const VERBS: &[Verb] = &[
             "Stop or restart it (asks first)",
             "Watch the lifecycle job complete",
         ],
-        cmd: "rocm services …",
+        cmd: service_hints::SERVICES_FAMILY_LABEL,
         read_only: false,
         badge: None,
     },

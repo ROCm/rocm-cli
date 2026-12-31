@@ -29,8 +29,9 @@ use crate::gguf_source::{
     GgufRef, GgufSource, NotProbed, QuantProbeOutcome, RepositoryProbe, is_safe_variant,
     parse_gguf_ref,
 };
+use crate::human_format::{GibRounding, format_gib};
 use crate::model_readiness::{
-    ContextRequest, DEFAULT_CONTEXT_SIZE, HostFacts, ModelReadiness, UndeterminedReason, format_gib,
+    ContextRequest, DEFAULT_CONTEXT_SIZE, HostFacts, ModelReadiness, UndeterminedReason,
 };
 use serde::{Deserialize, Serialize};
 
@@ -574,13 +575,13 @@ fn apply_repository_fit(readiness: &mut ModelReadiness, fit: RepositoryFit) {
                 "{SHARED_POOL_OPENING}{offered} MiB ({}) in total; that is a ceiling it shares \
                  with the operating system, and memory other processes already hold is not \
                  subtracted -- every verdict above is against that figure",
-                format_gib(available)
+                format_gib(available, GibRounding::Floor)
             )
         } else {
             format!(
                 "{DEDICATED_VRAM_OPENING}{offered} MiB ({}) in total; memory other processes \
                  already hold is not subtracted -- every verdict above is against that figure",
-                format_gib(available)
+                format_gib(available, GibRounding::Floor)
             )
         });
     }
@@ -758,7 +759,7 @@ fn looks_like_quantization(segment: &str) -> bool {
 fn file_size(bytes: Option<u64>) -> String {
     bytes.map_or_else(
         || "size unknown".to_owned(),
-        |size| format_gib(size as f64 / GIB),
+        |size| format_gib(size as f64 / GIB, GibRounding::Floor),
     )
 }
 

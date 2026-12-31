@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The MCP stdio server of `rocmd`.
+
 use crate::common;
 use crate::host_snapshot;
 use crate::mcp_argv::{

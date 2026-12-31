@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Exponential backoff helper for reconnect loops. Ported from ctux pattern.
+//! Exponential backoff for reconnect loops.
 
 use std::time::Duration;
 

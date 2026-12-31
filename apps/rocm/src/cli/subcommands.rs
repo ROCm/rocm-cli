@@ -7,16 +7,11 @@
 //! `runtimes`, `storage`, `comfyui`, `services`, `automations`, `config` and
 //! `setup`.
 //!
-//! A pure relocation out of [`super`], which keeps `Cli` and the root
-//! `Command` these verbs hang off, and re-exports everything here so every
-//! caller still reaches them as `crate::ServicesCommand` and so on.
-//! Declaration order is unchanged, because it sets the order of each
-//! command's help list.
+//! Declaration order is load-bearing, because it sets the order of each command's
+//! help list. The root `Command` these verbs hang off is in [`super`].
 
 use super::SUPPORTED_ENGINES;
-use crate::cli_args::{
-    InstallFormat, PermissionsModeArg, Provider, TelemetryModeArg, WatcherModeArg,
-};
+use crate::cli_args::{InstallFormat, Provider, TelemetryModeArg, WatcherModeArg};
 use crate::service_records::DEFAULT_SERVICE_PRUNE_MIN_AGE_HOURS;
 use crate::therock::TheRockChannel;
 use crate::{comfyui, storage};
@@ -74,6 +69,7 @@ rocm install sdk --channel nightly --build-date 2026-08-19\n  \
 rocm install sdk --family gfx1100 --dry-run\n  \
 rocm install sdk --version 7.14.1 --family gfx110X-all\n  \
 rocm install sdk --devel\n  \
+rocm install sdk --verbose\n  \
 rocm install sdk --version 10.0.0 --python-version 3.12")]
     Sdk {
         /// TheRock ROCm SDK channel to install from.
@@ -146,6 +142,17 @@ rocm install sdk --version 10.0.0 --python-version 3.12")]
         /// made from them, as not resolved.
         #[arg(long)]
         dry_run: bool,
+        /// Also print the install's details: where the packages came from, the
+        /// resolved package list and the folders and manifest it wrote.
+        ///
+        /// Without it a finished install prints a short summary: the version
+        /// and GPU family installed, that it is now the active runtime, and
+        /// what to run next. It comes after the install's other output, such as
+        /// an engine install and any notice about something the install did to
+        /// your machine. `--dry-run` always prints the whole plan, with or
+        /// without this flag.
+        #[arg(long)]
+        verbose: bool,
         /// Approve replacing the current active default ROCm runtime (and
         /// required system-package installs such as OpenMPI for vLLM) without
         /// prompting; required outside an interactive terminal whenever a
@@ -281,6 +288,12 @@ undo more than one activation."
         yes: bool,
     },
     /// Remove a ROCm runtime from ROCm CLI.
+    ///
+    /// ComfyUI installs into the runtime's own folder, so removing a runtime
+    /// that holds one also removes ComfyUI and your data in it. The plan names
+    /// both. The uninstall is refused while a ComfyUI runs from the runtime, or
+    /// while its saved run record cannot be parsed, until `rocm comfyui stop`
+    /// has been run (it says what to do first if something still answers).
     #[command(alias = "remove")]
     Uninstall {
         /// Runtime key or friendly runtime selector.
@@ -337,6 +350,16 @@ pub(crate) enum StorageCommand {
         json: bool,
     },
     /// Remove older ROCm installs, keeping the most recent ones.
+    ///
+    /// A ComfyUI installed inside an old install is removed with that install,
+    /// along with your data in it; the plan names both. An install is left in
+    /// place, and the plan says why, while a ComfyUI runs from it or its saved
+    /// run record cannot be parsed, until `rocm comfyui stop` has been run (it
+    /// says what to do first if something still answers).
+    ///
+    /// An install that cannot be removed once the plan is confirmed (a ComfyUI
+    /// started in it meanwhile, say) is reported with the reason and does not
+    /// stop the others; the command removes the rest and exits with code 1.
     #[command(name = "remove-old-installs", alias = "remove-old-runtimes")]
     RemoveOldInstalls {
         /// How many recent installs to keep for each channel, format, GPU
@@ -472,6 +495,17 @@ pub(crate) enum ServicesCommand {
     /// pin when the alignment failed and `rocm serve` fell back to it, so after a
     /// fallback it can differ from the active runtime's. `rocm runtimes list`
     /// shows each runtime's version and which one is active.
+    ///
+    /// `--json` prints the stored records. A field with no value is `null`,
+    /// except these keys, which a record leaves out until it has a value for them:
+    /// `served_model_id`, `backend_rocm_version`, `anthropic_endpoint_url`,
+    /// `anthropic_endpoint_mode`, `settled_stop_unix_ms` and
+    /// `relaunch_started_unix_ms`. Read a missing one as unknown.
+    /// `relaunch_started_unix_ms` is written by `rocm services restart`, between
+    /// stopping a server and recording its replacement. `settled_stop_unix_ms`
+    /// is written once a requested stop is confirmed, and whichever of
+    /// `rocm services stop`, a later `rocm services list`, `rocm dash` or the
+    /// daemon sees the stopped processes first is the one that writes it.
     List {
         /// Include failed, stopped, and old service records.
         #[arg(short, long)]
@@ -647,11 +681,6 @@ pub(crate) enum ConfigCommand {
     SetTelemetry {
         /// Telemetry mode.
         mode: TelemetryModeArg,
-    },
-    /// Choose the assistant permissions mode (ask vs full access).
-    SetPermissions {
-        /// Permissions mode.
-        mode: PermissionsModeArg,
     },
     /// Choose the provider used for ambiguous natural-language plans.
     SetPlannerProvider {

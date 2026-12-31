@@ -7,17 +7,7 @@
 //! `rocm runtimes activate` and `rocm runtimes rollback` change which runtime
 //! the *next* launch uses. A server that is already running keeps serving on
 //! the runtime it started with, and this module is what lets the CLI say so
-//! from state rather than from a fixed note: it reads the live service records,
-//! classifies each against the runtime being activated, renders that as the
-//! service half of the activation report, and — behind `--restart-services
-//! --yes` — moves the stale ones onto the new runtime.
-//!
-//! Full domain extraction per `docs/architecture.md`: this file owns
-//! [`ServiceRuntimeState`], [`RuntimeServiceEntry`], [`FailedServiceRestart`],
-//! [`RuntimeServiceReconciliation`] and [`ServiceRuntimePin`]. `RuntimesCommand`
-//! lives in `cli.rs` (part of the `Command`/`Cli` clap definition); `fn
-//! runtimes()` itself lives in `runtimes_cmd.rs`, which calls back into this
-//! file via `crate::runtime_services`.
+//! from the live service records rather than from a fixed note.
 
 use std::fmt::Write as _;
 
@@ -28,6 +18,7 @@ use rocm_core::{AppPaths, ManagedServiceRecord};
 use crate::engine_install_env::{engine_manages_own_runtime, runtime_manifest_for_selector};
 use crate::managed_service_status::{load_managed_services, managed_service_is_live};
 use crate::service_control::restart_internal_managed_service;
+use crate::service_hints::{self, ServiceRef};
 use crate::services_text::load_managed_service;
 use crate::shell_quote::shell_quote;
 use crate::therock;
@@ -287,10 +278,10 @@ pub(crate) fn render_runtime_service_reconciliation(
         for entry in &services.unconfirmed {
             let _ = writeln!(
                 output,
-                "    - {} status={} (check `rocm services logs {}` if it does not come up)",
+                "    - {} status={} (check `{}` if it does not come up)",
                 entry.service_id,
                 entry.status,
-                shell_quote(&entry.service_id)
+                service_hints::services_logs_hint(&entry.service_id)
             );
         }
     }
@@ -659,8 +650,9 @@ pub(crate) fn bail_on_failed_service_restarts(
     }
     let _ = write!(
         message,
-        " Check `rocm services logs <id>`, then `rocm services restart <id> --yes` once the cause \
-         is fixed."
+        " Check `{}`, then `{}` once the cause is fixed.",
+        service_hints::services_logs_hint(ServiceRef::Placeholder),
+        service_hints::service_action_hint("restart", ServiceRef::Placeholder)
     );
     bail!(message);
 }

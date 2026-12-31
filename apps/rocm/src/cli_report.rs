@@ -3,14 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Shared formatter for the "headline, then indented `key: value` details"
-//! convention already used ad hoc across the CLI (SDK install success,
-//! service stop/restart, runtime activation). Every action a user approves
-//! should produce an equally clear reaction; this gives commands a single
-//! place to build that reaction instead of hand-rolling `println!`/`writeln!`
-//! sequences.
-//!
-//! It also holds [`JsonOrText`] and [`print_json_or_text`], the one way a
-//! command with a `--json` flag prints a single value as either JSON or text.
+//! convention. An action a user approves should get an equally clear reaction;
+//! this gives commands one place to build that reaction instead of hand-rolling
+//! `println!`/`writeln!` sequences.
 
 use std::fmt::Write as _;
 
@@ -80,8 +75,16 @@ pub(crate) fn write_marked_row(
 /// one value with one text rendering. When the text needs a parameter (a row
 /// limit, a note about how the value was gathered), put it in a small borrowing
 /// view struct that serializes as the value and implements this trait. Output
-/// that streams, has a different shape in each mode, or interleaves other work
-/// (side effects, audit events) with the printing stays hand-written.
+/// that streams, or that interleaves other work (side effects, audit events)
+/// with the printing, stays hand-written. A command whose text form is built
+/// separately from the JSON value (it gathers other data, or does work the JSON
+/// form must not) keeps its own branch on the flag but prints the JSON through
+/// [`print_json`], or [`write_json`] where it writes to a writer it is given,
+/// so every `--json` document is written the same way. Those two have no
+/// ASCII-safe override like [`JsonOrText::render_json`], so a command whose JSON
+/// has to stay ASCII implements this trait and overrides it, as `rocm diagnose`
+/// does. `examine`'s paths and `update`'s per-runtime messages go through
+/// `print_json` and carry whatever characters they hold, as they did before.
 pub(crate) trait JsonOrText: Serialize {
     fn render_text(&self) -> String;
 
@@ -102,14 +105,18 @@ pub(crate) trait JsonOrText: Serialize {
 /// Text mode does not render the JSON and JSON mode does not render the text.
 fn render_json_or_text(json: bool, value: &impl JsonOrText) -> Result<String> {
     if json {
-        let mut document = value
-            .render_json()
-            .context("failed to serialize the command output as JSON")?;
-        document.push('\n');
-        Ok(document)
+        json_document(value.render_json())
     } else {
         Ok(value.render_text())
     }
+}
+
+/// A rendered JSON document as it is written: the one place that ends it with
+/// a single newline and words the serialization failure.
+fn json_document(rendered: serde_json::Result<String>) -> Result<String> {
+    let mut document = rendered.context("failed to serialize the command output as JSON")?;
+    document.push('\n');
+    Ok(document)
 }
 
 fn write_json_or_text(
@@ -127,6 +134,23 @@ fn write_json_or_text(
 /// JSON a caller pipes stays clean.
 pub(crate) fn print_json_or_text(json: bool, value: &impl JsonOrText) -> Result<()> {
     write_json_or_text(&mut std::io::stdout().lock(), json, value)
+}
+
+/// Writes `value` to `writer` as one pretty JSON document followed by one
+/// newline, and nothing else. Like [`print_json_or_text`], the whole document is
+/// built before the first byte is written, so a value that fails to serialize
+/// leaves `writer` untouched.
+pub(crate) fn write_json(writer: &mut impl std::io::Write, value: &impl Serialize) -> Result<()> {
+    writer
+        .write_all(json_document(serde_json::to_string_pretty(value))?.as_bytes())
+        .context("failed to write the command output")
+}
+
+/// Prints `value` to stdout as one pretty JSON document. For a `--json`
+/// command whose text form is not a rendering of the same value, so it cannot
+/// implement [`JsonOrText`]; see there for which to use.
+pub(crate) fn print_json(value: &impl Serialize) -> Result<()> {
+    write_json(&mut std::io::stdout().lock(), value)
 }
 
 /// What [`print_json_or_text`] would print, for a caller that hands the output
@@ -196,6 +220,45 @@ mod tests {
             written(true, &sample),
             "{\n  \"name\": \"gpu\",\n  \"count\": 2\n}\n"
         );
+    }
+
+    fn written_json(value: &impl Serialize) -> String {
+        let mut output = Vec::new();
+        write_json(&mut output, value).expect("writing to a Vec succeeds");
+        String::from_utf8(output).expect("output is UTF-8")
+    }
+
+    /// The layout every `--json` command prints, byte for byte: two-space
+    /// indents, one newline at the end, a struct's declaration order rather than
+    /// sorted keys.
+    #[test]
+    fn write_json_lays_the_document_out_pretty() {
+        #[derive(Serialize)]
+        struct Document {
+            zebra: u32,
+            alpha: Vec<&'static str>,
+            empty: Vec<u32>,
+        }
+        let document = Document {
+            zebra: 1,
+            alpha: vec!["a", "b"],
+            empty: Vec::new(),
+        };
+        assert_eq!(
+            written_json(&document),
+            "{\n  \"zebra\": 1,\n  \"alpha\": [\n    \"a\",\n    \"b\"\n  ],\n  \"empty\": []\n}\n"
+        );
+    }
+
+    /// A command that moves between `print_json` and `print_json_or_text` keeps
+    /// its bytes: both end a pretty document the same way.
+    #[test]
+    fn write_json_matches_the_json_form_of_json_or_text() {
+        let sample = Sample {
+            name: "gpu",
+            count: 2,
+        };
+        assert_eq!(written_json(&sample), written(true, &sample));
     }
 
     #[test]
@@ -317,6 +380,28 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn write_json_failures_are_errors_and_write_nothing() {
+        let mut output = Vec::new();
+        let error = write_json(&mut output, &Unserializable)
+            .expect_err("an unserializable value must fail");
+        assert!(output.is_empty(), "nothing is written on failure");
+        let chain = format!("{error:#}");
+        assert!(
+            chain.contains("failed to serialize") && chain.contains("deliberately unserializable"),
+            "unexpected error: {chain}"
+        );
+        let sample = Sample {
+            name: "gpu",
+            count: 2,
+        };
+        let error = write_json(&mut BrokenPipe, &sample).expect_err("a failed write must surface");
+        assert!(
+            format!("{error:#}").contains("failed to write the command output"),
+            "unexpected error: {error:#}"
+        );
     }
 
     #[test]

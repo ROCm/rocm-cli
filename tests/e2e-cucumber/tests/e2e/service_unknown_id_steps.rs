@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Steps for commands that name a local server with no record.
+//! Steps for `service_unknown_id.feature`: commands that name a local server with no
+//! record.
 //!
 //! Black-box: nothing is planted, so the isolated data dir has no record for
 //! the id; the steps run the real binary and check its exit code, its error

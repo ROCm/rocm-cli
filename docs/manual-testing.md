@@ -215,9 +215,16 @@ Expected result:
   `--approve-replacing-active-default` as the flag to add.
 - With `--approve-replacing-active-default`, the install proceeds without
   asking and prints a line crediting that flag by name — not `--yes`.
+- A finished install ends with two lines: `Installed ROCm SDK <version> for
+  <family> (now the active runtime).` and an indented ``next step: run `rocm help` ...``.
+  The version and family match the active runtime's row in `rocm runtimes list`,
+  and the package plan (`package_specs:`, `site_packages:`, `manifest:`) is not
+  printed. With `--verbose` it is printed, and the install still ends with those
+  two lines.
 - `rocm install sdk ... --dry-run` never prompts, whatever the active default
   is: the preview stops before the consent gate. It does refuse what the install
-  would refuse before that gate: see the no-GPU line below.
+  would refuse before that gate: see the no-GPU line below. It prints its whole
+  plan with or without `--verbose`.
 - Which source a preview reads follows the request, and the plan's
   `canonical_source:`, `index_url:` and `source_layout_generation:` lines say so.
   With no pin, `--channel release --family gfx1200` reads
@@ -260,15 +267,33 @@ Expected result:
   preview again, and it prints the complete plan; so does a preview with
   `ROCM_CLI_UV_BINARY` naming a `uv`.
 - On the same host, with a wheel runtime registered whose manifest records no
-  usable Python, `rocm update` (also `--json`, `--dry-run`, and the check the
-  CLI runs at startup) still reports. The text report gives the runtime's
-  verdict and a `python_note:` line saying an update would use `uv` to install
-  the managed Python, which the check did not do. Afterwards the data folder has
-  no `tools` folder and the config folder has no `config.json`. That holds for a
-  canonical-layout runtime; for a ROCm 10 or newer runtime the check still
-  resolves the package versions with `uv` and can fetch the managed `uv` into the
-  data folder, though never a Python. `rocm update --apply` on the same host does
-  prepare the Python, since the install needs it.
+  usable Python, `rocm update` (also `--json` and `--dry-run`) still reports.
+  The text report gives the runtime's verdict and a `python_note:` line saying
+  an update would use `uv` to install the managed Python, which the report did
+  not do. Afterwards the data folder has no `tools` folder and the config folder
+  has no `config.json`. That holds for a canonical-layout runtime; for a ROCm 10
+  or newer runtime these still resolve the package versions with `uv` and can
+  fetch the managed `uv` into the data folder, and `uv` itself downloads a
+  Python to run the compile when the machine has none (into the `python` folder
+  of the data folder, or the one `UV_PYTHON_INSTALL_DIR` names).
+  `rocm update --apply` on the same host does prepare the Python, since the
+  install needs it.
+- The check `rocm` runs before other commands (at most every 12 hours) prints
+  nothing and downloads no `uv` or Python. With the same runtime registered, no
+  check on record (no `therock/startup-update-check.json` in the cache folder)
+  and a file named `python3` on `PATH` that is not a working interpreter,
+  `rocm runtimes list` prints only its own listing, and afterwards the data
+  folder has no `tools` folder and no `python` folder (or, where
+  `UV_PYTHON_INSTALL_DIR` names one, that folder holds nothing new), and the
+  config folder has no `config.json`. With a ROCm 10 or newer runtime registered
+  and no `uv` installed, the check does not check it: the record reads
+  `"status": "error"` and says the runtime needs `uv`, and `rocm update` is what
+  checks that runtime (and can fetch `uv` to do it). With a `uv` installed, the
+  check runs it once, for `uv pip compile`, and tells it not to download a
+  Python: where the machine has a Python the record carries a verdict, and
+  where it has none `uv` cannot read an environment and the record reads
+  `"status": "error"`, with a message that starts "failed to resolve TheRock"
+  and does not carry `uv`'s own text, and the folders above are still empty.
 - With `ROCM_CLI_DISABLE_MANAGED_PYTHON_BOOTSTRAP=1`, or a
   `ROCM_CLI_MANAGED_PYTHON_VERSION` whose Python the layout does not accept
   (such as `3.13` for the canonical layout), on the same host the preview fails
@@ -294,8 +319,8 @@ Expected result:
   `libraries`, and `devel` only when `--devel` is passed), alongside pinned
   `torchaudio` from the TheRock index. For ROCm 10, the plan's
   `torchaudio_selection:` line says whether that torchaudio is the
-  hardware-verified build for the ROCm line (the vLLM ROCm 10.x row's exact
-  torchaudio pin, when that row has one) or the newest published one, which it
+  hardware-verified build for the ROCm line (the exact torchaudio pin in the
+  `rocm-core` torch stack table, when that line has one) or the newest published one, which it
   marks as not hardware-verified (a real install also logs that as a `Note:`).
   On a host with no detectable AMD GPU the preview prints its plan with
   `device_target: undetermined`, adds a `dry_run_refusal: a real install would
@@ -501,8 +526,8 @@ Expected result: every name under `exit_codes` also appears under
 `exit_code_descriptions` with a sentence of text. Both later commands exit `2`,
 the number `exit_codes.unknown_id` gives. The first prints a stderr line
 `Unknown fix-id: fix-does-not-exist`; the second prints a stderr line starting
-`error:` and never says `Unknown fix-id:`. A one-time `rocm:` notice (a moved
-uv cache, a migrated dashboard config) may come first on either. The
+`error:` and never says `Unknown fix-id:`. A one-time `rocm:` notice (a
+migrated dashboard config) may come first on either. The
 `unknown_id` description says exactly that. A different exit code for either,
 or a description that no longer mentions the malformed command line, is a
 regression. In PowerShell read the code with `$LASTEXITCODE` instead of `$?`.
@@ -581,7 +606,7 @@ Expected result:
   and `rocm services list` gains it once the server is up. After
   `rocm services restart`, the version is cleared and the next `rocm` command that
   reads the server (`rocm services list`) adopts the new process's, so the dashboard
-  can show none until then. The scenario `serve-89` in
+  can show none until then. The scenario `serve-91` in
   [model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature)
   covers the services-list row from a planted record, and each hop has a unit test:
   the engine's pin read (`backend_rocm_version` in
@@ -615,11 +640,21 @@ process is still up, the message names `rocm logs --service <service-id>` and
 `rocm services stop <service-id> --yes`, and `rocm services` still lists the
 server.
 
-If the llama.cpp server exits at start with an access violation (`0xC0000005`
-in `MSVCP140.dll`), the Visual C++ runtime on the machine is probably older than
-14.40. Run `rocm diagnose` and expect `fix-21-msvc-redist-outdated`. `rocm fix
-fix-21-msvc-redist-outdated` prints the update plan and changes nothing. After
-the update, restart Lemonade and repeat the serve command above.
+A llama.cpp backend that dies at start with an access violation (`0xC0000005`
+in `MSVCP140.dll`, from a Visual C++ runtime older than 14.40) no longer reaches
+a running server at all. `rocm engines install lemonade` and `rocm serve`
+test-run the backend with `--version` and `--list-devices` before trusting it,
+so the refusal arrives in seconds, naming the binary, the exit code in decimal
+and hexadecimal (or, on a Linux host where a signal killed the backend, the
+signal, which is what there is instead of an exit code), and
+`rocm fix fix-27-llamacpp-backend-crash` — whose Windows step is
+`fix-21-msvc-redist-outdated`, which prints the update plan and changes nothing.
+After the update, repeat the serve command above. A backend that starts but
+lists no GPU device is refused with a different message and no fix id, pointing
+at `rocm examine` and `rocm diagnose`. To get past either refusal on a host
+where it is wrong, set `ROCM_CLI_DISABLE_LEMONADE_BACKEND_TEST_RUN` (any value,
+the empty string included); the old behaviour returns with it — a readiness
+wait that runs out minutes later with no exit code anywhere.
 
 That server is in the background — `rocm serve` returns to the shell once it is
 ready — so stop it before continuing, or it keeps the GPU and port 11435:
@@ -1092,10 +1127,10 @@ Expected result:
   pointer, and the record shows `stopped`. A vLLM engine that logs a fatal error
   during startup (the lines are listed in
   [docs/vllm.md](vllm.md#fatal-engine-errors-during-startup)) gives up within seconds
-  of that line, not at the timeout, but `--wait` checks that the server is still
-  running only between its 45-second readiness passes, so the failure can arrive up
-  to about 45 seconds after the line. It names that log line instead of advising a
-  longer timeout.
+  of that line, not at the timeout, tears down its server and records the
+  failure. `--wait` checks that the server is still running on every poll, so
+  it notices on its next poll rather than up to a further readiness pass. It
+  names that log line instead of advising a longer timeout.
   A `--wait` on a server an earlier `rocm serve` launched names no cause when it dies
   and keeps the readiness-timeout advice.
   When the deployment summary is printed for such a launch, its heading and `status` row
@@ -1921,7 +1956,8 @@ rocm serve <model> --verbose
 
 Kill the engine from a second shell while the first is still streaming — on
 Windows, end the `rocm` child running `__engine-serve-http` in Task Manager; on
-Linux, `kill -9` that same pid (`rocm services list --all` names it).
+Linux, `kill -9` the `supervisor_pid` that `rocm services list --all --json`
+reports for the service (the text listing prints no pid).
 
 Expected result:
 
@@ -1929,11 +1965,22 @@ Expected result:
   not a bare `server process exited`;
 - it exits **non-zero** (`$LASTEXITCODE`, or `echo $?`);
 - `rocm services list --all` shows the record as `failed`, and `rocm services
-  logs <service-id>` ends with the engine's own error.
+  logs <service-id>` ends with the engine's own error. Killing that process
+  also kills the one that would write a `rocm:` note on how the server ended, so
+  there is none here.
+
+To see that note, serve with `--engine vllm` (Linux or WSL) and kill the vLLM
+server itself, the child of that process, after it has reported ready. On Linux
+that is the `engine_pid` that `rocm services list --all --json` reports for the
+service. The log then ends with a line like `rocm: vLLM server (pid <pid>) ended
+<n>s after it reported ready: signal: 9 (SIGKILL)`, and the record is `failed`.
+Only vLLM writes it.
 
 Then repeat, but stop it deliberately from the second shell with `rocm services
 stop <service-id>` instead of killing it. That is the control: the attached
-shell must exit **0** and report a stop rather than a crash.
+shell must exit **0** and report a stop rather than a crash. The log carries a
+`rocm: stop of service <service-id> requested by rocm (pid <pid>) at unix_ms=<n>`
+line, which is the stop being recorded and not a crash.
 
 On the record, expect the stop itself **not** to be what marks it `failed` — but
 do not read a `failed` record here as an automatic bug. The Lemonade and vLLM
@@ -2450,18 +2497,39 @@ Expected result:
   and `rocm comfyui install --runtime-id <key>`; once the cause is fixed, that
   command finishes the install and `rocm comfyui status` shows
   `installed: yes`.
+- With ComfyUI installed into a runtime ROCm CLI installed itself,
+  `rocm runtimes uninstall <runtime-key> --dry-run` names ComfyUI's folder and
+  your data in it as removed with the runtime. After `rocm comfyui start` it is
+  refused, and so is the dry run, naming `rocm comfyui stop`; once ComfyUI is
+  stopped the uninstall goes ahead, and `rocm comfyui status` then says nothing
+  is installed.
+- With the one-character `running.json` from above in place, the same uninstall
+  is refused because whether ComfyUI runs is unknown, and names
+  `rocm comfyui stop`; with something listening on `http://127.0.0.1:8188` it
+  says to stop what answers there first instead.
+  `rocm storage remove-old-installs` leaves such a runtime out of its plan and
+  says why. A runtime that holds no ComfyUI is removed either way.
 
 Interrupting the code swap itself is hard to time by hand; the unit test
 `interrupted_swap_converges_when_run_again` stops it at every step instead.
 
-For the stricter developer GPU test:
+For the stricter developer GPU test, run the nightly scenario `comfyui-24` from
+a source checkout on a host with an AMD GPU:
 
 ```powershell
-python scripts\comfyui_therock_gpu_test.py
+$env:E2E_INCLUDE_NIGHTLY = "1"
+cargo xtask e2e -- -n comfyui-24
 ```
 
-This test may download a small checkpoint and submit a cat image workflow
-through the ComfyUI HTTP API.
+The scenario works in a ROCm CLI state folder of its own, so it leaves your
+installed runtimes and ComfyUI alone; only the system packages that
+`rocm install sdk` itself may add are shared with the host. It installs a
+managed ROCm runtime and ComfyUI there, downloads a small checkpoint of about 2 GiB, starts ComfyUI,
+checks that it runs on the AMD GPU and not the CPU, and has it draw a picture
+through the ComfyUI HTTP API. The picture is saved under the results folder of
+`tests/e2e-cucumber`. A normal `cargo xtask e2e` run skips it. Name it with
+`-n` only on a GPU host: a name selection bypasses the gates that skip it
+elsewhere.
 
 ## 9. Optional Cloud Provider Key
 
@@ -2584,13 +2652,74 @@ Expected result:
   (`Scripts` on Windows) and run
   `/tmp/v/bin/rocm uninstall --dry-run --keep-config --keep-data --keep-cache`.
   A Windows `pipx` or `uv tool` launcher copied to a folder with no Python
-  environment around it is not recognised ([release-trust.md](release-trust.md)).
+  environment around it is not recognised.
 - On a home folder ROCm CLI never touched, the dry run says
   `Nothing managed by rocm-cli would be removed.` and leaves the home folder
   empty (scenario `uninstall-06`): run
   `HOME=$(mktemp -d) rocm uninstall --keep-binaries --dry-run`, then `ls -A`
   on that folder. It adds no line about how to remove anything (scenario
   `uninstall-09`).
+- On Linux or WSL, with the config folder a link to another folder that also
+  holds the cache (the layout of a config folder moved to a bigger disk,
+  scenario `uninstall-35`), the cache is left in place, and neither the review
+  nor the run calls it removed. Use a scratch home, so every folder is inside it:
+
+  ```bash
+  scratch=$(mktemp -d)
+  mkdir -p "$scratch/bigdisk/rocm/cache"
+  echo cached > "$scratch/bigdisk/rocm/cache/keep.txt"
+  ln -s "$scratch/bigdisk/rocm" "$scratch/.rocm"
+  env HOME="$scratch" ROCM_CLI_CONFIG_DIR="$scratch/.rocm" \
+    ROCM_CLI_DATA_DIR="$scratch/data" ROCM_CLI_CACHE_DIR="$scratch/.rocm/cache" \
+    rocm uninstall --keep-binaries --keep-data --yes
+  ls "$scratch/bigdisk/rocm/cache"   # expect keep.txt
+  ```
+
+  The review lists the config link for removal and says under `Left alone:`
+  that the cache is `behind the link` and `really at` the other folder, and that
+  you can delete it yourself; the run
+  prints `removed config` and no `removed cache` line. For the case where a
+  data folder holds the cache (scenario `uninstall-36`), make a fresh scratch
+  home as above and run the same command with the data folder set to where the
+  link points and `--keep-data` left out:
+
+  ```bash
+  env HOME="$scratch" ROCM_CLI_CONFIG_DIR="$scratch/.rocm" \
+    ROCM_CLI_DATA_DIR="$scratch/bigdisk/rocm" ROCM_CLI_CACHE_DIR="$scratch/.rocm/cache" \
+    rocm uninstall --keep-binaries --yes
+  ```
+
+  The review says under `Please review:` that the cache goes with the data
+  folder, and `"$scratch/bigdisk/rocm"` is gone afterwards.
+
+  For a cache written with a `..` before the link (scenario `uninstall-37`), which
+  the review does not match to the link, make a fresh scratch home and name the
+  folders so the cache path sorts after the link:
+
+  ```bash
+  scratch=$(mktemp -d)
+  mkdir -p "$scratch/bigdisk/rocm/cache" "$scratch/stepping-stone"
+  echo cached > "$scratch/bigdisk/rocm/cache/keep.txt"
+  ln -s "$scratch/bigdisk/rocm" "$scratch/linked-rocm"
+  env HOME="$scratch" ROCM_CLI_CONFIG_DIR="$scratch/linked-rocm" \
+    ROCM_CLI_DATA_DIR="$scratch/data" \
+    ROCM_CLI_CACHE_DIR="$scratch/stepping-stone/../linked-rocm/cache" \
+    rocm uninstall --keep-binaries --keep-data --yes
+  ls "$scratch/bigdisk/rocm/cache"   # expect keep.txt
+  ```
+
+  The review lists the cache for removal, since it does not see it behind the
+  link, and the run prints `removed config` and then
+  `warning: left cache … in place`, naming where the cache really is.
+
+  The other two outcomes for a folder cut off this way, `warning: could not check
+  whether … was removed` (the place the review recorded for it cannot be read)
+  and `warning: could not tell whether … was removed` (the review recorded no
+  place for it), need a place that cannot be read after the review or an entry
+  with no recorded place, which none of the layouts above produces. The unit
+  tests `an_entry_whose_recorded_location_cannot_be_read_is_not_reported_removed`
+  and `an_entry_with_no_recorded_place_is_not_reported_removed` in `uninstall.rs`
+  cover them; there is no manual run.
 - With a `rocm remote` session record that is refused (see *Remote session
   records* in section 4), the dry run warns that it `could not be used and may
   still name models running on remote machines`, names the file, and says
@@ -2800,18 +2929,14 @@ Linux or WSL with `bubblewrap` installed, and `isolation: native_restricted` on
 native Windows. The `install_sdk` call fails and names `--allow-mutation`, which
 only an explicit user approval may add.
 
-Known defect: anything in `rocmd` that captures `rocm`'s output through
-`run_rocm_capture_with_env` (every MCP tool that runs a `rocm` command, the
-`examine` call above among them, the `sandbox-run` tools `check_updates` and
-`driver_plan`, and the watchers that run them under a standalone `rocmd run`)
-fails with `unrecognized subcommand` from any `rocmd`
-outside a cargo `deps/` folder, the release bundle and `target/release/`
-included. Both commands still exit 0: `mcp-call` with the error inside an
-`isError: true` result, `sandbox-run` with `"ok": true`, `output.status` set to
-`"error"` and the message in `output.stderr`. `daemon_binary_path` in
-[binary_paths.rs](../crates/rocm-core/src/binary_paths.rs), which that capture
-spawns, finds the sibling `rocm` only inside `deps/` and otherwise runs `rocmd`
-itself. Until that is fixed, expect this failure rather than a result.
+The `examine` call answers with the full report: `isError` is `false` and the
+text has a `driver_status:` line. `rocmd` runs the `rocm` installed beside it
+for this and for every other tool that runs a `rocm` command, so it needs both
+binaries in one folder (the release bundle and `target/release/` have them).
+With no `rocm` beside it the call exits with an error that names the file it
+looked for. The scenario `examine-85` in
+[examine.feature](../tests/e2e-cucumber/features/examine.feature) covers the
+`examine` call.
 
 ## 13. Context-Size Estimate for a GGUF Model
 
@@ -2888,8 +3013,8 @@ Expected result:
   estimated, saying that only that many smallest are read in one command and to
   ask about one of them by name.
 - No `mmproj-*.gguf` appears as a quantization.
-- The whole thing finishes within two minutes, or says which quantizations the
-  budget did not reach.
+- The whole thing finishes within the budget `rocm diagnose --help` states under
+  `--model`, or says which quantizations the budget did not reach.
 - Asking about one of the quantizations by name (`<owner>/<repo>:<QUANT>`)
   gives the full breakdown for it, and its total agrees with that row.
 
@@ -3232,7 +3357,7 @@ Expected result:
 ## 19. Settings Changed From Several Terminals At Once
 
 Commands that change settings take turns on `config.json`, so none of them
-undoes another's change. Scenario `config-12` checks this on the mock lane; this
+undoes another's change. Scenario `config-11` checks this on the mock lane; this
 is the same check by hand. It runs on a scratch config, data and cache folder,
 set only inside the loops, so your own settings and audit log are untouched and
 your shell is left as it was. The scratch folder is removed at the end.
@@ -3243,8 +3368,7 @@ In PowerShell:
 $scratch = Join-Path $env:TEMP "rocm-config-race"
 $jobs = @(
   @('set-default-engine', 'lemonade', 'aim', 'default_engine'),
-  @('set-telemetry', 'local', 'off', 'telemetry.mode'),
-  @('set-permissions', 'ask', 'full-access', 'permissions.mode')
+  @('set-telemetry', 'local', 'off', 'telemetry.mode')
 ) | ForEach-Object {
   Start-Job -ArgumentList $_, $scratch -ScriptBlock {
     param($w, $scratch)
@@ -3292,7 +3416,6 @@ writer() {  # setter, its two values, where the setting sits in config.json
 }
 writer set-default-engine lemonade aim .default_engine &
 writer set-telemetry local off .telemetry.mode &
-writer set-permissions ask full-access .permissions.mode &
 wait
 ls "$scratch/config"
 rm -rf "$scratch"

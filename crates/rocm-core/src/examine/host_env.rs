@@ -7,10 +7,12 @@
 
 use super::Examination;
 use super::library_copies::libraries_on_ld_path;
+use crate::command_capture::CommandCapture;
 use crate::host_gpu::{
     CpuFacts, read_linux_cpu_facts, run_windows_system_query, windows_cpu_facts_with,
 };
-use crate::probe_exec::{MEDIUM, SHORT, read_host_text, run, truncate_to_chars};
+use crate::probe_exec::{MEDIUM, SHORT, ended_phrase, read_host_text, run};
+use crate::process::truncate_to_chars;
 use crate::{runtime_is_linux, runtime_is_windows};
 
 /// Environment variables that commonly steer (or break) ROCm/HIP runtime
@@ -40,6 +42,79 @@ const TRACKED_ENV_VARS: &[&str] = &[
     "PATH",
 ];
 
+/// The Windows version line `cmd /C ver` prints, with `program` and its limit as
+/// parameters so a test can run a stand-in on any host (`probe_os` reaches this
+/// only where `runtime_is_windows()` holds, which is fixed at compile time).
+///
+/// A run that timed out leaves the version empty ([`os_version_from`] says why).
+fn windows_os_version_with(
+    e: &mut Examination,
+    program: &str,
+    timeout: std::time::Duration,
+) -> String {
+    windows_os_version_from(e, &run(program, &["/C", "ver"], timeout), timeout)
+}
+
+/// [`windows_os_version_with`] on a finished run, so a test on any host can hand
+/// it an ending of its choosing.
+fn windows_os_version_from(
+    e: &mut Examination,
+    capture: &CommandCapture,
+    timeout: std::time::Duration,
+) -> String {
+    os_version_from(e, "cmd", "Windows version", capture, timeout)
+}
+
+/// The kernel build line `uname -v` prints, with `program` and its limit as
+/// parameters so a test can run a stand-in. It fills `os_version` as `cmd /C ver`
+/// does on Windows, so it ends the same ways: [`os_version_from`] is the one rule.
+fn linux_os_version_with(
+    e: &mut Examination,
+    program: &str,
+    timeout: std::time::Duration,
+) -> String {
+    let capture = run(program, &["-v"], timeout);
+    os_version_from(e, "uname", "kernel build version", &capture, timeout)
+}
+
+/// What `os_version` makes of a finished run of `program` that printed `what`.
+///
+/// A run that ended without an answer (a timeout, a failed wait or a signal)
+/// leaves the version empty, which reads as "not collected", rather than keep the
+/// half a line that arrived; the note says so, in the words of `ended_phrase`. It is a note
+/// and not a `probe_failures` entry because the version is informational, and an
+/// entry would grade the whole examination `degraded` for it. A run that exited
+/// `0` with output still arriving keeps its line and adds a note.
+///
+/// Unlike the `hipInfo.exe` and PowerShell reads, which use their output only
+/// from a run that exited `0`, this keeps what `program` printed after any ending
+/// that did answer, a non-zero exit included: both reads did so before the timeout
+/// was told apart, and the tests pin it. A signal ends a run without an answer
+/// here as it does for `id` and the package query (`ended_without_an_answer`); it
+/// is a Unix ending, so the Windows read reaches it only through a status that has
+/// neither a code nor a signal number.
+fn os_version_from(
+    e: &mut Examination,
+    program: &str,
+    what: &str,
+    capture: &CommandCapture,
+    timeout: std::time::Duration,
+) -> String {
+    if capture.outcome.ended_without_an_answer() {
+        e.notes.push(format!(
+            "{}; the {what} was not read",
+            ended_phrase(program, capture.outcome, timeout)
+        ));
+        return String::new();
+    }
+    if let Some(why) = capture.incomplete_output_note() {
+        e.notes.push(format!(
+            "{program} output may be incomplete ({why}); the {what} may be cut short"
+        ));
+    }
+    capture.stdout.trim().to_owned()
+}
+
 pub(super) fn probe_os(e: &mut Examination) {
     // The OS *version*, mirroring examine.py's `platform.version()`. This used
     // to hold `std::env::consts::OS`, which is the OS *name* and so merely
@@ -49,9 +124,9 @@ pub(super) fn probe_os(e: &mut Examination) {
     // an empty field reads as "not collected", while a wrong one would be
     // reasoned over by the diagnosis catalog.
     e.os_version = if runtime_is_linux() {
-        run("uname", &["-v"], SHORT).1.trim().to_owned()
+        linux_os_version_with(e, "uname", SHORT)
     } else if runtime_is_windows() {
-        run("cmd", &["/C", "ver"], SHORT).1.trim().to_owned()
+        windows_os_version_with(e, "cmd", SHORT)
     } else {
         String::new()
     };
@@ -698,10 +773,10 @@ pub(crate) const KERNEL_LOG_UNREADABLE: &str = "Neither `journalctl -k` nor `dme
 /// verdict nothing else consults.
 pub(super) fn probe_dmesg_amdgpu(e: &mut Examination) {
     let lines = DMESG_LINES_SCANNED.to_string();
-    let (status, out, _) = run("journalctl", &["-k", "--no-pager", "-n", &lines], MEDIUM);
-    record_kernel_log(e, (status, out), || {
-        let (status, out, _) = run("dmesg", &[], SHORT);
-        (status, out)
+    let journalctl = run("journalctl", &["-k", "--no-pager", "-n", &lines], MEDIUM);
+    record_kernel_log(e, (journalctl.succeeded(), journalctl.stdout), || {
+        let dmesg = run("dmesg", &[], SHORT);
+        (dmesg.succeeded(), dmesg.stdout)
     });
 }
 
@@ -709,20 +784,20 @@ pub(super) fn probe_dmesg_amdgpu(e: &mut Examination) {
 /// decision between the three outcomes can be driven on any host.
 ///
 /// Split out for the reason `probe_cpu_windows_with` is: the behaviour worth
-/// pinning is which answer each pair of exit statuses produces, and reaching it
+/// pinning is which answer each pair of endings produces, and reaching it
 /// through the real commands would mean planting a fake `journalctl` and a fake
 /// `dmesg` on `PATH` for a decision that is pure. `dmesg` is taken as a closure
 /// so it still does not run when `journalctl` already answered.
 ///
-/// Each answer is the `(exit status, stdout)` pair [`run`] returns, with its
-/// stderr dropped: nothing here reads it.
+/// Each answer is the `(succeeded, stdout)` pair of a [`run`], with its stderr
+/// dropped: nothing here reads it. `succeeded` is whether the run exited `0`.
 fn record_kernel_log(
     e: &mut Examination,
-    journalctl: (i32, String),
-    dmesg: impl FnOnce() -> (i32, String),
+    journalctl: (bool, String),
+    dmesg: impl FnOnce() -> (bool, String),
 ) {
-    let (status, out) = journalctl;
-    if status == 0 && journalctl_answered(&out) {
+    let (succeeded, out) = journalctl;
+    if succeeded && journalctl_answered(&out) {
         e.dmesg_amdgpu_tail = amdgpu_log_hits(&out);
         return;
     }
@@ -732,8 +807,8 @@ fn record_kernel_log(
     // status is what separates "could not read" from "read, and empty": a
     // permission-denied `dmesg` exits non-zero, where a host that booted
     // quietly exits 0 with nothing to show.
-    let (status, out) = dmesg();
-    if status != 0 {
+    let (succeeded, out) = dmesg();
+    if !succeeded {
         // Its own field, not a `probe_failures` entry: this probe runs on every
         // Linux host and only the APU unified-memory check reads it, so a
         // failure here must not re-grade an unrelated host to `degraded`. See
@@ -865,9 +940,9 @@ mod tests {
         // journalctl answered: its text is used and dmesg never runs.
         let mut read = linux_host_with_a_gpu();
         let mut dmesg_ran = false;
-        record_kernel_log(&mut read, (0, format!("{svm}\n")), || {
+        record_kernel_log(&mut read, (true, format!("{svm}\n")), || {
             dmesg_ran = true;
-            (0, String::new())
+            (true, String::new())
         });
         assert!(!dmesg_ran, "journalctl answered; dmesg must not be asked");
         assert_eq!(read.dmesg_amdgpu_tail, vec![svm.to_owned()]);
@@ -876,7 +951,7 @@ mod tests {
 
         // journalctl silent, dmesg answered with an empty log: read, and clean.
         let mut clean = linux_host_with_a_gpu();
-        record_kernel_log(&mut clean, (1, String::new()), || (0, String::new()));
+        record_kernel_log(&mut clean, (false, String::new()), || (true, String::new()));
         assert!(clean.dmesg_amdgpu_tail.is_empty());
         assert!(
             !clean.kernel_log_unreadable,
@@ -890,7 +965,9 @@ mod tests {
 
         // Neither would answer: the same empty tail, and the flag that says so.
         let mut restricted = linux_host_with_a_gpu();
-        record_kernel_log(&mut restricted, (1, String::new()), || (1, String::new()));
+        record_kernel_log(&mut restricted, (false, String::new()), || {
+            (false, String::new())
+        });
         assert!(restricted.dmesg_amdgpu_tail.is_empty());
         assert!(
             restricted.kernel_log_unreadable,
@@ -917,7 +994,7 @@ mod tests {
         let mut host = linux_host_with_a_gpu();
         assert_eq!(host.compute_status(), "ok", "baseline");
 
-        record_kernel_log(&mut host, (1, String::new()), || (1, String::new()));
+        record_kernel_log(&mut host, (false, String::new()), || (false, String::new()));
 
         assert!(host.kernel_log_unreadable);
         assert!(
@@ -987,7 +1064,7 @@ mod tests {
         assert_eq!(log.lines().count(), 600);
 
         let mut host = linux_host_with_a_gpu();
-        record_kernel_log(&mut host, (1, String::new()), || (0, log));
+        record_kernel_log(&mut host, (false, String::new()), || (true, log));
         assert_eq!(
             host.dmesg_amdgpu_tail,
             vec![recent.to_owned()],
@@ -998,8 +1075,8 @@ mod tests {
 
         // And a log shorter than the window is not truncated, nor padded.
         let mut short = linux_host_with_a_gpu();
-        record_kernel_log(&mut short, (1, String::new()), || {
-            (0, format!("{old}\n{recent}\n"))
+        record_kernel_log(&mut short, (false, String::new()), || {
+            (true, format!("{old}\n{recent}\n"))
         });
         assert_eq!(
             short.dmesg_amdgpu_tail,
@@ -1022,9 +1099,9 @@ mod tests {
         // dmesg has the log journalctl could not show.
         let mut host = linux_host_with_a_gpu();
         let mut dmesg_ran = false;
-        record_kernel_log(&mut host, (0, "-- No entries --\n".to_owned()), || {
+        record_kernel_log(&mut host, (true, "-- No entries --\n".to_owned()), || {
             dmesg_ran = true;
-            (0, format!("{svm}\n"))
+            (true, format!("{svm}\n"))
         });
         assert!(
             dmesg_ran,
@@ -1036,9 +1113,11 @@ mod tests {
         // And when dmesg is refused too, that is the unreadable case -- not a
         // clean one, which is what the old zero-exit shortcut reported.
         let mut refused = linux_host_with_a_gpu();
-        record_kernel_log(&mut refused, (0, "-- No entries --\n".to_owned()), || {
-            (1, String::new())
-        });
+        record_kernel_log(
+            &mut refused,
+            (true, "-- No entries --\n".to_owned()),
+            || (false, String::new()),
+        );
         assert!(
             refused.kernel_log_unreadable,
             "no journal and no dmesg means nothing was scanned"
@@ -1047,12 +1126,41 @@ mod tests {
         // A real line sitting beside journald's own notice is still an answer.
         let mut mixed = linux_host_with_a_gpu();
         let mut asked = false;
-        record_kernel_log(&mut mixed, (0, format!("-- Boot 0d9 --\n{svm}\n")), || {
-            asked = true;
-            (0, String::new())
-        });
+        record_kernel_log(
+            &mut mixed,
+            (true, format!("-- Boot 0d9 --\n{svm}\n")),
+            || {
+                asked = true;
+                (true, String::new())
+            },
+        );
         assert!(!asked, "journalctl answered; dmesg must not be asked");
         assert_eq!(mixed.dmesg_amdgpu_tail, vec![svm.to_owned()]);
+    }
+
+    /// A `journalctl` that did not succeed is not an answer, whatever it printed.
+    ///
+    /// The success flag is what separates a refused read from a read, so a
+    /// failing `journalctl` that still wrote a line (a partial read before the
+    /// failure) must leave the decision to `dmesg` rather than be taken as the log.
+    #[test]
+    fn a_journalctl_that_failed_is_not_an_answer_whatever_it_printed() {
+        let svm = "amdgpu: SVM mapping failed, exceeds resident system memory limit";
+
+        let mut host = linux_host_with_a_gpu();
+        let mut asked = false;
+        record_kernel_log(&mut host, (false, format!("{svm}\n")), || {
+            asked = true;
+            (true, String::new())
+        });
+
+        assert!(asked, "a failed journalctl must fall through to dmesg");
+        assert!(
+            host.dmesg_amdgpu_tail.is_empty(),
+            "{:?}",
+            host.dmesg_amdgpu_tail
+        );
+        assert!(!host.kernel_log_unreadable);
     }
 
     /// A parameter written twice resolves to its **last** value, as the kernel
@@ -1621,33 +1729,62 @@ mod tests {
         assert_eq!(examined.system_ram_gib, Some(128.0));
     }
 
-    /// CPU-model pair, WSL: the summary reads the CPU and the examination does
-    /// not. `probe_with_interpreter` returns from its WSL branch before
-    /// `probe_cpu_linux`, so on every WSL host `cpu_model` is empty and
-    /// `cpu_vendor` is `unknown` while the summary shows the CPU. Pinned as an
-    /// existing difference of the CPU-model pair, which leaves it as it is.
+    /// CPU-model pair, WSL: the summary and the examination read the CPU
+    /// through one reader, as they do on native Linux. The WSL branch of
+    /// `probe_with_interpreter` used to return before `probe_cpu_linux`, so
+    /// `cpu_model` was empty and `cpu_vendor` `unknown` on every WSL host while
+    /// the summary showed the CPU. Each row plants a `/dev/dxg`, so the host
+    /// reads as WSL, and a `/proc/cpuinfo` (or none), and states what the
+    /// summary and both examination fields must give. Rows 1 and 2 (a vendor
+    /// line, only a `Hardware` line) are the ones that prove the WSL branch
+    /// reaches the reader: they fail without the call. Row 3 (no file) holds
+    /// with or without it, since the reader's answer for no file equals the
+    /// examination's defaults; it only guards against the call adding a
+    /// `probe_failures` entry for a missing file. The reader's own cases are
+    /// pinned for native Linux by `cpu_reads_follow_the_simulated_host_root`
+    /// and `os_facts.rs`.
     #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
     #[test]
-    fn on_wsl_the_summary_reads_the_cpu_and_the_examination_does_not() {
-        let (summary, examined) = with_planted_host_root(
-            &[
-                ("dev/dxg", ""),
-                (
-                    "proc/cpuinfo",
-                    "processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: Planted WSL CPU\n",
+    fn on_wsl_the_examination_reads_the_same_cpu_as_the_summary() {
+        let cases: [(&str, Option<&str>, Option<&str>, &str); 3] = [
+            (
+                "a vendor line and a model name",
+                Some(
+                    "processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: Planted  WSL   CPU\n",
                 ),
-            ],
-            || {
+                Some("Planted WSL CPU"),
+                "amd",
+            ),
+            (
+                "only a Hardware line",
+                Some("processor\t: 0\nBogoMIPS\t: 38.40\nHardware\t: BCM2835\n"),
+                Some("BCM2835"),
+                "unknown",
+            ),
+            ("no cpuinfo at all", None, None, "unknown"),
+        ];
+        for (name, cpuinfo, model, vendor) in cases {
+            let mut files = vec![("dev/dxg", "")];
+            files.extend(cpuinfo.map(|body| ("proc/cpuinfo", body)));
+            let (summary, examined) = with_planted_host_root(&files, || {
                 (
                     crate::host_gpu::detect_cpu_model(),
                     Examination::probe(crate::examine::FrameworkProbe::Skip),
                 )
-            },
-        );
-        assert!(examined.is_wsl, "the planted /dev/dxg reads as WSL");
-        assert_eq!(summary.as_deref(), Some("Planted WSL CPU"));
-        assert_eq!(examined.cpu_model, "");
-        assert_eq!(examined.cpu_vendor, "unknown");
+            });
+            assert!(examined.is_wsl, "{name}: the planted /dev/dxg reads as WSL");
+            assert_eq!(summary.as_deref(), model, "{name}: summary");
+            assert_eq!(examined.cpu_model, model.unwrap_or(""), "{name}: cpu_model");
+            assert_eq!(examined.cpu_vendor, vendor, "{name}: cpu_vendor");
+            assert!(
+                !examined
+                    .probe_failures
+                    .iter()
+                    .any(|failure| failure.to_lowercase().contains("cpu")),
+                "{name}: an unreadable CPU is not a probe failure on Linux: {:?}",
+                examined.probe_failures
+            );
+        }
     }
 
     /// `probe_cpu_windows` runs the system inventory's query and nothing else:
@@ -1923,5 +2060,266 @@ mod tests {
                 "the reads outlived the timeout: {elapsed:?}"
             );
         }
+    }
+}
+
+/// What the Windows version read makes of each way `cmd /C ver` can end, run
+/// through the real executor against stand-in programs.
+#[cfg(test)]
+// Stand-in programs are shell scripts: a Unix test.
+#[cfg(unix)]
+mod windows_os_version_outcome_tests {
+    use super::*;
+    use crate::test_support::{Ending, plant_stand_in};
+    use std::time::Duration;
+
+    const LIMIT: Duration = Duration::from_secs(1);
+    const VER: &str = "Microsoft Windows [Version 10.0.19045.5555]";
+
+    /// The version the read gave and the examination it wrote its notes into.
+    fn version(ending: &Ending) -> (String, Examination) {
+        let (_dir, program) = plant_stand_in(ending, VER);
+        let mut e = Examination::default();
+        let version = windows_os_version_with(&mut e, &program, LIMIT);
+        (version, e)
+    }
+
+    #[test]
+    fn a_cmd_that_is_not_there_leaves_the_version_empty_and_says_nothing() {
+        let (version, e) = version(&Ending::Missing);
+        assert_eq!(version, "");
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+    }
+
+    #[test]
+    fn a_cmd_that_exits_zero_gives_the_version_line() {
+        let (version, e) = version(&Ending::PrintsThenExits(0));
+        assert_eq!(version, VER);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    #[test]
+    fn a_cmd_that_exits_non_zero_still_gives_what_it_printed() {
+        let (version, e) = version(&Ending::PrintsThenExits(3));
+        assert_eq!(version, VER);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    #[test]
+    fn a_cmd_killed_by_a_signal_leaves_the_version_empty_and_says_so_in_a_note() {
+        let (version, e) = version(&Ending::Killed);
+        assert_eq!(version, "");
+        assert_eq!(
+            e.notes,
+            ["cmd was killed by a signal; the Windows version was not read"]
+        );
+    }
+
+    #[test]
+    fn a_cmd_that_times_out_leaves_the_version_empty_and_says_so_in_a_note() {
+        let (version, e) = version(&Ending::PrintsThenHangs);
+        assert_eq!(
+            version, "",
+            "half a version line is not a version: it would be reasoned over"
+        );
+        assert_eq!(
+            e.notes,
+            ["cmd timed out after 1 s; the Windows version was not read"]
+        );
+        assert!(
+            e.probe_failures.is_empty(),
+            "an unread version is not a failure: {:?}",
+            e.probe_failures
+        );
+    }
+
+    #[test]
+    fn a_cmd_that_exits_zero_with_a_writer_left_behind_gives_the_line_with_a_note() {
+        let (version, e) = version(&Ending::PrintsThenExitsLeavingAWriter);
+        assert_eq!(version, VER);
+        assert_eq!(e.notes.len(), 1, "{:?}", e.notes);
+        assert!(
+            e.notes[0].starts_with("cmd output may be incomplete")
+                && e.notes[0].contains("still arriving"),
+            "{:?}",
+            e.notes
+        );
+    }
+}
+
+/// What the Windows version read makes of each ending of `cmd /C ver`, on a
+/// hand-built run, so the Windows CI job runs the matrix too: the sibling module
+/// above needs a shell script and runs on Unix only.
+#[cfg(test)]
+mod windows_os_version_ending_tests {
+    use super::*;
+    use crate::command_capture::CommandOutcome;
+    use crate::test_support::scripted_capture;
+    use std::io::ErrorKind;
+    use std::time::Duration;
+
+    const LIMIT: Duration = Duration::from_secs(1);
+    const VER: &str = "Microsoft Windows [Version 10.0.19045.5555]";
+
+    /// The version the read gave for a run that ended as `outcome` having printed
+    /// `stdout`, and the examination it wrote its notes into.
+    fn version(
+        outcome: CommandOutcome,
+        stdout: &str,
+        detail: Option<&str>,
+    ) -> (String, Examination) {
+        let mut e = Examination::default();
+        let version = windows_os_version_from(
+            &mut e,
+            &scripted_capture(&["probe"], outcome, stdout, "", detail),
+            LIMIT,
+        );
+        (version, e)
+    }
+
+    #[test]
+    fn a_cmd_that_could_not_be_started_leaves_the_version_empty_and_says_nothing() {
+        for outcome in [
+            CommandOutcome::NotFound,
+            CommandOutcome::SpawnFailed(ErrorKind::PermissionDenied),
+        ] {
+            let (version, e) = version(outcome, "", None);
+            assert_eq!(version, "", "{outcome:?}");
+            assert!(e.notes.is_empty(), "{outcome:?}: {:?}", e.notes);
+            assert!(e.probe_failures.is_empty(), "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn a_cmd_that_exits_gives_what_it_printed_without_a_note() {
+        for outcome in [CommandOutcome::Exited(0), CommandOutcome::Exited(3)] {
+            let (version, e) = version(outcome, VER, None);
+            assert_eq!(version, VER, "{outcome:?}");
+            assert!(e.notes.is_empty(), "{outcome:?}: {:?}", e.notes);
+        }
+    }
+
+    #[test]
+    fn a_cmd_that_ends_without_an_answer_leaves_the_version_empty_and_says_which_way_in_a_note() {
+        for (outcome, words) in [
+            (CommandOutcome::TimedOut, "cmd timed out after 1 s"),
+            (CommandOutcome::WaitFailed, "cmd could not be waited for"),
+            (
+                CommandOutcome::Signaled(Some(9)),
+                "cmd was killed by a signal",
+            ),
+        ] {
+            // Half a line had arrived, which is not a version.
+            let (version, e) = version(outcome, "Microsoft Windows [Vers", None);
+            assert_eq!(version, "", "{outcome:?}");
+            assert_eq!(
+                e.notes,
+                [format!("{words}; the Windows version was not read")],
+                "{outcome:?}"
+            );
+            assert!(e.probe_failures.is_empty(), "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn a_cmd_that_exits_zero_with_output_still_arriving_gives_the_line_with_a_note() {
+        let (version, e) = version(
+            CommandOutcome::Exited(0),
+            VER,
+            Some("output was still arriving when the wait ended"),
+        );
+        assert_eq!(version, VER);
+        assert_eq!(
+            e.notes,
+            [
+                "cmd output may be incomplete (output was still arriving when the wait ended); the Windows version may be cut short"
+            ]
+        );
+    }
+}
+
+/// What the Linux version read makes of each ending of `uname -v`, run through
+/// the real executor against a stand-in program.
+#[cfg(test)]
+// Stand-in programs are shell scripts: a Unix test.
+#[cfg(unix)]
+mod linux_os_version_outcome_tests {
+    use super::*;
+    use crate::test_support::{Ending, plant_stand_in};
+    use std::time::Duration;
+
+    const LIMIT: Duration = Duration::from_secs(1);
+    const BUILD: &str = "#1 SMP PREEMPT_DYNAMIC Thu Jun 18 21:54:43 UTC 2026";
+
+    /// The version the read gave and the examination it wrote its notes into.
+    fn version(ending: &Ending) -> (String, Examination) {
+        let (_dir, program) = plant_stand_in(ending, BUILD);
+        let mut e = Examination::default();
+        let version = linux_os_version_with(&mut e, &program, LIMIT);
+        (version, e)
+    }
+
+    #[test]
+    fn a_uname_that_is_not_there_leaves_the_version_empty_and_says_nothing() {
+        let (version, e) = version(&Ending::Missing);
+        assert_eq!(version, "");
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+    }
+
+    #[test]
+    fn a_uname_that_exits_zero_gives_the_line() {
+        let (version, e) = version(&Ending::PrintsThenExits(0));
+        assert_eq!(version, BUILD);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    #[test]
+    fn a_uname_that_exits_non_zero_still_gives_what_it_printed() {
+        let (version, e) = version(&Ending::PrintsThenExits(3));
+        assert_eq!(version, BUILD);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    #[test]
+    fn a_uname_killed_by_a_signal_leaves_the_version_empty_and_says_so_in_a_note() {
+        let (version, e) = version(&Ending::Killed);
+        assert_eq!(version, "");
+        assert_eq!(
+            e.notes,
+            ["uname was killed by a signal; the kernel build version was not read"]
+        );
+    }
+
+    /// Half a line is not a version: it would be reasoned over. The read is
+    /// `os_version`'s, as the Windows one is, and says so as a note.
+    #[test]
+    fn a_uname_that_times_out_leaves_the_version_empty_and_says_so_in_a_note() {
+        let (version, e) = version(&Ending::PrintsThenHangs);
+        assert_eq!(version, "");
+        assert_eq!(
+            e.notes,
+            ["uname timed out after 1 s; the kernel build version was not read"]
+        );
+        assert!(
+            e.probe_failures.is_empty(),
+            "an unread version is not a failure: {:?}",
+            e.probe_failures
+        );
+    }
+
+    #[test]
+    fn a_uname_that_exits_zero_with_a_writer_left_behind_gives_the_line_with_a_note() {
+        let (version, e) = version(&Ending::PrintsThenExitsLeavingAWriter);
+        assert_eq!(version, BUILD);
+        assert_eq!(e.notes.len(), 1, "{:?}", e.notes);
+        assert!(
+            e.notes[0].starts_with("uname output may be incomplete (")
+                && e.notes[0].contains("still arriving")
+                && e.notes[0].ends_with("); the kernel build version may be cut short"),
+            "{:?}",
+            e.notes
+        );
     }
 }

@@ -4,29 +4,10 @@
 
 //! Which runtime an engine installs into, and where its environment lives.
 //!
-//! This is the neutral layer between `engines_cmd.rs` (the `rocm engines`
+//! These resolvers are kept out of `engines_cmd.rs` (the `rocm engines`
 //! command, and the readiness check `serve` runs for self-managed engines) and
 //! `runtime_install_finalize.rs` (settling an engine onto a runtime after an
-//! install). Both need to answer the same questions, so the answers live here
-//! and neither of those modules has to import the other for them:
-//! `engine_manages_own_runtime` says whether an engine brings its own runtime,
-//! `env_root_for_engine_install`, `env_root_for_runtime` and
-//! `env_root_for_self_managed_engine` resolve the engine environment root,
-//! `runtime_manifest_for_selector` resolves a selector to one installed
-//! runtime, `runtime_key_for_python` attributes an interpreter to the
-//! runtime whose install root contains it, and `record_engine_install` records
-//! a finished install in `config.json` under the config lock.
-//!
-//! The resolvers were relocated from `engines_cmd.rs` with no behavior change;
-//! `record_engine_install` was added here because both modules record an
-//! install. It imports
-//! `recover_setup_runtime_registration` from `runtime_adopt.rs`,
-//! `select_runtime_manifest` and `validate_runtime_manifest_for_activation`
-//! from `runtime_registry.rs`, and the runtime-manifest model from
-//! `therock.rs`. It does not import `runtimes_cmd.rs`, `engines_cmd.rs`,
-//! `runtime_install_finalize.rs` or `runtime_services.rs`, and none of the
-//! modules it does import leads back to them, so it adds no production import
-//! cycle.
+//! install), so that neither has to import the other for them.
 
 use std::path::{Path, PathBuf};
 

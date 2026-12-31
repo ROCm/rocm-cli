@@ -3,16 +3,6 @@
 // SPDX-License-Identifier: MIT
 
 //! The bearer key that guards a managed service's endpoint.
-//!
-//! The endpoint-API-key generator, its header-safety check, and the one guard
-//! `rocm` and `rocmd` both apply before bringing a recorded service back up
-//! (see [`ensure_public_service_has_endpoint_key`]).
-//!
-//! The key is drawn from a CSPRNG — deliberately never derived from
-//! [`crate::service_identity`]'s timestamp-based, guessable
-//! [`crate::generate_service_id`] — and the two meet only at the filesystem
-//! layer, where a service's endpoint key is stored in a sidecar named after its
-//! [`crate::ServiceId`].
 
 /// Number of random alphanumeric characters in a generated endpoint API key.
 /// 48 chars from a 62-symbol alphabet is ~285 bits of entropy — far beyond what
@@ -241,10 +231,7 @@ pub fn ensure_public_service_has_endpoint_key(
         // and leaves the record stopped with nothing pending
         // (`the_stop_a_refusal_names_is_harmless_on_a_service_that_has_already_stopped`,
         // scenario `service-stop-11`).
-        let stop = format!(
-            "rocm services stop {} --yes",
-            crate::posix_shell_quote(service_id)
-        );
+        let stop = crate::service_hints::service_stop_hint(service_id);
         anyhow::bail!(
             "{lead}, so {would_open} without authentication. {republished}The key is dropped \
              when a service stops and cannot be recovered. Launching it again while it is \

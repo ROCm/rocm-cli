@@ -124,15 +124,6 @@ reason = "Every engine crate depends on rocm-engine-protocol; the --gpu value pa
 
 [[group]]
 kind = "clone"
-name = "parse_http_endpoint"
-locations = [
-  "apps/rocm/src/providers/local_http.rs",
-  "crates/rocm-core/src/net.rs",
-]
-reason = "rocm-core exports parse_http_endpoint; apps/rocm has a declared dependency on rocm-core and keeps an identical copy in providers/local_http.rs."
-
-[[group]]
-kind = "clone"
 name = "posix_shell_quote, quote_display_arg"
 locations = [
   "crates/rocm-core/src/quoting.rs",
@@ -183,7 +174,7 @@ locations = [
   "crates/rocm-dash-daemon/src/transport.rs",
   "crates/rocm-dash-tui/src/transport.rs",
 ]
-reason = "rocm-dash-tui and rocm-dash-daemon each keep this async helper. Neither may take it from rocm-core: crates/rocm-dash-tui must not depend on it and rocm-dash-daemon has no normal edge to it (xtask/src/crate_edges.rs; the daemon lists rocm-core as a dev-dependency only). The one crate both depend on, rocm-dash-core, has no tokio dependency (crates/rocm-dash-core/Cargo.toml), and these functions use tokio. The module doc of crates/rocm-dash-tui/src/transport.rs names a shared crate as the later refactor."
+reason = "rocm-dash-tui and rocm-dash-daemon each keep this async helper. Neither may take it from rocm-core: crates/rocm-dash-tui must not depend on it and rocm-dash-daemon has no normal edge to it (xtask/src/crate_edges.rs; the daemon lists rocm-core as a dev-dependency only). The one crate both depend on, rocm-dash-core, has no tokio dependency (crates/rocm-dash-core/Cargo.toml), and these functions use tokio."
 
 [[group]]
 kind = "clone"
@@ -240,16 +231,7 @@ locations = [
   "crates/rocm-dash-daemon/src/transport.rs",
   "crates/rocm-dash-tui/src/transport.rs",
 ]
-reason = "rocm-dash-tui and rocm-dash-daemon each keep this async helper. Neither may take it from rocm-core: crates/rocm-dash-tui must not depend on it and rocm-dash-daemon has no normal edge to it (xtask/src/crate_edges.rs; the daemon lists rocm-core as a dev-dependency only). The one crate both depend on, rocm-dash-core, has no tokio dependency (crates/rocm-dash-core/Cargo.toml), and these functions use tokio. The module doc of crates/rocm-dash-tui/src/transport.rs names a shared crate as the later refactor."
-
-[[group]]
-kind = "shadow"
-name = "format_bytes"
-locations = [
-  "apps/rocm/src/model_catalog_text.rs",
-  "crates/rocm-core/src/disk_space.rs",
-]
-reason = "The two print different text: rocm-core's writes B and goes up to TiB, the CLI's writes bytes and stops at GiB, and the CLI's is used for the storage report and the automations history. Merging them changes output."
+reason = "rocm-dash-tui and rocm-dash-daemon each keep this async helper. Neither may take it from rocm-core: crates/rocm-dash-tui must not depend on it and rocm-dash-daemon has no normal edge to it (xtask/src/crate_edges.rs; the daemon lists rocm-core as a dev-dependency only). The one crate both depend on, rocm-dash-core, has no tokio dependency (crates/rocm-dash-core/Cargo.toml), and these functions use tokio."
 
 [[group]]
 kind = "shadow"

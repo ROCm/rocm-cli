@@ -4,10 +4,9 @@
 
 //! Interactive `rocm serve` startup progress.
 //!
-//! Summary mode used to tick one static "Starting …" label and, after 45
-//! seconds, print a finished "not ready yet" summary while the server kept
-//! loading. This module decides the status line from the endpoint and the
-//! engine log, and when that wait is allowed to stop.
+//! This module decides the status line from the endpoint and the engine log,
+//! and when that wait is allowed to stop, so a server that is still loading is
+//! not reported as "not ready yet" after a fixed budget.
 //!
 //! State matrix for the wait. Every pending row has an exit when nothing
 //! new arrives; a download that stops advancing does not spin until the
@@ -26,8 +25,8 @@
 //! into the download stall. The server has answered; the exit stays the
 //! deadline.
 //!
-//! A piped serve keeps the historical status budget and returns the best
-//! readiness instead of this failure. That path has no status line; holding
+//! A piped serve keeps the fixed status budget (`PIPED_SERVE_STATUS_BUDGET`) and
+//! returns the best readiness instead of this failure. That path has no status line; holding
 //! it for a full model load would block CI and the assistant on a server
 //! that never answers.
 
@@ -37,6 +36,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rocm_core::EndpointReadiness;
+use rocm_core::human_format::truncate_within;
 
 use crate::engine_runtime_select::{service_http_inference_answers, service_http_lists_model};
 use crate::service_hints::{service_logs_hint, service_stop_hint};
@@ -336,19 +336,10 @@ pub(crate) fn sanitize_log_line(raw: &str, endpoint_api_key: Option<&str>) -> St
     let stripped = rocm_core::terminal::strip_terminal_control_sequences(segment);
     let ascii: String = stripped.chars().filter(char::is_ascii).collect();
     let collapsed = ascii.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate_label(&redact_log_line(&collapsed, endpoint_api_key))
-}
-
-fn truncate_label(line: &str) -> String {
-    if line.chars().count() <= MAX_LABEL_CHARS {
-        return line.to_owned();
-    }
-    let mut out: String = line
-        .chars()
-        .take(MAX_LABEL_CHARS.saturating_sub(3))
-        .collect();
-    out.push_str("...");
-    out
+    truncate_within(
+        &redact_log_line(&collapsed, endpoint_api_key),
+        MAX_LABEL_CHARS,
+    )
 }
 
 fn is_meaningful(line: &str) -> bool {

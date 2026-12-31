@@ -4,10 +4,7 @@
 
 //! Reusable folder browser.
 //!
-//! A shared input primitive: pick (or create-under) a directory. Dependency of
-//! serve / install / runtime / onboarding. Models the frozen rocm-cli
-//! `folder_browser` entry kinds (`UseCurrent`, `NewChild`, `Parent`,
-//! `Directory`) without the per-screen re-implementation.
+//! A shared input primitive: pick (or create-under) a directory.
 //!
 //! Navigation/selection is pure and unit-testable; only [`build_entries`]
 //! touches the filesystem (tolerantly — an unreadable dir yields no children).

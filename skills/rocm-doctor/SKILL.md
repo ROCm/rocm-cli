@@ -200,7 +200,10 @@ are guesses, and a guess presented as a fact is the failure this check prevents.
    [vLLM startup failures](#vllm-startup-failures).
 
    `rocm diagnose` exits 0 whether or not it matched. If it fails or prints
-   something that is not JSON, relay the error text and stop.
+   something that is not JSON, relay the error text and stop. If the pasted text
+   carries an `apply with: rocm fix <fix-id>` line, the CLI has already named the
+   cause and no checker will match it: still run the diagnosis, for what it says
+   about the host, but read step 2's first `has_match` bullet before routing.
 
    Read the JSON:
    - `has_match` — **the gate.** True means a cause cleared
@@ -240,8 +243,14 @@ are guesses, and a guess presented as a fact is the failure this check prevents.
      [Framework routing](#framework-routing), send the user to that app's
      tracker, which applies on any platform. Otherwise relay the `out_of_scope`
      message and stop. `route_when_no_match` does not apply here.
-   - **`has_match` is false.** Nothing was established. Say so and propose no fix.
-     Then route the symptom:
+   - **`has_match` is false.** Nothing was established *by the diagnosis*. Say so
+     and propose no fix of your own. Then route the symptom:
+     - **The CLI's own output already named a fix** — the pasted text carries an
+       `apply with: rocm fix <fix-id>` line. No checker scores those ids, so this
+       `has_match` false is the host probes finding nothing, not the catalog being
+       silent about the failure. Do not route it anywhere; follow
+       [A fix the CLI already named](reference.md#a-fix-the-cli-already-named).
+       **This bullet wins over every bullet below**, the `rocm serve` one included.
      - A vLLM startup failure on native Windows has no tracker to go to. Say that
        vLLM is not supported on native Windows and to use WSL or Linux, or the
        Lemonade engine (`--engine lemonade`). State this yourself; running
@@ -249,7 +258,9 @@ are guesses, and a guess presented as a fact is the failure this check prevents.
        nothing.
      - A failure of `rocm serve` itself, with any engine (Lemonade included), goes
        to this project's tracker, https://github.com/ROCm/rocm-cli/issues. It is
-       rocm's own run of the engine, so this bullet wins over the next one.
+       rocm's own run of the engine, so this bullet wins over the next one — but
+       not over the first one: a `rocm serve` message that named a fix is that
+       fix, not a bug to file.
      - Any other symptom that names an app in
        [Framework routing](#framework-routing) goes to that app's tracker, even if
        it also names PyTorch or llama.cpp ("Lemonade's llama.cpp server crashes"
@@ -293,8 +304,10 @@ are guesses, and a guess presented as a fact is the failure this check prevents.
    `has_match` false still routes upstream.
 
 3. **Apply with consent.** Never run a mutating fix without the user's explicit
-   OK. Pass the full `fix_id` from the diagnosis. What `rocm fix <fix-id>` does is
-   the entry's `fix.class` on the machine the diagnosis describes, so run it only
+   OK. Pass the full `fix_id` from the diagnosis, or the one an `apply with:` line
+   the CLI printed names — the only other place a `fix_id` may come from, and
+   everything below applies to it unchanged. What `rocm fix <fix-id>` does is the
+   entry's `fix.class` on the machine the diagnosis describes, so run it only
    there. A diagnosis from `rocm diagnose --distro`, taken from a Windows host,
    describes the WSL distribution while `rocm fix` would act on the host, and
    `--distro` needs nothing installed in the distribution: do not run `rocm fix`
@@ -317,7 +330,7 @@ are guesses, and a guess presented as a fact is the failure this check prevents.
      changes nothing.
 
    [reference.md](reference.md)'s table marks the entries that are not print-only.
-   The other 28 are **print-only** on every host (bootloader, kernel, reinstall,
+   The other 29 are **print-only** on every host (bootloader, kernel, reinstall,
    Windows driver, …): the CLI never performs those.
 
    To apply an `auto` fix, or a `needs-argument` fix with its argument, go in this
@@ -493,10 +506,12 @@ run there. Do not route that user to an issue tracker, whatever else matched; st
   `rocm serve` command.
 - Run `rocm diagnose --report` or `--send` only when the user asks: they prepare a
   report for the user to send and are no part of diagnosing a problem.
-- Never invent a fix: offer only a remedy the CLI returns, a diagnosis `fix` or the
-  steps in `model.fix`. New failure modes are added to the CLI catalog, not
-  improvised here.
+- Never invent a fix: offer only a remedy the CLI returns — a diagnosis `fix`, the
+  steps in `model.fix`, or the entry an `apply with: rocm fix <fix-id>` line the CLI
+  printed names ([A fix the CLI already named](reference.md#a-fix-the-cli-already-named)); new
+  failure modes are added to the CLI catalog, not improvised here.
 
 Read [reference.md](reference.md) before telling the user which platforms a fix id
 applies to, before reading the `model` object from `rocm diagnose --model`, before
-handing over a PyTorch or llama.cpp tracker, and for the full closed catalog.
+handing over a PyTorch or llama.cpp tracker, whenever the CLI's own output carries
+an `apply with: rocm fix <fix-id>` line, and for the full closed catalog.

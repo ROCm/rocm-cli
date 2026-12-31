@@ -6,13 +6,12 @@
 //! helpers that derive artifact names and URLs from them.
 //!
 //! Today that is Lemonade: its pin lives in `runtimes/mise.toml`, is locked
-//! into `runtimes/mise.lock` by mise, and is turned into the constants below by
-//! `build.rs`. The Lemonade adapter checks downloads against the locked
-//! digests and derives its download URLs from the version with
-//! [`lemonade_download_url`] (a test below ties those to the locked URLs); it
-//! and `rocm engines` take the version from here, so no non-test source holds
-//! a second Lemonade version.
-//! Tooling pins in `mise.toml` (uv) get no constants; see `TOOLING_ONLY`.
+//! with a URL and SHA-256 per platform in `runtimes/mise.lock`, and is turned
+//! into the constants below by `build.rs`. Every consumer — the `rocm` binary,
+//! the Lemonade engine adapter and `cargo xtask bump-pins` — derives what it
+//! needs from those constants and helpers, so two crates cannot disagree about
+//! a runtime version. Tooling pins in `mise.toml` (uv) get no constants; see
+//! `TOOLING_ONLY` in `pins_gen.rs`.
 
 // `pub const LEMONADE_VERSION: &str = "..."`, plus per-platform URL and digest, one set per runtime tool in `runtimes/mise.lock`.
 include!(concat!(env!("OUT_DIR"), "/pins.rs"));

@@ -2,6 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The foreground `rocmd run` loop (`run_daemon`) and `rocmd status` (`print_status`).
+//!
+//! The exit once no automation watcher is enabled is confirmed under the autostart
+//! lock, so a concurrent `automations enable` either keeps the loop up or finds it
+//! stopped and starts a fresh one.
+
 use anyhow::{Context, Result, bail};
 use rocm_core::{
     AppPaths, AutomationRuntimeState, RocmCliConfig, WatcherRuntimeSnapshot, builtin_watchers,
@@ -29,7 +35,7 @@ const AUTOSTART_LOCK_WAIT: Duration = Duration::from_secs(30);
 /// that let a test act at an exact point of a tick instead of racing a real
 /// 5-second clock. Production passes [`LoopHooks::default`].
 #[derive(Clone, Copy)]
-pub(crate) struct LoopHooks<'a> {
+struct LoopHooks<'a> {
     pub(crate) tick_interval: Duration,
     /// Called at the start of every tick, before the config is read.
     pub(crate) on_tick: Option<&'a (dyn Fn() + Sync)>,
@@ -74,7 +80,7 @@ pub(crate) async fn run_daemon(
     .await
 }
 
-pub(crate) async fn run_daemon_with(
+async fn run_daemon_with(
     paths: &AppPaths,
     automations_enabled: bool,
     local_webhook_port: Option<u16>,

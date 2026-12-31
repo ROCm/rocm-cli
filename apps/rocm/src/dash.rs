@@ -2,18 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! `rocm dash` — launch the unified telemetry dashboard.
+//! `rocm dash` — launch the unified telemetry dashboard, folded into the `rocm`
+//! binary.
 //!
-//! Folds the rocm-dash launch verb into the `rocm` binary. It builds the
-//! telemetry daemon's [`RunnerOptions`] — wiring `services_dir =
-//! AppPaths::services_dir()` so the managed services that `rocm serve --managed`
-//! writes there surface live in the dashboard (the D7 registry→scrape→`gen_tps`
-//! seam) — keeps the embedded telemetry daemon available through
-//! [`crate::dash_daemon`] (served by whichever open dashboard owns the socket),
-//! and runs the ratatui dashboard TUI.
-//!
-//! The rest of `rocm` is synchronous; the async daemon/TUI run on a tokio
-//! runtime built here. The TUI lives entirely in the `rocm-dash-tui` crate.
+//! The embedded telemetry daemon is kept available through [`crate::dash_daemon`].
+//! The async daemon/TUI run on a tokio runtime built here; the TUI itself is in the
+//! `rocm-dash-tui` crate.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -73,30 +67,13 @@ pub fn runner_options(
         // Production always runs the real GPU-device pre-flight; only daemon
         // integration tests with a fake binary skip it.
         amd_smi_skip_device_preflight: false,
-        // Runs once per dashboard launch here, not per refresh tick, so the
-        // extra subprocess spawn is negligible.
-        amd_smi_gpu_reachable: gpu_reachable_for_preflight(
-            rocm_core::is_wsl_host(),
-            rocm_core::has_usable_amd_gpu(),
-        ),
-        // The same `/dev/kfd` the rest of `rocm` probes, so a simulated E2E
-        // host can hide the GPU from the dashboard too. `host_path` is the
-        // identity outside an `e2e-test-hooks` build with a host root set, and
-        // the pre-flight still requires the real device either way.
-        amd_smi_host_kfd_device: rocm_core::host_path(rocm_dash_daemon::runner::KFD_DEVICE),
+        // Only picks the warning's wording when amd-smi then finds nothing:
+        // whether it may run at all is decided in the collector, by
+        // `rocm_core::amd_smi_preflight_passes`. Runs once per dashboard launch
+        // here, not per refresh tick, so the extra probe is negligible.
+        amd_smi_wsl_gpu_reachable: rocm_core::wsl_gpu_reachable(),
         test_clock_offset_path: dash_test_clock_offset_path(paths),
     }
-}
-
-/// The verdict may only substitute for the device open on WSL: `has_usable_amd_gpu()`
-/// is deliberately fail-open on an unprobeable platform (so it never blocks a
-/// launch), which is the wrong polarity for this pre-flight's hang guard — an
-/// unknown verdict must NOT skip the real `/dev/kfd` open. Restricting the
-/// substitution to WSL (where there is no device node the dash crates can
-/// probe directly, only the shared ROCDXG-plumbing probe this same function
-/// backs) keeps bare-metal behaviour byte-identical to a plain `/dev/kfd` check.
-const fn gpu_reachable_for_preflight(is_wsl_host: bool, has_usable_gpu: bool) -> bool {
-    is_wsl_host && has_usable_gpu
 }
 
 /// Path of the daemon's logical observation clock, or `None` to use wall time.
@@ -214,9 +191,9 @@ fn model_recipe_summaries_on(
             let unavailable_reason =
                 recipe_unavailable_reason(&r, windows, configured_default_engine);
             ModelRecipeSummary {
-                // Same rule as the chat planner: a host-gated AIM first choice is
-                // not pre-selected when the recipe lists another engine.
-                preferred_engine: crate::freeform_planner::planner_recipe_engine(&r)
+                // A host-gated AIM first choice is not pre-selected when the
+                // recipe lists another engine.
+                preferred_engine: crate::serve_engine_select::recipe_leading_engine(&r)
                     .map(str::to_owned),
                 unavailable_reason,
                 id: r.canonical_model_id,
@@ -1740,38 +1717,14 @@ mod tests {
         assert!(!opts.amd_smi_skip_device_preflight);
     }
 
-    /// Without a simulated host root the host-root view of `/dev/kfd` is the
-    /// real device, so the pre-flight is the single check it always was. A
-    /// build with `e2e-test-hooks` would honour a root set in the test
-    /// environment, so only the release configuration is pinned here.
-    #[cfg(not(feature = "e2e-test-hooks"))]
     #[test]
-    fn runner_options_points_the_kfd_preflight_at_the_real_device() {
+    fn runner_options_takes_the_wsl_warning_verdict_from_rocm_core() {
         let p = paths();
         let opts = runner_options(&cfg(), &p, false);
         assert_eq!(
-            opts.amd_smi_host_kfd_device,
-            std::path::PathBuf::from("/dev/kfd")
+            opts.amd_smi_wsl_gpu_reachable,
+            rocm_core::wsl_gpu_reachable()
         );
-    }
-
-    /// Truth-tables the WSL gate as a pure function, independent of the test
-    /// host's actual environment: a regression back to the un-gated
-    /// `has_usable_amd_gpu()` would flip the `(false, true)` bare-metal case
-    /// to `true`, since the fail-open verdict fires on any unprobeable
-    /// platform, not just WSL.
-    ///
-    /// This pins the helper's body only. The call site's binding — that
-    /// `runner_options` passes `is_wsl_host()` itself rather than a literal —
-    /// is not pinned by any test: on an ordinary CI host with no usable GPU,
-    /// `has_usable_amd_gpu()` is already `false`, so a mutant literal `true`
-    /// there is indistinguishable from the real call from this crate's tests.
-    #[test]
-    fn gpu_reachable_for_preflight_only_substitutes_on_wsl() {
-        assert!(!gpu_reachable_for_preflight(false, true));
-        assert!(!gpu_reachable_for_preflight(false, false));
-        assert!(!gpu_reachable_for_preflight(true, false));
-        assert!(gpu_reachable_for_preflight(true, true));
     }
 
     #[test]

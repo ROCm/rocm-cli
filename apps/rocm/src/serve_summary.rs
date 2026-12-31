@@ -2,27 +2,20 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Engine-agnostic deployment summary for `rocm serve`.
+//! Engine-agnostic deployment summary for `rocm serve`, built at the CLI/HTTP
+//! layer above the per-engine adapters.
 //!
-//! By default `rocm serve <model>` no longer streams raw engine logs. Instead it
-//! shows a status line that follows the engine (a download, a load, or the
-//! latest log line) while the server starts, runs a small
-//! inference smoke test, and then prints a compact summary table: deployment
-//! status, the full inference endpoint (with port), the API-qualified model name,
-//! and the measured time-to-first-token / throughput.
-//!
-//! Everything here operates at the CLI/HTTP layer *above* the per-engine
-//! adapters, so the summary shape is identical for every serving engine
-//! (lemonade, vLLM). Only two things vary by engine, and both are already
-//! normalized elsewhere: the health path used for readiness, and whether the
-//! server reports token usage (which only affects whether throughput is
-//! exact, approximated, or `n/a`).
+//! The notes can carry an entry only a managed vLLM launch that failed to become
+//! ready gets (out of GPU memory, or another fatal engine error). It is read once
+//! from the engine log as an [`EndedLaunchCause`] ([`launch_ended_cause`]), so a
+//! launch known to have ended is not also called still loading.
 
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rocm_core::AppPaths;
+use rocm_core::human_format::truncate_chars;
 
 use crate::providers::{self, ChatMessage, ChatRequest, ProviderStreamEvent};
 
@@ -179,13 +172,7 @@ fn one_line_reason(raw: &str) -> String {
     if rocm_dash_core::chat_error::is_context_overflow_message(&collapsed) {
         return collapsed;
     }
-    if collapsed.chars().count() > SMOKE_FAILURE_MAX_CHARS {
-        let mut cut: String = collapsed.chars().take(SMOKE_FAILURE_MAX_CHARS).collect();
-        cut.push_str("...");
-        cut
-    } else {
-        collapsed
-    }
+    truncate_chars(&collapsed, SMOKE_FAILURE_MAX_CHARS)
 }
 
 /// Render `Some(ttft)` as a human duration, or `n/a` when the probe did not
@@ -335,8 +322,9 @@ pub(crate) fn render_summary(summary: &DeploymentSummary) -> String {
         };
         let _ = writeln!(
             out,
-            "  note: {explanation} - follow `{}` or check `rocm services list`",
-            crate::service_hints::service_logs_follow_hint(&summary.service_id)
+            "  note: {explanation} - follow `{}` or check `{}`",
+            crate::service_hints::service_logs_follow_hint(&summary.service_id),
+            crate::service_hints::services_list_hint()
         );
     }
     if let (true, Some(reason)) = (smoke_failed, summary.smoke_failure.as_deref()) {

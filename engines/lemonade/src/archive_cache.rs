@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The cache of the downloaded embeddable Lemonade archive: verify, download, publish.
+
 use anyhow::{Context, Result, bail};
 use rocm_core::crypto::{hash_reader, hex_lower};
 use sha2::{Digest, Sha256};

@@ -2,19 +2,16 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The `rocm` command line definition: the top-level `Cli` and `Command`, the
-//! subcommand enums nested under it, and the clap value enums behind the
-//! `--provider`, `--device`, `--framework` and similar arguments.
+//! The `rocm` command line definition: the top-level `Cli` and the root `Command`.
+//! The verb enums nested under it are in `cli/subcommands.rs` and the clap value
+//! enums behind its arguments in `cli_args.rs`.
 //!
-//! Mechanically relocated from `main.rs` with no behavior change: attributes,
-//! help text, defaults, aliases and declaration order (which sets the order of
-//! the nested help lists) are unchanged. `main.rs` keeps the dispatch over `Command`, the process entry and
-//! the completion builder, and re-imports these types so every other module
-//! keeps reaching them as `crate::Command`, `crate::Provider` and so on.
+//! Declaration order, here and in `cli/subcommands.rs`, sets the order of the help
+//! lists, so a reorder is a visible change. The dispatch over `Command` is in
+//! `main.rs`.
 
-pub(crate) use crate::cli_args::{
-    DevicePolicyArg, DiagnoseEngineArg, FrameworkArg, InstallFormat, Provider, SandboxToolArg,
-};
+pub(crate) use crate::cli_args::{DevicePolicyArg, InstallFormat, Provider, SandboxToolArg};
+use crate::cli_args::{DiagnoseEngineArg, FrameworkArg};
 use crate::{bootstrap, chat, remote};
 use clap::{Parser, Subcommand};
 use rocm_core::DEFAULT_LOCAL_HOST;
@@ -54,10 +51,6 @@ Commands marked [preview] work but are outside the Tech Preview's supported\n\
 scope: treat them as unfinished and do not depend on their behaviour yet.\n\n\
 Run `rocm <command> --help` for details and examples on any command."
 )]
-// No global flags, no abbreviations and no alias of `uninstall` (other commands do
-// have aliases, such as `comfy` and `models`): the logger gate in
-// `logging::is_enabled_for` reads the subcommand as `argv[1]` and relies on that
-// (guarded by `uninstall_stays_the_first_argument_the_logger_gate_reads`).
 pub(crate) struct Cli {
     #[command(subcommand)]
     pub(crate) command: Option<Command>,
@@ -73,6 +66,19 @@ pub(crate) enum Command {
     /// --verbose for the full report (every host detail, the runtime state and
     /// the engine inventory) or --json for the machine-readable one.
     ///
+    /// Both text reports end with a `Next step:` line naming the command to run
+    /// next for this machine, for example `rocm diagnose` when the GPU is not
+    /// visible yet (including a WSL host whose driver path is not ready) or
+    /// `rocm install sdk` when it is and no matching SDK is installed. It is
+    /// left out where no `rocm` command applies, such as a GPU with no Vulkan
+    /// driver found, or one the probe could not confirm.
+    ///
+    /// A ROCm install counts whether or not the CLI set it up: one under
+    /// `/opt/rocm`, and on Linux the ROCm Core package a distribution (Debian,
+    /// Ubuntu, Fedora, RHEL) installs from its own packages, which the report
+    /// names as installed from the distribution. The CLI leaves both alone and
+    /// offers its own managed install beside them.
+    ///
     /// The ROCm support sentence (the `rocm_support` line of the full report)
     /// is printed on every host, at one of five levels: ROCm/HIP-supported,
     /// Vulkan-only, Vulkan-unconfirmed, no GPU backend, or unknown. The three
@@ -86,26 +92,53 @@ pub(crate) enum Command {
     /// catalog does not recognize: those are detection gaps, not a verdict on
     /// the hardware, which is why an empty `compatible_therock_family` does not
     /// read as a failed probe.
+    ///
+    /// A script can test whether this machine is ready to run a model without
+    /// reading the text: with --check the command exits with code 3 when it is
+    /// not, after printing the report as usual, and --json carries the same
+    /// answer in `summary.readiness` (`ready`, `state` and `next_step`). Ready
+    /// means a GPU is visible and a ROCm runtime built for it is installed, or a
+    /// GPU with no ROCm build has a Vulkan backend. Without --check the exit code
+    /// stays 0 whatever was found; an examination that could not run exits 1.
     Examine {
         /// Emit the machine-readable Examination JSON (for diagnosis tooling).
         #[arg(long)]
         json: bool,
+        /// Exit with code 3 when this machine is not ready to run a model.
+        ///
+        /// The report is printed first, in whichever form was asked for. Ready
+        /// means the same as `summary.readiness.ready` in --json. Without this
+        /// flag the exit code does not depend on what was found.
+        #[arg(long)]
+        check: bool,
         /// Print the full report instead of the short result.
         ///
         /// Every host detail, the runtime state and the engine inventory. Cannot
-        /// be combined with --json, which is always the full report.
+        /// be combined with --json, which is always the full report, or with
+        /// --framework, which only the machine-readable form takes.
         #[arg(long, conflicts_with = "json")]
         verbose: bool,
-        /// Which machine-learning framework to inspect (affects --json only).
+        /// Which machine-learning framework to inspect (needs --json).
         ///
         /// The probe imports the framework to read its ROCm build and the GPU
         /// architectures it was compiled for, which costs an interpreter start.
         /// Left alone it tries PyTorch and falls back to llama.cpp; name one to
         /// go straight there, or `skip` to leave frameworks out entirely.
         ///
-        /// Only the machine-readable form reports framework state, so this has
-        /// no effect on the human report.
-        #[arg(long, value_enum, default_value_t = FrameworkArg::Auto)]
+        /// Only the machine-readable form reports framework state, so naming a
+        /// framework without --json is refused.
+        // `conflicts_with = "verbose"` is not redundant with `requires = "json"`:
+        // clap drops a requirement on an argument that conflicts with one that is
+        // present, and `--verbose` conflicts with `--json`, so `--verbose
+        // --framework X` would pass `requires` alone.
+        // `examine_framework_needs_json` in this file runs that case.
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = FrameworkArg::Auto,
+            requires = "json",
+            conflicts_with = "verbose"
+        )]
         framework: FrameworkArg,
     },
     /// Check this machine against a closed catalog of known ROCm/PyTorch/llama.cpp failure modes.
@@ -121,6 +154,10 @@ pub(crate) enum Command {
     /// leading `#1`, `#2` are ranking positions for reading order only; `rocm fix`
     /// takes the id, not the position. An established cause that leaves the GPU
     /// unreachable is listed first, and the closing line names the first cause.
+    ///
+    /// It reads the same ROCm install `rocm examine` reports, so a ROCm Core
+    /// package a distribution installed from its own packages counts as
+    /// installed here too.
     ///
     /// On Linux it also sizes an integrated GPU's share of system memory
     /// (`fix-25-apu-unified-memory`): `amdgpu.gttsize` counts MiB and
@@ -250,9 +287,10 @@ pub(crate) enum Command {
         /// recipe and this host's GPU. A GGUF outside the catalog is estimated
         /// from its file header (for a remote file: one repository listing, a
         /// `HEAD` request for a file the listing does not size, then a few MB by
-        /// range request; no token is sent, so a gated or private repository
-        /// cannot be read): weights plus KV cache at `--context-size` plus a
-        /// compute buffer and a runtime reserve, against the dedicated VRAM of
+        /// range request, all within that same budget; no token is
+        /// sent, so a gated or private repository cannot be read): weights plus
+        /// KV cache at `--context-size` plus a compute buffer and a runtime
+        /// reserve, against the dedicated VRAM of
         /// the GPU with the most of it - or, on an integrated GPU, against the
         /// shared memory pool its engine allocates from, which is a ceiling the
         /// operating system draws on too and is reported as such - labelled
@@ -368,8 +406,9 @@ pub(crate) enum Command {
         fix_id: Option<String>,
         /// Skip the interactive confirmation (use after approving the plan).
         /// Without it, a fix that changes files or settings asks `[y/N]`
-        /// (default: no); when stdin is not a terminal it prints the plan and
-        /// refuses with exit 5, changing nothing. Answering no also exits 5.
+        /// (default: no); when stdin or stdout is not a terminal (a script, a
+        /// pipe) it prints the plan and refuses with exit 5, changing nothing.
+        /// Answering no also exits 5.
         /// Fixes that only print steps never ask.
         #[arg(long)]
         yes: bool,
@@ -400,6 +439,10 @@ pub(crate) enum Command {
     /// A release tag `vX.Y.Z` is shown as `X.Y.Z (tag vX.Y.Z, commit <hash>)`. A
     /// build from `main` is shown as `0.0.0-dev (branch main, commit <hash>)`. A
     /// nightly is shown as `X.(Y+1).0-nightly.<date> (branch main, commit <hash>)`.
+    ///
+    /// With no managed runtime active, the ROCm SDK line also names a ROCm Core
+    /// SDK installed from a Linux distribution's own packages, as `installed
+    /// from the distribution`.
     Version,
     /// Generate a shell completion script for the given shell.
     Completions {
@@ -443,22 +486,6 @@ pub(crate) enum Command {
     },
     #[command(name = "__engine-stdio", hide = true)]
     EngineStdio { engine: String },
-    #[command(name = "status", hide = true)]
-    InternalStatus,
-    #[command(name = "bridge-snapshot", hide = true)]
-    InternalBridgeSnapshot {
-        #[arg(long)]
-        pretty: bool,
-    },
-    #[command(name = "sandbox-run", hide = true)]
-    InternalSandboxRun {
-        #[arg(value_enum)]
-        tool: SandboxToolArg,
-        #[arg(long)]
-        service_id: Option<String>,
-        #[arg(long)]
-        allow_native_fallback: bool,
-    },
     #[command(name = "mcp-call", hide = true)]
     McpCall {
         name: String,
@@ -563,7 +590,7 @@ rocm update --json")]
         /// Accepted for consistency with other mutating commands; applying never prompts.
         #[arg(long)]
         yes: bool,
-        /// Print the check result as a single line of JSON instead of text.
+        /// Print the check result as JSON instead of text.
         #[arg(long, conflicts_with_all = ["apply", "dry_run"])]
         json: bool,
         /// Bound the version-check network calls to this many seconds each.
@@ -725,11 +752,12 @@ rocm serve qwen --verbose --device gpu_required")]
         /// (vLLM and AIM after 5 minutes by default, raised with
         /// `ROCM_CLI_VLLM_READY_TIMEOUT_SECS` / `ROCM_CLI_AIM_READY_TIMEOUT_SECS`;
         /// a vLLM engine that logs a fatal error while starting gives up within
-        /// seconds of that line instead, but this wait checks that the server is
-        /// still running only between its 45-second readiness passes, so the
-        /// failure can arrive up to about 45 seconds later; it names that line,
-        /// except for a server an earlier `rocm serve` launched, which it names
-        /// no cause for),
+        /// seconds of that line, tears down its server and records the
+        /// failure instead; this wait checks that the server is still
+        /// running on every poll, so it notices on its next poll rather than
+        /// up to a further readiness pass. It names that line, except for a
+        /// server an earlier `rocm serve` launched, which it names no cause
+        /// for),
         /// with no CLI-side stall limit or deadline. Without it, a terminal gives up when
         /// startup progress stalls or after 30 minutes, and piped output (or a redirected stderr) returns
         /// `starting` after 45 seconds. Also waits on a matching server that is already starting. If the server exits
@@ -864,16 +892,24 @@ rocm logs --search error timeout")]
     /// Run the background supervisor that runs enabled automation watchers.
     ///
     /// The daemon runs enabled automation watchers, and only while at least one
-    /// is enabled (all are off by default). While running it:
-    ///   - executes the enabled watchers (update checks, driver-plan checks,
-    ///     artifact prefetch) on a 5s tick in a sandboxed subprocess
-    ///   - health-checks and auto-recovers managed local model servers
-    ///     (Lemonade, vLLM) when the `server-recover` watcher is enabled
-    ///   - records GPU metrics roughly every 60s when the `gpu-metrics` or
-    ///     `gpu-thermal-protect` watcher is enabled
+    /// is enabled (all are off by default). Every 5s it checks which enabled
+    /// watchers are due. While running it:
+    ///   - runs the TheRock update check every 6h when the `therock-update`
+    ///     watcher is in `contained` mode, as an ordinary `rocm update` child
+    ///     process (no sandbox)
+    ///   - health-checks managed local model servers when the `server-recover`
+    ///     watcher is enabled and, in `contained` mode, restarts one that
+    ///     needs recovery; in `observe` mode it only records that, and in
+    ///     `propose` mode it queues a restart request for your review
+    ///   - reads the GPU roughly every 60s when the `gpu-metrics` or
+    ///     `gpu-thermal-protect` watcher is enabled: `gpu-metrics` records the
+    ///     readings, and `gpu-thermal-protect` watches GPU temperature and
+    ///     memory pressure and, outside `observe` mode, queues a request to
+    ///     stop a served model for your review
     ///   - opens no webhook listener: that exists only when `rocmd run` is
     ///     started directly with `--local-webhook-port`, which `rocm daemon`
-    ///     does not pass
+    ///     does not pass. The `driver-upgrade` and `cache-warm` watchers react
+    ///     only to webhook events, so they do not run under `rocm daemon`
     ///
     /// The dashboard does not need it: `rocm dash` has its own embedded daemon.
     ///
@@ -982,9 +1018,6 @@ rocm logs --search error timeout")]
 
 mod subcommands;
 
-// Re-exported so the move stays invisible to callers: every other module
-// reaches these as `crate::ServicesCommand`, `crate::InstallTarget` and so
-// on, and the root `Command` above names them directly.
 pub(crate) use subcommands::{
     AutomationsCommand, BenchCommand, ComfyuiCommand, ConfigCommand, EnginesCommand, InstallTarget,
     RuntimesCommand, ServicesCommand, SetupCommand, StorageCommand,
@@ -1178,6 +1211,51 @@ mod tests {
         );
     }
 
+    // Secondary pin of the help wording. Scenario
+    // `@id:automations-daemon-help-scopes-each-watcher` (automations-14) is the
+    // end-to-end check that runs `rocm daemon --help` through the compiled
+    // binary; this test keeps the wording from drifting at unit level. The
+    // behavior is proven in `rocmd`:
+    // `event_collector_emits_schedule_tick_for_due_update` (only the
+    // `therock-update` watcher is tick-driven),
+    // `therock_update_contained_mode_runs_read_only_check_without_queueing` (the
+    // check runs in `contained` mode), and `daemon_run_argv()` in
+    // `engine_runtime_select.rs` (what `rocm daemon` runs is `rocmd run
+    // --automations-enabled`, with no `--local-webhook-port`, so no webhook
+    // listener),
+    // `contained_recovery_survives_a_failed_restart_and_backs_off` (`contained`
+    // restarts) and `server_recover_propose_mode_queues_restart_proposal`
+    // (`propose` queues a request), and
+    // `gpu_thermal_protect_contained_still_queues_reviewed_stop`
+    // (`gpu-thermal-protect` asks before stopping a served model). No test
+    // covers `server-recover`'s `observe` branch; that clause is read from
+    // `handle_server_recover_event_with_record`.
+    #[test]
+    fn daemon_help_scopes_each_watcher_to_what_the_daemon_runs() {
+        let help = Cli::command()
+            .find_subcommand_mut("daemon")
+            .expect("daemon subcommand")
+            .render_long_help()
+            .to_string();
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for claim in [
+            "every 6h when the `therock-update` watcher is in `contained` mode",
+            "as an ordinary `rocm update` child process (no sandbox)",
+            "in `contained` mode, restarts one that needs recovery",
+            "in `observe` mode it only records that",
+            "queues a restart request for your review",
+            "`gpu-metrics` records the readings",
+            "queues a request to stop a served model for your review",
+            "The `driver-upgrade` and `cache-warm` watchers react only to webhook events, so they do not run under `rocm daemon`",
+        ] {
+            assert!(flat.contains(claim), "missing {claim:?} in:\n{help}");
+        }
+        assert!(
+            !flat.contains("auto-recovers"),
+            "server-recover restarts only in contained mode:\n{help}"
+        );
+    }
+
     /// `--verbose` selects the full report and `--json` is always the full
     /// report, so asking for both is refused rather than one flag being
     /// ignored; each alone, and neither, parse.
@@ -1211,6 +1289,116 @@ mod tests {
             message.contains("--verbose") && message.contains("--json"),
             "the refusal names both flags: {message}"
         );
+    }
+
+    /// Only the machine-readable report probes a framework, so naming one
+    /// without `--json` is refused rather than ignored. Leaving the flag off
+    /// still parses on every report, which is the part clap could get wrong:
+    /// `--framework` has a default, and a default must not count as the user
+    /// naming a framework.
+    #[test]
+    fn examine_framework_needs_json() {
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["rocm", "examine"];
+            argv.extend_from_slice(args);
+            Cli::try_parse_from(argv)
+        };
+        let framework_of = |args: &[&str]| {
+            let Some(Command::Examine { framework, .. }) = parse(args).expect("parses").command
+            else {
+                panic!("expected the examine command for {args:?}");
+            };
+            framework
+        };
+
+        for args in [&[][..], &["--verbose"][..], &["--json"][..]] {
+            assert_eq!(framework_of(args), FrameworkArg::Auto, "{args:?}");
+        }
+        assert_eq!(
+            framework_of(&["--json", "--framework", "skip"]),
+            FrameworkArg::Skip
+        );
+        assert_eq!(
+            framework_of(&["--framework", "pytorch", "--json"]),
+            FrameworkArg::Pytorch
+        );
+
+        // `--framework auto` names the default value, and still counts as naming a
+        // framework: the refusal is keyed on the flag being given, not on its value.
+        for args in [
+            &["--framework", "skip"][..],
+            &["--framework=llama-cpp"][..],
+            &["--framework", "auto"][..],
+            &["--check", "--framework", "skip"][..],
+        ] {
+            let error = parse(args).expect_err("a framework without --json is refused");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{args:?}"
+            );
+            assert_eq!(error.exit_code(), 2, "{args:?}");
+            assert!(
+                error.to_string().contains("--json"),
+                "the refusal names the flag to add for {args:?}: {error}"
+            );
+        }
+
+        // With `--verbose` the missing `--json` is not what clap reports, because
+        // `--verbose` conflicts with it, so the refusal is the conflict.
+        for args in [
+            &["--framework", "pytorch", "--verbose"][..],
+            &["--verbose", "--framework", "skip"][..],
+        ] {
+            let error = parse(args).expect_err("a framework with --verbose is refused");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{args:?}"
+            );
+            assert_eq!(error.exit_code(), 2, "{args:?}");
+            let message = error.to_string();
+            assert!(
+                message.contains("--framework") && message.contains("--verbose"),
+                "the refusal names both flags for {args:?}: {message}"
+            );
+        }
+    }
+
+    // Pins the help wording only. The refusal it describes is proven by
+    // `examine_framework_needs_json` and by scenario `examine-120`.
+    #[test]
+    fn examine_help_says_framework_needs_json() {
+        let help = Cli::command()
+            .find_subcommand_mut("examine")
+            .expect("examine subcommand")
+            .render_long_help()
+            .to_string();
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("(needs --json)") && !flat.contains("affects --json only"),
+            "{help}"
+        );
+    }
+
+    /// `--check` changes only the exit code, so it goes with every report form
+    /// and is off unless asked for.
+    #[test]
+    fn examine_check_combines_with_every_report_form() {
+        for (args, expected_check) in [
+            (&[][..], false),
+            (&["--check"][..], true),
+            (&["--check", "--json"][..], true),
+            (&["--check", "--verbose"][..], true),
+        ] {
+            let mut argv = vec!["rocm", "examine"];
+            argv.extend_from_slice(args);
+            let cli = Cli::try_parse_from(argv).expect("--check parses with any report form");
+            let Some(Command::Examine { check, .. }) = cli.command else {
+                panic!("expected the examine command for {args:?}");
+            };
+            assert_eq!(check, expected_check, "{args:?}");
+        }
     }
 
     #[test]
@@ -1317,7 +1505,8 @@ mod tests {
         //                          the refusal without a terminal, each with the record checked);
         //                          `without_a_terminal_a_stop_or_restart_is_refused_with_the_command_that_clears_it`,
         //                          `a_no_at_the_prompt_runs_nothing_and_leaves_the_record_as_it_was`
-        //   fix                    diagnose-08, `consent_without_prompt` unit tests
+        //   fix                    diagnose-08 (no terminal), diagnose-142 (stdin a terminal, output piped),
+        //                          `non_interactive_shell_refuses_instead_of_proceeding`
         //   install driver         driver-install-02
         //   engines install        `system_package_install_action` unit tests
         //   runtimes activate and rollback   runtime-lifecycle-11 and -14
@@ -2006,18 +2195,17 @@ mod tests {
     }
 
     // The other bound on a repository read, and the other figure the same help
-    // sentence states: `TOTAL_BUDGET` in `gguf_source.rs`. The cap above has
-    // this test and the budget did not, so two figures in one sentence were
-    // held to the code to different standards. A doc comment cannot interpolate
-    // a constant, so nothing but this ties the words to the budget they
-    // describe. `docs/manual-testing.md` states the same figure as the
-    // observation a tester checks, so it is pinned here too rather than left as
-    // the one uncovered copy. Mutation: change `TOTAL_BUDGET` and this fails on
-    // the stale sentences.
+    // sentence states: `TOTAL_BUDGET` in `gguf_source.rs`. A doc comment cannot
+    // interpolate a constant, so nothing but this ties the words to the budget
+    // they describe. Mutation: change `TOTAL_BUDGET` and this fails on the
+    // stale sentence.
     #[test]
     fn the_model_help_states_the_budget_the_repository_read_shares() {
-        // A literal, for the reason the sibling test in `gguf_source.rs` gives:
-        // a phrase built from the constant would match every value of it.
+        // The help spells the figure as a word, so the number that word stands
+        // for is written out here; taking it from `TOTAL_BUDGET` would make the
+        // `assert_eq!` below compare the constant with itself. `PHRASE` is that
+        // same figure as the word, so when `TOTAL_BUDGET` changes, change both
+        // here and the help sentence: nothing derives one from the other.
         const SPELLED_MINUTES: u64 = 2;
         const PHRASE: &str = "two-minute budget";
         assert_eq!(
@@ -2042,14 +2230,6 @@ mod tests {
             flat.contains(PHRASE),
             "`rocm diagnose --help` must state the budget the command actually \
              applies (`{PHRASE}`):\n{model_help}"
-        );
-        let manual = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/manual-testing.md"),
-        )
-        .expect("docs/manual-testing.md at the repo root");
-        assert!(
-            manual.contains("finishes within two minutes"),
-            "docs/manual-testing.md has to state the same budget a tester waits out"
         );
     }
 
@@ -2407,39 +2587,69 @@ mod tests {
     }
 
     /// `logging::is_enabled_for` decides that `rocm uninstall` skips the client
-    /// log by looking at the first raw argument. That is only right while the
-    /// subcommand is always `argv[1]`: a global flag in front of it, an alias
-    /// for `uninstall`, or an abbreviated name would start the logger again and
-    /// a dry run would list a `logs` folder it had just made. The e2e scenario
-    /// `uninstall-06` proves the behaviour; this fails earlier, naming the cause.
+    /// log from the parsed command, so a flag in front of the command, or an
+    /// alias for it, cannot start the logger again and make a dry run list a
+    /// `logs` folder it had just made. The e2e scenario `uninstall-06` proves the
+    /// behaviour; this pins the decision. `Cli` has no global flag today, so the
+    /// flags are put in front of the same `Command` in a parser of its own, and
+    /// the last part fails when `Cli` gains one, so this is extended with it.
     #[test]
-    fn uninstall_stays_the_first_argument_the_logger_gate_reads() {
-        let command = Cli::command();
-        let global_args: Vec<_> = command
+    fn a_global_flag_before_the_command_does_not_change_the_logger_decision() {
+        #[derive(Parser, Debug)]
+        struct WithGlobalFlags {
+            #[arg(long, global = true)]
+            remote: Option<String>,
+            #[arg(long, global = true)]
+            verbose: bool,
+            #[command(subcommand)]
+            command: Option<Command>,
+        }
+        let decide = |args: &[&str]| {
+            let argv = std::iter::once("rocm").chain(args.iter().copied());
+            let cli = WithGlobalFlags::try_parse_from(argv).expect("parses");
+            crate::logging::is_enabled_for(cli.command.as_ref(), &[])
+        };
+        for flags in [
+            &[][..],
+            &["--remote", "host"][..],
+            &["--verbose"][..],
+            &["--verbose", "--remote", "host"][..],
+        ] {
+            let with_flags = |command: &[&str]| decide(&[flags, command].concat());
+            assert!(!with_flags(&["uninstall"]), "{flags:?} uninstall");
+            assert!(!with_flags(&["uninstall", "--dry-run"]), "{flags:?}");
+            assert!(with_flags(&["examine"]), "{flags:?} examine");
+            assert!(
+                with_flags(&["runtimes", "uninstall", "x"]),
+                "{flags:?} runtimes uninstall"
+            );
+            assert!(with_flags(&[]), "{flags:?} alone");
+        }
+
+        // The real `Cli`: no top-level flag but clap's own, which end the run
+        // before a command exists, and `--yes`, which only the plain-language
+        // router in `main` reads and the parser refuses; none of them reaches
+        // a command, so the logger starts for them as it always did.
+        let own_flags: Vec<_> = Cli::command()
             .get_arguments()
-            .map(|arg| arg.get_id().as_str())
-            .filter(|id| !matches!(*id, "help" | "version"))
+            .map(|arg| arg.get_id().as_str().to_owned())
+            .filter(|id| !matches!(id.as_str(), "help" | "version"))
             .collect();
         assert!(
-            global_args.is_empty(),
-            "a top-level argument {global_args:?} can come before the subcommand, so \
-             logging::is_enabled_for no longer sees `uninstall` as the first argument"
+            own_flags.is_empty(),
+            "`Cli` gained the top-level flag(s) {own_flags:?}: put them in front of \
+             `uninstall` in this test"
         );
-        let aliased: Vec<_> = command
-            .get_subcommands()
-            .filter(|sub| sub.get_all_aliases().any(|alias| alias == "uninstall"))
-            .map(clap::Command::get_name)
-            .collect();
-        assert!(
-            aliased.is_empty(),
-            "{aliased:?} answers to `uninstall`, which logging::is_enabled_for does not check"
-        );
-        let uninstall = command
-            .find_subcommand("uninstall")
-            .expect("uninstall subcommand exists");
-        assert_eq!(uninstall.get_all_aliases().count(), 0);
-        Cli::try_parse_from(["rocm", "uninstal"])
-            .expect_err("an abbreviated subcommand name must not reach uninstall");
+        for flag in ["--help", "--version", "--yes"] {
+            let cli = Cli::try_parse_from(["rocm", flag, "uninstall"]).ok();
+            assert!(
+                crate::logging::is_enabled_for(
+                    cli.as_ref().and_then(|cli| cli.command.as_ref()),
+                    &[flag.to_owned(), "uninstall".to_owned()],
+                ),
+                "{flag} uninstall"
+            );
+        }
     }
 
     /// `--force` is a likely guess for "skip the confirmation", and without a
@@ -2571,9 +2781,7 @@ mod tests {
     }
 
     /// Every system folder `rocm uninstall --help` names is one the uninstall
-    /// really refuses as a system location. The list is abbreviated (`...`),
-    /// so README carries the whole of it; `uninstall_plan.rs`'s
-    /// `readme_names_every_uninstall_system_root` holds README to the code.
+    /// really refuses as a system location. The list is abbreviated (`...`).
     /// Each platform's names are checked on that platform's lane.
     #[test]
     fn uninstall_help_names_only_folders_it_refuses() {
@@ -2787,6 +2995,27 @@ mod tests {
             TheRockChannel::Release
         );
         assert_eq!(adopt_channel(&[]).expect("parses"), None);
+    }
+
+    #[test]
+    fn install_sdk_verbose_flag_defaults_off_and_wires_through_when_passed() {
+        for (args, expected) in [
+            (vec!["rocm", "install", "sdk"], false),
+            (vec!["rocm", "install", "sdk", "--verbose"], true),
+            // A preview prints the whole plan either way, so the pair is accepted.
+            (
+                vec!["rocm", "install", "sdk", "--dry-run", "--verbose"],
+                true,
+            ),
+        ] {
+            let cli = Cli::try_parse_from(&args).expect("install sdk should parse");
+            match cli.command {
+                Some(Command::Install {
+                    target: InstallTarget::Sdk { verbose, .. },
+                }) => assert_eq!(verbose, expected, "{args:?}"),
+                other => panic!("expected an install sdk target, got {other:?}"),
+            }
+        }
     }
 
     #[test]

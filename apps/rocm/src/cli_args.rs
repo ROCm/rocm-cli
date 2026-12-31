@@ -2,22 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The clap value enums behind the `--framework`, `diagnose --engine`,
-//! `--format`, `--provider`, `--mode`, `--device`, `--telemetry` and
-//! `--permissions` style arguments, and the conversions from them to the
-//! library types they stand for.
-//!
-//! Mechanically relocated from `cli.rs` with no behavior change: attributes,
-//! help text, aliases and declaration order are unchanged. `cli.rs` re-exports
-//! each type, so every module keeps reaching them as `crate::cli::Provider` and
-//! so on. `DiagnoseEngineArg` (`diagnose --engine`) is the exception: it was
-//! added here after the move rather than relocated.
+//! The clap value enums behind arguments such as `--framework`, `--provider`,
+//! `--device` and `--permissions`, and the conversions from them to the library
+//! types they stand for. A new value enum belongs here rather than growing `cli.rs`.
 
 use clap::ValueEnum;
-use rocm_core::{
-    PERMISSIONS_MODE_ASK, PERMISSIONS_MODE_FULL_ACCESS, TELEMETRY_MODE_LOCAL, TELEMETRY_MODE_OFF,
-    WatcherMode,
-};
+use rocm_core::{TELEMETRY_MODE_LOCAL, TELEMETRY_MODE_OFF, WatcherMode};
 
 /// Which framework `rocm examine` should probe.
 ///
@@ -155,10 +145,8 @@ impl DevicePolicyArg {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
-#[value(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SandboxToolArg {
-    ListServers,
     RestartServer,
     StopServer,
 }
@@ -166,7 +154,6 @@ pub(crate) enum SandboxToolArg {
 impl SandboxToolArg {
     pub(crate) const fn as_cli_value(self) -> &'static str {
         match self {
-            Self::ListServers => "list_servers",
             Self::RestartServer => "restart_server",
             Self::StopServer => "stop_server",
         }
@@ -178,21 +165,6 @@ impl TelemetryModeArg {
         match self {
             Self::Local => TELEMETRY_MODE_LOCAL,
             Self::Off => TELEMETRY_MODE_OFF,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
-pub(crate) enum PermissionsModeArg {
-    FullAccess,
-    Ask,
-}
-
-impl PermissionsModeArg {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::FullAccess => PERMISSIONS_MODE_FULL_ACCESS,
-            Self::Ask => PERMISSIONS_MODE_ASK,
         }
     }
 }

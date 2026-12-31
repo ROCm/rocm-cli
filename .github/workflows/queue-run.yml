@@ -23,7 +23,15 @@ on:
         description: "The branch of this repository to test"
         type: string
         default: main
-  # Whether this is a required check is a repository setting, not set here.
+  # This must not be a required check: a workflow that runs only on a schedule or
+  # by hand reports no status on a pull request, so a required check on it would
+  # never be satisfied. Whether it is one is a repository setting, not set here.
+  # The schedule is set against nightly.yml's: its report job
+  # (e2e-report-nightly, step "Fetch the latest queue results") imports only a
+  # queue run that has finished when that step runs, so a run still going then is
+  # not in that night's report. The report then says the queue lanes are absent
+  # (`render_absent` in xtask/src/e2e_queue_import.rs), which release readiness
+  # counts as NO-GO (`Facts::note_queue_absent` in xtask/src/release_readiness.rs).
   schedule:
     - cron: "17 2 * * *"
 
@@ -45,9 +53,9 @@ jobs:
     # most 3 h counted from its start, however long it waited. Following the run
     # to its end and finishing it can take 75 min more, and a start held behind
     # another job's finish is asked again for about 70 min more, so the publish
-    # command gives up after 576 min at the latest (docs/nightly-on-the-queue.md
-    # has the sum). 20 min are margin for the runner's own delays and the upload:
-    # 596 min.
+    # command gives up after 576 min at the latest (`publish_bound_secs` in
+    # xtask/src/workflow_contract.rs holds the sum). 20 min are margin for the
+    # runner's own delays and the upload: 596 min.
     timeout-minutes: 596
     steps:
       - name: Run on the queue and publish

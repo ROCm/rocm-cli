@@ -2,33 +2,10 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Removing and pruning managed-service records: the files one record owns
-//! (`ServiceRecordArtifacts`, `service_record_artifacts`, which rebuilds every
-//! path from the validated id and engine rather than trusting the record),
-//! removing one record (`remove_managed_service_record`) and the `rocm services
-//! prune` plan, render and apply steps (`build_service_prune_plan`,
-//! `render_service_prune_plan`, `apply_service_prune_plan`,
-//! `prune_managed_service_records`) together with the age gate behind them
-//! (`DEFAULT_SERVICE_PRUNE_MIN_AGE_HOURS`, `service_prune_min_age_hours`).
+//! Removing and pruning managed-service records. `service_record_artifacts`
+//! rebuilds the paths a record owns from the validated id and engine rather than
+//! trusting the record.
 //!
-//! Mechanically relocated from `main.rs` with no behavior change at the time;
-//! see `docs/architecture.md`. Since then both commands also delete the copy
-//! of a record's endpoint key an interrupted save left beside it
-//! (`staged_endpoint_keys_by_service`), and prune sweeps such a copy whose
-//! record is gone. This module reads record state through
-//! `managed_service_status.rs` and `services_text.rs` (`load_managed_service`,
-//! `validate_service_id`) and builds its advice text with `service_hints.rs`;
-//! none of those modules depends on this one. `services_cmd.rs`'s `services()`
-//! calls `remove_managed_service_record`, `service_prune_min_age_hours` and
-//! `prune_managed_service_records`, and `cli.rs`'s clap
-//! `ServicesCommand::Prune` definition uses
-//! `DEFAULT_SERVICE_PRUNE_MIN_AGE_HOURS`, which `cli.rs` imports; all four
-//! are `pub(crate)`. Every other item has no caller outside this module and
-//! stays private.
-//!
-//! The cluster's regression tests live in this module's own `mod tests`,
-//! reaching the shared `test_paths`, `plant_service_record` and
-//! `plant_service_record_without_its_key` fixtures through `crate::tests::`.
 //! `services_prune_waits_for_the_managed_launch_lock_before_sweeping` is the
 //! test that pins the launch-lock behavior of `prune_managed_service_records`.
 
@@ -46,6 +23,7 @@ use crate::managed_service_status::{
     container_stop_unresolved, load_managed_services, managed_service_is_live,
     recorded_pids_may_be_running, recorded_service_pids,
 };
+use crate::service_hints::{PruneHint, ServiceRef};
 use crate::services_text::{load_managed_service, validate_service_id};
 use crate::{cli_progress, cli_report, endpoint_keys, service_hints};
 
@@ -387,8 +365,8 @@ pub(crate) fn remove_managed_service_record_with(
     let _ = writeln!(output, "  log: {}", artifacts.log.display());
     let _ = writeln!(
         output,
-        "After this, `rocm services logs {}` and `{}` no longer work.",
-        crate::shell_quote::shell_quote(service_id),
+        "After this, `{}` and `{}` no longer work.",
+        service_hints::services_logs_hint(service_id),
         service_hints::service_action_hint("restart", service_id)
     );
     let _ = writeln!(output);
@@ -724,7 +702,8 @@ fn render_service_prune_plan(plan: &ServicePrunePlan, hours: u64, dry_run: bool)
         let _ = writeln!(output);
         let _ = writeln!(
             output,
-            "Their logs go with them, and `rocm services restart <service-id> --yes` stops working for them."
+            "Their logs go with them, and `{}` stops working for them.",
+            service_hints::service_action_hint("restart", ServiceRef::Placeholder)
         );
     }
     if !plan.orphans.is_empty() {
@@ -948,7 +927,9 @@ fn prune_managed_service_records_with(
 ) -> Result<ServicePruneOutcome> {
     if !dry_run && !yes {
         bail!(
-            "Removing local server records requires --yes.\n\nTry: rocm services prune --dry-run\nThen: rocm services prune --yes"
+            "Removing local server records requires --yes.\n\nTry: {}\nThen: {}",
+            service_hints::services_prune_hint(PruneHint::DryRun),
+            service_hints::services_prune_hint(PruneHint::Yes)
         );
     }
     // Held until this function returns, so no managed launch can be between its
@@ -999,8 +980,10 @@ fn prune_managed_service_records_with(
     if outcome.skipped_recent > 0 {
         let _ = writeln!(
             outcome.text,
-            "  Those are recent enough to still be worth reading: `rocm services logs <id>`.\n  \
-             Run `rocm services prune --any-age --yes` to remove them too."
+            "  Those are recent enough to still be worth reading: `{}`.\n  \
+             Run `{}` to remove them too.",
+            service_hints::services_logs_hint(ServiceRef::Placeholder),
+            service_hints::services_prune_hint(PruneHint::AnyAgeYes)
         );
     }
     if !outcome.failures.is_empty() {

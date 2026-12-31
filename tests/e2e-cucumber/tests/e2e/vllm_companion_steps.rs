@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Offline CLI coverage of strict companion recovery, SDK torch retention, and
-//! vLLM discovery stepping past a build for another ROCm line. The stand-in uv
-//! records installed versions separately from its argv log.
+//! Offline CLI coverage of strict companion recovery, SDK torch retention, the
+//! flash-attn smoke check, and vLLM discovery stepping past a build for another ROCm line.
+//! The stand-in uv records installed versions separately from its argv log.
 
 use std::path::PathBuf;
 

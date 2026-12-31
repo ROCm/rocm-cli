@@ -8,6 +8,9 @@
 //! huggingface). The console pairs an animated braille glyph with the
 //! percentage parsed from the latest output line, so a running job reads as
 //! live progress instead of a wall of text. Pure helpers — no I/O, no state.
+//!
+//! This is not the CLI's `Spinner`/`AnimatedSpinner` in `apps/rocm`'s
+//! `cli_progress.rs`; the two are not interchangeable.
 
 /// Braille spinner frames, advanced one step per UI repaint tick (~250ms).
 const BRAILLE_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];

@@ -2,6 +2,11 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Cloud provider API keys, read from an environment variable or the OS keyring.
+//!
+//! There is no plaintext fallback: when the keyring is unavailable the lookup
+//! fails instead of reading a file (`provider_credential_with_store`).
+
 use anyhow::{Context, Result, anyhow, bail};
 use keyring_core::api::CredentialStoreApi;
 use keyring_core::{Entry, Error as KeyringError};

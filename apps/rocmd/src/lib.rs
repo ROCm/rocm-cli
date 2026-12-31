@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Crate root of `rocmd`, the background daemon, and the library `rocm daemon` embeds.
+
 #![allow(clippy::items_after_test_module)]
 
 pub mod anthropic_proxy;

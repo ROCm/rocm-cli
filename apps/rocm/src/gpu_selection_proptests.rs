@@ -4,7 +4,8 @@
 
 //! Property tests for `--gpu` selection: auto-selection and explicit-index
 //! validation. The oracle is stated from the contract in the doc comments, not
-//! from the implementation's pass structure.
+//! from the implementation's pass structure. Declared from `gpu_policy.rs` as a
+//! child module, so it reaches that file's private selection functions.
 //!
 //! `--gpu auto` (`select_auto_gpu_index`) may choose an ordinal only when it is
 //! present and visible:

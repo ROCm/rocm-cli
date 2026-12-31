@@ -3,72 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! GPU/device-policy parsing, `--gpu`/`--device` selection, and per-GPU VRAM
-//! usage telemetry/warnings: parsing the `--device`/`--gpu` CLI and internal
-//! arguments into `DevicePolicy`/`GpuSelection`, validating and
-//! auto-selecting GPU ordinals (mask- and busy-service-aware) under the
-//! managed-launch lock, reading per-GPU VRAM occupancy (`amd-smi metric
-//! --json`, with an amdgpu DRM sysfs fallback), and building the serve-plan
-//! low-VRAM warning from it.
+//! usage telemetry and warnings.
 //!
-//! Mechanically relocated from `main.rs` with no behavior change (the
-//! `relocation` class in `docs/architecture.md`). `dispatch()` calls directly
-//! into this module at one point — the `Command::EngineServeHttp` arm's
-//! `parse_gpu_indices_arg(gpu.as_deref())?` — re-imported via `use
-//! crate::gpu_policy::parse_gpu_indices_arg;`; `dispatch()`'s own body is
-//! otherwise unaffected.
-//!
-//! This module owns: `parse_device_policy`, `parse_gpu_selection`,
-//! `parse_gpu_indices_arg`, the managed-launch-lock GPU selection
-//! (`select_gpu_indices_under_launch_lock`, `validate_pinned_gpu_index`,
-//! `effective_gpu_count`, `auto_select_gpu_indices`, `select_auto_gpu_index`,
-//! `busy_gpu_indices`), per-GPU VRAM telemetry (the `GpuVramUsage` type,
-//! `gpu_vram_usage`, `simulated_low_vram_usage`, `gpu_vram_usage_amd_smi`,
-//! `gpu_vram_usage_sysfs`, `read_drm_vram_usage`, `read_sysfs_u64`,
-//! `drm_device_is_amd`, `parse_gpu_vram_usage`), the serve-plan low-VRAM
-//! warning (`gpu_low_memory_warning`, `vram_capacity_is_meaningful`,
-//! `serve_gpu_low_memory_warning`), the best-effort `amd-smi`-based GPU
-//! count (`detect_gpu_count`), and whether the GPU a serve launches on shares
-//! system memory (`host_gpu_shares_system_memory`, with
-//! `host_gpu_shares_system_memory_with`, `apu_target_shares_system_memory` and
-//! `gpu_selection_leaves_target_attributable` beneath it; added after the
-//! relocation, so not part of it).
-//!
-//! One item physically interleaved in this span in `main.rs` stayed there
-//! instead of moving: `const fn device_policy_name` sits immediately after
-//! `detect_gpu_count` and before the engine-selection cluster's
-//! `EngineSelection`/`resolve_engine_selection` (now in
-//! `engine_runtime_select.rs`), but it already had callers
-//! outside this cluster — `engine_ipc.rs` and `service_launch.rs` reach it
-//! unqualified via `use crate::{...}`, same as `serve_cmd.rs` does — plus its
-//! own test, so it is not part of this cluster's relocation.
-//!
-//! `main.rs` calls into it for `GpuVramUsage`, `gpu_vram_usage`,
-//! `parse_gpu_indices_arg` (the `dispatch()` call site above),
-//! `serve_gpu_low_memory_warning`, and `vram_capacity_is_meaningful`;
-//! `service_control.rs` calls into it for `parse_device_policy` (from
-//! `restart_child_argv`); `serve_cmd.rs` calls into it for
-//! `detect_gpu_count`, `gpu_vram_usage`, `host_gpu_shares_system_memory`,
-//! `parse_device_policy`, `parse_gpu_selection`,
-//! `select_gpu_indices_under_launch_lock`, `serve_gpu_low_memory_warning`, and
-//! `validate_pinned_gpu_index`;
-//! `engine_ipc.rs` calls into it for `parse_device_policy` (from
-//! `run_builtin_engine_serve_http`, itself reached from `dispatch()`'s own
-//! `__engine-serve-http` arm one level further down). `effective_gpu_count`,
-//! `auto_select_gpu_indices`, `select_auto_gpu_index`,
-//! `simulated_low_vram_usage`, `gpu_vram_usage_amd_smi`,
-//! `gpu_vram_usage_sysfs`, `read_drm_vram_usage`, `read_sysfs_u64`,
-//! `drm_device_is_amd`, `parse_gpu_vram_usage`, `gpu_low_memory_warning`,
-//! `busy_gpu_indices`, `host_gpu_shares_system_memory_with`,
-//! `apu_target_shares_system_memory`, and `gpu_selection_leaves_target_attributable`
-//! have no callers outside this module and stay private;
-//! `GpuVramUsage` and its fields are `pub(crate)` for the same reason —
-//! `model_fit.rs`'s `classify_accelerator_memory`, `serve_cmd.rs`'s
-//! `collect_serve_notes`, and their own tests construct and read them
-//! directly.
-//!
-//! `gpu_vram_usage_sysfs` has two definitions, `#[cfg(target_os = "linux")]`
-//! and `#[cfg(not(target_os = "linux"))]` — both moved intact, cfg-gates
-//! unchanged, no platform behavior change.
+//! `device_policy_name`, the `DevicePolicy` display helper, is in `main.rs`.
 
 #[cfg(any(target_os = "linux", test))]
 use std::fs;
@@ -78,6 +15,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use rocm_core::AppPaths;
+use rocm_core::human_format::{GibRounding, format_gib_tenths};
 use rocm_engine_protocol::{DevicePolicy, GpuSelection};
 
 use crate::managed_service_status::load_managed_services;
@@ -991,8 +929,10 @@ fn gpu_low_memory_warning(gpu_indices: &[u32], vram: Option<&[GpuVramUsage]>) ->
             let free_gib = (usage.total_mb.saturating_sub(usage.used_mb)) as f64 / 1024.0;
             let total_gib = usage.total_mb as f64 / 1024.0;
             return Some(format!(
-                "warning: GPU {index} has only {free_gib:.1} GiB of {total_gib:.1} GiB free; \
-                 serving may fail on VRAM. Free it or pick another with `--gpu <index|auto>`."
+                "warning: GPU {index} has only {} of {} free; \
+                 serving may fail on VRAM. Free it or pick another with `--gpu <index|auto>`.",
+                format_gib_tenths(free_gib, GibRounding::Floor),
+                format_gib_tenths(total_gib, GibRounding::Floor),
             ));
         }
     }
@@ -2328,6 +2268,26 @@ mod tests {
         assert!(warning.contains("free"));
         assert!(gpu_low_memory_warning(&[1], Some(&usage)).is_none());
         assert!(gpu_low_memory_warning(&[0], None).is_none());
+    }
+
+    /// Both figures are measured, so they floor and keep their decimal: an
+    /// 8 GiB card reports 8176 MiB, which is not `8.0 GiB`, and a card that
+    /// reports a whole 8192 MiB still prints `8.0`.
+    #[test]
+    fn the_low_memory_warning_floors_the_measured_figures() {
+        let real_card = [vram(0, 7_000, 8_176)];
+        let warning = gpu_low_memory_warning(&[0], Some(&real_card)).expect("warning");
+        assert!(
+            warning.contains("GPU 0 has only 1.1 GiB of 7.9 GiB free;"),
+            "{warning}"
+        );
+
+        let round_card = [vram(0, 7_168, 8_192)];
+        let warning = gpu_low_memory_warning(&[0], Some(&round_card)).expect("warning");
+        assert!(
+            warning.contains("GPU 0 has only 1.0 GiB of 8.0 GiB free;"),
+            "{warning}"
+        );
     }
 
     fn host_gpu(gfx_target: &str) -> rocm_core::HostGpuSummary {

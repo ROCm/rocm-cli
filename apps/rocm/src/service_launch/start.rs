@@ -4,6 +4,10 @@
 
 //! The background launch path: [`start_managed_service`] and the plain,
 //! line-by-line rendering of its [`ManagedLaunchReport`].
+//!
+//! The function returns the report or the typed `serve_progress::ServeStartupFailed`
+//! when the interactive startup wait stopped (`serve_progress.rs` decides when;
+//! `readiness.rs` samples the manifest for it).
 
 use super::endpoint_auth::drop_orphaned_endpoint_key_on_already_running;
 use super::launch_recipe::RequestedRecipe;

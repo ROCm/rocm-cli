@@ -10,7 +10,7 @@
 //! (`FamilyResolution`) that travel with a request, because choosing the layout
 //! reads both.
 //!
-//! Depends on `version` for the pin grammar; `family` builds on the types here.
+//! Depends on `version` for the pin grammar.
 
 use super::version::{
     VersionStage, normalize_requested_build_date, parse_version, runtime_version_build_date,

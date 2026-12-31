@@ -52,6 +52,20 @@ pub(crate) fn unique_suffix() -> String {
     )
 }
 
+/// Every way an error is shown: `{error}` prints the outermost context only,
+/// `{error:#}` the whole chain on one line, `{error:?}` what `rocm` prints. The
+/// last is cut before the stack backtrace that `RUST_BACKTRACE`, which CI sets,
+/// appends to it.
+pub(crate) fn error_renderings(error: &anyhow::Error) -> [String; 3] {
+    let debug = format!("{error:?}");
+    let debug = debug
+        .split("\n\nStack backtrace:")
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    [format!("{error}"), format!("{error:#}"), debug]
+}
+
 // The case-count rule for property tests that set their own count, shared with
 // `rocm-core`, its integration tests and the Lemonade engine rather than copied.
 #[path = "../../../crates/rocm-core/tests/common/proptest_cases.rs"]

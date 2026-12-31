@@ -17,11 +17,10 @@ as an engagement figure.
 
 ## Where it is graded
 
-Not in this repository. The `skill-evals` job in [`ci.yml`](../.github/workflows/ci.yml)
-runs skillgauge's `structural` check only: it makes no model calls and is advisory.
-`routing` and `behavioral` make paid model calls and need a credential this repository
-does not hold, so they run in [`amd/skills`](https://github.com/amd/skills), which
-vendors this skill and pays for the runs:
+Not in this repository: the `skill-evals` job in [`ci.yml`](../.github/workflows/ci.yml)
+runs only the `structural` check, and its comment there says why. `routing` and
+`behavioral` run in [`amd/skills`](https://github.com/amd/skills), which vendors this
+skill and pays for the runs:
 
 1. A change to `skills/rocm-doctor/` lands on `main` here.
 2. `amd/skills`' nightly `federate-skills` workflow notices that the folder's contents
@@ -34,10 +33,6 @@ vendors this skill and pays for the runs:
 
 So a figure exists for a given version of the skill when a bump pull request for it has
 been graded, and not otherwise.
-
-Running `routing` and `behavioral` from this repository's own `skill-evals` job as well,
-with the credential `amd/skills` uses, is not done yet. This page describes what runs
-today.
 
 Everything in the rest of this page about what runs there was checked on 2026-10-30.
 It is `amd/skills`' workflow and it can change; the files to re-read are
@@ -145,36 +140,29 @@ review and may decline:
 
 A case with a directory under
 [`evals/fixtures/`](../skills/rocm-doctor/evals/fixtures/) is graded against a
-replayed `rocm`: [`evals/hooks.py`](../skills/rocm-doctor/evals/hooks.py) says what
-the stub answers and refuses, and
-[`xtask/src/eval_fixtures.rs`](../xtask/src/eval_fixtures.rs) how the recordings are
-generated, including the `host` and `apply` fields. What a contributor does with them:
+replayed `rocm`. The module docs of
+[`evals/hooks.py`](../skills/rocm-doctor/evals/hooks.py) and
+[`xtask/src/eval_fixtures.rs`](../xtask/src/eval_fixtures.rs) say how. What a
+contributor does with them:
 
 - **After a change to the failure catalog or to what `rocm diagnose` or
-  `rocm fix --json` prints**, including one that arrived with a rebase, run
-  `cargo xtask eval-fixtures` and commit the result; `--check` (run by CI and by
-  `cargo test -p xtask`) names what is stale. Read the diff: it must be only that
-  change, since a changed recording is output the skill is now graded against. When
+  `rocm fix --json` prints**, run `cargo xtask eval-fixtures` and commit the result.
+  Read the diff: it must be only that change, since a changed recording is output the
+  skill is now graded against. When
   `the_premise_a_judged_case_rests_on_is_what_its_replay_records` then fails,
   re-derive the premise from the new replay rather than loosening the assertion.
 - **To add a case**, add it to
   [`evals/fixtures/cases.json`](../skills/rocm-doctor/evals/fixtures/cases.json), run
   the command, and add the same id to
-  [`evals/evals.json`](../skills/rocm-doctor/evals/evals.json). The check fails when
-  the id is not in `evals.json`, when the symptom's text before its first `:` is not in
-  the case's prompt, or when a fixture directory has no case; the command never
-  deletes a directory, so remove one by hand. What an older CLI printed cannot be
-  generated and lives in `evals/fixtures/recorded/`.
+  [`evals/evals.json`](../skills/rocm-doctor/evals/evals.json). The command never
+  deletes a directory, so remove one by hand.
 - **Name no operating system in a prompt** whose answer does not depend on it: a
   prompt that said "on Linux" made the agent on a Windows host decline to run the CLI.
   A case that cannot pass on Windows says why in its `note` in `evals.json`.
 
-Limits: a replay grades how the agent reads and relays an answer about a typed host,
-not whether the CLI is right about a real machine, and it gives the same `diagnose`
-answer whatever `--symptom` is. On Windows, `test_hooks.py` exercises the launcher only
-from paths without spaces or parentheses, and not the agent's own shell. On a machine
-with a real `rocm` installed, the agent's shell can find it before the stub, so a
-missed `logs_contain` pin with otherwise expected behaviour is that, not a regression.
+Limit: a replay grades how the agent reads and relays an answer about a typed host, not
+whether the CLI is right about a real machine, and it gives the same `diagnose` answer
+whatever `--symptom` is.
 
 ## Reading a change
 
@@ -185,14 +173,8 @@ missed `logs_contain` pin with otherwise expected behaviour is that, not a regre
 - **The grading host has no AMD GPU and no `rocm` CLI.** A behavioral case therefore
   grades the skill's procedure (probing first, asking for consent before anything that
   mutates, routing upstream when nothing is established), not whether a diagnosis was
-  correct, unless it has a directory under
-  [`evals/fixtures/`](../skills/rocm-doctor/evals/fixtures/): such a case gets a replayed `rocm`
-  that answers `--version`, `fix --json` and `diagnose` (and `examine --json` for a case
-  that names a host, and `fix <id>` with `--dry-run` or no flag for a case that names a
-  fix to apply) from a recording, so it can grade the version check, how an answer is
-  read, the question the skill asks when the examination finds no AMD GPU, or that
-  nothing is applied before the user said OK. The recordings describe a typed host, not a
-  real machine, so even there a rise does not mean users get fixed faster. See
-  [Eval replays](#eval-replays).
+  correct, unless it has a replayed `rocm` (see [Eval replays](#eval-replays)). The
+  recordings describe a typed host, not a real machine, so even there a rise does not
+  mean users get fixed faster.
 - **Editing the dataset moves the figures.** A changed content hash between two runs
   means the scenario set may have changed; look at that diff before comparing them.

@@ -865,6 +865,13 @@ pub(super) fn simulate_oom_managed_launch(
 
 /// Probe `record`'s endpoint until it answers (`--wait`), for as long as the
 /// server stays alive. Each pass is one [`READINESS_WAIT`]-long readiness wait.
+///
+/// [`wait_for_service_http_ready_with_progress`] gets the same
+/// [`service_still_live`] check this function already uses between passes
+/// (ROCMAI-482), sampled on every poll rather than only every
+/// [`READINESS_WAIT`]: without it, an engine that died early in one pass was
+/// still polled over HTTP for the rest of that pass's 45s budget before
+/// [`wait_past_readiness_budget`]'s own check ever ran.
 pub(super) fn wait_for_record_ready(
     paths: &AppPaths,
     record: &ManagedServiceRecord,
@@ -884,6 +891,7 @@ pub(super) fn wait_for_record_ready(
             endpoint_api_key,
             READINESS_WAIT,
             on_tick,
+            &mut || service_still_live(paths, &record.service_id, service_pid_is_alive),
         )
     };
     wait_past_readiness_budget(
@@ -1044,8 +1052,9 @@ pub(crate) fn managed_engine_exit_failure_detail(service_id: &str, log_path: &Pa
     } else {
         format!(
             "managed engine for service `{service_id}` exited unexpectedly; inspect {} \
-             (or `rocm services logs {service_id}`)\n\nrecent service log output:\n{}",
+             (or `{}`)\n\nrecent service log output:\n{}",
             log_path.display(),
+            service_hints::services_logs_hint(service_id),
             recent_lines.join("\n")
         )
     }
@@ -1373,6 +1382,25 @@ mod tests {
         assert!(detail.contains("svc-dead-1"), "{detail}");
         assert!(detail.contains("exited unexpectedly"), "{detail}");
         assert!(detail.contains("FATAL: HOME is unset"), "{detail}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Mutation: printing the id bare in the `rocm services logs` command fails
+    // this for an id that is not one inert word.
+    #[test]
+    fn exit_failure_detail_quotes_the_service_id_in_the_log_command() {
+        let (root, paths) = test_paths("exit-failure-detail-quoted-id");
+        paths.ensure().expect("ensure paths");
+        let log_path = paths.service_log_path("odd-id");
+        fs::create_dir_all(log_path.parent().expect("log parent")).expect("mkdir log dir");
+        fs::write(&log_path, "FATAL: HOME is unset\n").expect("write log");
+
+        let detail = managed_engine_exit_failure_detail("odd id", &log_path);
+
+        assert!(
+            detail.contains("(or `rocm services logs 'odd id'`)"),
+            "{detail}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1954,6 +1982,52 @@ mod tests {
         let stopped = record_tracking_pid(&paths, std::process::id(), "stopped");
         assert!(!record_still_live(&stopped, service_pid_is_alive));
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// ROCMAI-482: before `wait_for_service_http_ready_with_progress` learned
+    /// to check liveness itself, a record already dead when a pass started
+    /// was still polled over HTTP for that whole pass's `READINESS_WAIT`
+    /// budget (45s in production) before `wait_past_readiness_budget`'s own
+    /// check, below the probe, ever got a turn. Nothing listens on the port
+    /// below, so with the old behavior this test would have to sleep out
+    /// that whole budget to finish; with the fix, `service_still_live` turning
+    /// false ends the wait on the very first poll.
+    #[test]
+    fn wait_for_record_ready_ends_promptly_for_a_record_already_dead_on_disk() {
+        let (root, paths) = test_paths("wait-for-record-ready-dead-on-disk");
+        paths.ensure().expect("paths");
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .expect("bind a throwaway port")
+            .local_addr()
+            .expect("local_addr")
+            .port();
+        // `std::process::id()` is a genuinely live pid, so only the settled
+        // `stopped` status (not a dead pid) is what makes this record read
+        // dead — the same term `record_still_live_ends_the_wait_for_a_dead_pid_with_a_live_status`
+        // pins above.
+        let mut record = record_tracking_pid(&paths, std::process::id(), "stopped");
+        record.port = port;
+        record.write().expect("write");
+
+        let started = std::time::Instant::now();
+        let readiness = wait_for_record_ready(&paths, &record, None, &mut |_| {});
+        let elapsed = started.elapsed();
+        let _ = fs::remove_dir_all(root);
+
+        assert_ne!(
+            readiness,
+            EndpointReadiness::Serving,
+            "nothing is listening on the port"
+        );
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "a record already dead on disk must end the wait well before the \
+             45s readiness budget runs out, not poll it out in full (took \
+             {elapsed:?}); a refused-connection readiness probe can run close \
+             to its own timeout on some runners, so this is a generous \
+             backstop against polling out the whole budget rather than a \
+             tight bound on the happy path"
+        );
     }
 
     #[test]

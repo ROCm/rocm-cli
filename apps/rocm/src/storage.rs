@@ -4,26 +4,28 @@
 
 //! `rocm storage` command handlers.
 //!
-//! Every SDK install that resolves a new version gets its own multi-gigabyte
-//! runtime folder (`runtime_key()` folds the version into the key), and nothing
-//! ever removed the old ones. This module adds the two missing halves: a
-//! read-only report of what is on disk, and a bounded, heavily guarded way to
-//! reclaim the space.
+//! An SDK install that resolves a new version gets its own multi-gigabyte
+//! runtime folder (`runtime_key()` folds the version into the key), so old ones
+//! accumulate. This module provides a read-only report of what is on disk and a
+//! bounded, heavily guarded way to reclaim the space.
 //!
-//! The removal path deliberately owns no deletion logic of its own. Runtime
-//! removal delegates to [`crate::runtimes_cmd::uninstall_runtime`] per selected key so
+//! Runtime removal deliberately owns no deletion logic of its own: it delegates
+//! to [`crate::runtimes_cmd::uninstall_runtime`] per selected key so
 //! config/marker cleanup stays in one place, and the guard that decides whether
 //! a folder may be touched at all is the existing
-//! [`crate::runtime_uninstall::should_remove_runtime_install_root`]. What lives here is only the
-//! *selection* policy — which is exactly the part that needs to be conservative,
-//! because prune acts on a set the user never enumerated.
+//! [`crate::runtime_uninstall::should_remove_runtime_install_root`]. What lives
+//! here for runtimes is the *selection* policy, the part that needs to be
+//! conservative because prune acts on a set the user never enumerated.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
-use rocm_core::{AppPaths, RocmCliConfig, interactive_terminal, require_yes_or_interactive_with};
+use anyhow::{Context, Result, bail};
+use rocm_core::confirm::ask_yes_no;
+use rocm_core::{
+    AppPaths, RocmCliConfig, format_bytes, interactive_terminal, require_yes_or_interactive_with,
+};
 use serde::Serialize;
 
 use crate::cli_report::{JsonOrText, json_or_text_string, print_json_or_text};
@@ -32,10 +34,9 @@ use crate::runtimes_cmd::{
     ActiveRuntimeMarker, InstallRootDecision, active_runtime_marker_path,
     should_remove_runtime_install_root,
 };
-use crate::uninstall_plan::{
-    UninstallPlan, UninstallPlanEntry, confirm_proceeding_with, remove_path,
-};
-use crate::{StorageCommand, format_bytes, therock};
+use crate::service_hints::{self, PruneHint};
+use crate::uninstall_plan::{UninstallPlan, UninstallPlanEntry, proceed_question, remove_path};
+use crate::{StorageCommand, therock};
 
 /// Recent installs kept per retention bucket by default (see
 /// [`retention_group`]): the one in use plus one rollback target. This is the
@@ -84,7 +85,7 @@ impl PathUsage {
 
 /// A size as a report words it: the total when it was read in full, a floor
 /// when part of the tree could not be, and `unread` when none of it could
-/// (`Measurement::nothing_read`), since "0 bytes or more" would claim a reading
+/// (`Measurement::nothing_read`), since "0 B or more" would claim a reading
 /// that never happened.
 fn size_or_floor(bytes: u64, complete: bool, unread: &str) -> String {
     let measurement = Measurement { bytes, complete };
@@ -437,11 +438,21 @@ fn shared_uv_cache_dir() -> Option<PathBuf> {
 /// Best guess at the shared Hugging Face cache. Model weights are large, slow
 /// to refetch, sometimes gated, and often the user's own — reported only.
 fn shared_model_cache_dir() -> Option<PathBuf> {
-    if let Some(value) = std::env::var_os("HF_HOME").filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(value).join("hub"));
-    }
-    let home = rocm_core::runtime_home_dir()?;
-    Some(home.join(".cache").join("huggingface"))
+    model_cache_dir_from(std::env::var_os("HF_HOME"), rocm_core::runtime_home_dir)
+}
+
+/// Hugging Face keeps downloaded models in the `hub` folder of its home, whether
+/// that home is `HF_HOME` or the default `~/.cache/huggingface`. The same layout
+/// as `rocm uninstall`'s cache lookup in `uninstall_plan.rs`.
+fn model_cache_dir_from(
+    hf_home: Option<std::ffi::OsString>,
+    home_dir: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let hf_home = match hf_home.filter(|value| !value.is_empty()) {
+        Some(value) => PathBuf::from(value),
+        None => home_dir()?.join(".cache").join("huggingface"),
+    };
+    Some(hf_home.join("hub"))
 }
 
 /// Every Lemonade tree ROCm CLI could have installed: the data folder's, and
@@ -602,10 +613,11 @@ pub(crate) fn build_report(paths: &AppPaths, config: &RocmCliConfig) -> Result<S
         PathUsage::measure(
             "local server records",
             paths.services_dir(),
-            Some(
-                "one record plus the engine log per local server launch, kept after it stops; list them with `rocm services list --all`, reclaim the space with `rocm services prune`"
-                    .to_owned(),
-            ),
+            Some(format!(
+                "one record plus the engine log per local server launch, kept after it stops; list them with `{}`, reclaim the space with `{}`",
+                service_hints::services_list_all_hint(),
+                service_hints::services_prune_hint(PruneHint::Plain)
+            )),
         ),
     ];
 
@@ -628,7 +640,10 @@ pub(crate) fn build_report(paths: &AppPaths, config: &RocmCliConfig) -> Result<S
         shared_with_other_tools.push(PathUsage::measure(
             "Hugging Face model cache",
             path,
-            Some("shared with other tools; ROCm CLI never removes it".to_owned()),
+            Some(
+                "the hub folder of Hugging Face's home (HF_HOME if set, otherwise ~/.cache/huggingface); shared with other tools; ROCm CLI never removes it"
+                    .to_owned(),
+            ),
         ));
     }
 
@@ -798,6 +813,8 @@ pub(crate) struct PruneEntry {
     pub version: String,
     pub install_root: PathBuf,
     pub size_bytes: u64,
+    /// The ComfyUI inside the folder, which goes with it.
+    pub comfyui: Option<crate::comfyui::InstalledInside>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -867,11 +884,36 @@ pub(crate) fn build_prune_plan(
             }
         }
 
+        // A run record that cannot be read leaves unknown whether the ComfyUI in
+        // the folder runs, and the removal refuses what it cannot tell, so the
+        // install is left out of the plan with the reason instead of failing
+        // the removal that follows the confirmation.
+        let comfyui = match crate::comfyui::installed_inside(paths, manifest) {
+            Ok(comfyui) => comfyui,
+            Err(error) => {
+                plan.skipped.push(format!(
+                    "{runtime_key}: cannot tell whether the ComfyUI in it is running ({error:#}), \
+                     so it is left in place"
+                ));
+                continue;
+            }
+        };
+        if let Some(note) = comfyui
+            .as_ref()
+            .and_then(crate::comfyui::InstalledInside::running_note)
+        {
+            plan.skipped.push(format!(
+                "{runtime_key}: {note}; the install is left in place until then"
+            ));
+            continue;
+        }
+
         plan.remove.push(PruneEntry {
             runtime_key: manifest.runtime_key.clone(),
             version: manifest.version.clone(),
             size_bytes: measure_path(&manifest.install_root).bytes,
             install_root: manifest.install_root.clone(),
+            comfyui,
         });
     }
 
@@ -911,6 +953,11 @@ pub(crate) fn render_prune_plan(plan: &PrunePlan, keep: usize, dry_run: bool) ->
                 format_bytes(entry.size_bytes),
                 entry.install_root.display()
             );
+            if let Some(comfyui) = entry.comfyui.as_ref() {
+                for line in comfyui.plan_lines() {
+                    let _ = writeln!(output, "      comfyui: {line}");
+                }
+            }
         }
     }
     if !plan.skipped.is_empty() {
@@ -1051,7 +1098,9 @@ pub(crate) fn render_downloads_plan(plan: &UninstallPlan, dry_run: bool) -> Stri
 /// nobody to answer the prompt, so `--yes` is required (same rule as
 /// `rocm uninstall`).
 fn approved(action: &str, yes: bool) -> Result<bool> {
-    approved_with(action, yes, interactive_terminal, confirm_proceeding_with)
+    approved_with(action, yes, interactive_terminal, |action| {
+        ask_yes_no(&proceed_question(action))
+    })
 }
 
 /// [`approved`] with the terminal probe and the way to ask passed in, so a test
@@ -1128,6 +1177,7 @@ fn storage_at(
                 return Ok(());
             }
             confirm("removing old ROCm installs", yes)?;
+            let mut failed: Vec<&str> = Vec::new();
             for entry in &plan.remove {
                 // The plan was built before the confirmation prompt blocked on
                 // stdin, so a runtime could have been activated in another
@@ -1154,9 +1204,33 @@ fn storage_at(
                 // only in letter case are distinct installs here, so a lookup
                 // that folded them together would delete a different runtime
                 // than the one the user just confirmed.
-                let result =
-                    crate::runtimes_cmd::uninstall_runtime(paths, &mut config, &entry.runtime_key)
-                        .with_context(|| format!("failed to remove {}", entry.runtime_key))?;
+                //
+                // One entry that cannot be removed (a ComfyUI started in it
+                // since the plan, an I/O error) does not end the batch: the
+                // user confirmed every entry of the plan, so the later ones
+                // are still processed and this one is reported with its
+                // reason. The command then fails, below, so a script sees that
+                // the batch was not fully removed.
+                let result = match crate::runtimes_cmd::uninstall_runtime(
+                    paths,
+                    &mut config,
+                    &entry.runtime_key,
+                ) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        println!("could not remove {}: {error:#}", entry.runtime_key);
+                        crate::record_cli_audit_event(
+                            paths,
+                            "runtime",
+                            "storage_remove_old_installs",
+                            "warn",
+                            format!("failed runtime_key={}", entry.runtime_key),
+                            None,
+                        );
+                        failed.push(entry.runtime_key.as_str());
+                        continue;
+                    }
+                };
                 // `uninstall_runtime` re-evaluates ownership itself and can
                 // decline to delete the folder while still clearing the
                 // registry entry. Reporting the space as reclaimed then would
@@ -1175,6 +1249,9 @@ fn storage_at(
                         crate::runtimes_cmd::lemonade_record_report_line(&result.lemonade_record)
                     {
                         println!("  lemonade: {line}");
+                    }
+                    for line in result.comfyui.report_lines() {
+                        println!("  comfyui: {line}");
                     }
                 } else {
                     println!(
@@ -1198,6 +1275,14 @@ fn storage_at(
                         result.removed_install_root.is_some()
                     ),
                     None,
+                );
+            }
+            if !failed.is_empty() {
+                bail!(
+                    "{} of {} old ROCm installs could not be removed: {}",
+                    failed.len(),
+                    plan.remove.len(),
+                    failed.join(", ")
                 );
             }
             println!("old ROCm installs removed");
@@ -1779,6 +1864,189 @@ mod tests {
         Ok(())
     }
 
+    /// An old install that holds a ComfyUI is removed with it, user data
+    /// included, so the plan the user confirms names it, and once the folder is
+    /// gone no record of ComfyUI still points into it.
+    #[test]
+    fn prune_names_the_comfyui_inside_an_old_install_and_clears_its_records() -> Result<()> {
+        let (root, paths) = test_paths("prune-comfyui");
+        let old = install_fixture(&paths, manifest("old", "gfx110X-all", "7.10.0", 10), 2048)?;
+        install_fixture(&paths, manifest("newer", "gfx110X-all", "7.11.0", 20), 1024)?;
+        let source =
+            crate::comfyui::plant_for_test(&paths, &old, crate::comfyui::PlantedRun::Stopped)?;
+        let app = paths.data_dir.join("apps").join("comfyui");
+
+        let plan = build_prune_plan(&paths, &RocmCliConfig::default(), 1)?;
+        let rendered = render_prune_plan(&plan, 1, false);
+        assert!(
+            rendered.contains(&format!(
+                "      comfyui: its install at {} is inside this runtime folder and would be \
+                 removed with it\n",
+                source.display()
+            )),
+            "{rendered}"
+        );
+        assert!(rendered.contains("your ComfyUI data in "), "{rendered}");
+
+        storage_at(
+            &paths,
+            Some(StorageCommand::RemoveOldInstalls {
+                keep: 1,
+                dry_run: false,
+                yes: true,
+            }),
+            |_, _| Ok(()),
+        )?;
+
+        assert!(!old.install_root.exists());
+        assert!(!app.join("manifests").join("current.json").exists());
+        assert!(!app.join("state").join("running.json").exists());
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// A ComfyUI that runs from an old install keeps the install out of the
+    /// plan, with the command that stops it, instead of failing half way
+    /// through the removal.
+    #[test]
+    fn prune_leaves_an_old_install_while_its_comfyui_runs() -> Result<()> {
+        let (root, paths) = test_paths("prune-comfyui-running");
+        let old = install_fixture(&paths, manifest("old", "gfx110X-all", "7.10.0", 10), 2048)?;
+        install_fixture(&paths, manifest("newer", "gfx110X-all", "7.11.0", 20), 1024)?;
+        let source =
+            crate::comfyui::plant_for_test(&paths, &old, crate::comfyui::PlantedRun::Running)?;
+
+        let plan = build_prune_plan(&paths, &RocmCliConfig::default(), 1)?;
+
+        assert!(plan.remove.is_empty(), "{:?}", plan.remove);
+        let expected = format!("old: ComfyUI is running from {}", source.display());
+        assert!(
+            plan.skipped.iter().any(|line| line.starts_with(&expected)
+                && line.contains("Stop it with `rocm comfyui stop`")
+                && line.ends_with("the install is left in place until then")),
+            "{:?}",
+            plan.skipped
+        );
+        // The removal itself refuses too, should the ComfyUI start after the plan.
+        let error =
+            crate::runtimes_cmd::uninstall_runtime(&paths, &mut RocmCliConfig::default(), "old")
+                .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("`rocm comfyui stop`"),
+            "{error:#}"
+        );
+        assert!(old.install_root.is_dir());
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// A run record that cannot be parsed, or read at all, leaves unknown
+    /// whether the ComfyUI in an old install runs, and removing the install
+    /// deletes its data, so the install is left out of the plan with the reason
+    /// rather than listed, and rather than failing the removal after the
+    /// confirmation.
+    #[test]
+    fn prune_leaves_an_old_install_whose_comfyui_run_record_cannot_be_told() -> Result<()> {
+        let (root, paths) = test_paths("prune-comfyui-unknown-run");
+        let old = install_fixture(&paths, manifest("old", "gfx110X-all", "7.10.0", 10), 2048)?;
+        install_fixture(&paths, manifest("newer", "gfx110X-all", "7.11.0", 20), 1024)?;
+        crate::comfyui::plant_for_test(&paths, &old, crate::comfyui::PlantedRun::Running)?;
+        let run_record = paths
+            .data_dir
+            .join("apps")
+            .join("comfyui")
+            .join("state")
+            .join("running.json");
+
+        // Cannot be parsed.
+        std::fs::write(&run_record, b"{ not json at all")?;
+        let plan = build_prune_plan(&paths, &RocmCliConfig::default(), 1)?;
+        assert!(plan.remove.is_empty(), "{:?}", plan.remove);
+        assert!(
+            plan.skipped.iter().any(|line| line.starts_with("old: ")
+                && line.contains("whether that ComfyUI is running is unknown")
+                && line.contains("run `rocm comfyui stop`")
+                && line.ends_with("the install is left in place until then")),
+            "{:?}",
+            plan.skipped
+        );
+
+        // Cannot be read: a folder where the file should be.
+        std::fs::remove_file(&run_record)?;
+        std::fs::create_dir(&run_record)?;
+        let plan = build_prune_plan(&paths, &RocmCliConfig::default(), 1)?;
+        assert!(plan.remove.is_empty(), "{:?}", plan.remove);
+        assert!(
+            plan.skipped.iter().any(|line| line.starts_with("old: ")
+                && line.contains("cannot tell whether the ComfyUI in it is running")
+                && line.ends_with("so it is left in place")),
+            "{:?}",
+            plan.skipped
+        );
+        assert!(old.install_root.is_dir());
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// A ComfyUI started in one planned install after the plan was built, while
+    /// the confirmation waited, makes that one removal refuse. The refusal must
+    /// not end the batch: the later, already confirmed install is still
+    /// removed, the refused one is named with its reason, and the command
+    /// fails so a script sees the batch was not fully removed.
+    #[test]
+    fn one_install_that_cannot_be_removed_does_not_stop_the_rest_of_the_batch() -> Result<()> {
+        let (root, paths) = test_paths("prune-one-fails");
+        let mut installs = vec![
+            install_fixture(&paths, manifest("oldest", "gfx110X-all", "7.9.0", 10), 1024)?,
+            install_fixture(&paths, manifest("old", "gfx110X-all", "7.10.0", 11), 1024)?,
+        ];
+        install_fixture(&paths, manifest("newer", "gfx110X-all", "7.11.0", 20), 1024)?;
+        let plan = build_prune_plan(&paths, &RocmCliConfig::default(), 1)?;
+        assert_eq!(plan.remove.len(), 2, "{:?}", plan.remove);
+        // The first planned install is the one that fails; the second must
+        // still be processed after it.
+        let first_key = plan.remove[0].runtime_key.clone();
+        let first = installs.remove(
+            installs
+                .iter()
+                .position(|install| install.runtime_key == first_key)
+                .expect("the first planned install is a fixture"),
+        );
+        let second = installs.remove(0);
+
+        let start_comfyui_meanwhile = |_: &str, _: bool| {
+            crate::comfyui::plant_for_test(&paths, &first, crate::comfyui::PlantedRun::Running)
+                .map(|_| ())
+        };
+        let result = storage_at(
+            &paths,
+            Some(StorageCommand::RemoveOldInstalls {
+                keep: 1,
+                dry_run: false,
+                yes: true,
+            }),
+            start_comfyui_meanwhile,
+        );
+
+        let first_left = first.install_root.is_dir();
+        let second_left = second.install_root.is_dir();
+        let message = format!("{:#}", result.as_ref().expect_err("the batch must fail"));
+        let mut stderr = Vec::new();
+        let code = crate::exit_code_reporting_to(result, &mut stderr);
+        let _ = std::fs::remove_dir_all(root);
+
+        assert!(first_left, "the refused install was removed");
+        assert!(!second_left, "the later install was left behind");
+        assert!(
+            message.contains(&format!(
+                "1 of 2 old ROCm installs could not be removed: {first_key}"
+            )),
+            "{message}"
+        );
+        assert_eq!(code, std::process::ExitCode::from(1));
+        Ok(())
+    }
+
     #[test]
     fn prune_plan_skips_installs_without_a_matching_in_tree_manifest() -> Result<()> {
         let (root, paths) = test_paths("prune-plan");
@@ -1880,6 +2148,29 @@ mod tests {
             crate::exit_code_reporting_to(Err(error), &mut stderr),
             std::process::ExitCode::from(5)
         );
+    }
+
+    /// The report once measured `~/.cache/huggingface`, the folder above the one
+    /// Hugging Face downloads into, when `HF_HOME` was unset, while it measured
+    /// `$HF_HOME/hub` when it was set.
+    #[test]
+    fn model_cache_is_the_hub_folder_whether_or_not_hf_home_is_set() {
+        let home = || Some(PathBuf::from("/home/user"));
+        assert_eq!(
+            model_cache_dir_from(None, home),
+            Some(PathBuf::from("/home/user/.cache/huggingface/hub"))
+        );
+        assert_eq!(
+            model_cache_dir_from(Some("/data/hf".into()), home),
+            Some(PathBuf::from("/data/hf/hub"))
+        );
+        // An empty `HF_HOME` is the unset case, not a folder named by nothing.
+        assert_eq!(
+            model_cache_dir_from(Some(std::ffi::OsString::new()), home),
+            Some(PathBuf::from("/home/user/.cache/huggingface/hub"))
+        );
+        // No home folder and no `HF_HOME`: there is no cache to name.
+        assert_eq!(model_cache_dir_from(None, || None), None);
     }
 
     #[test]
@@ -2336,7 +2627,7 @@ mod tests {
 
     /// A folder that exists but could not be opened at all is measured as an
     /// incomplete zero (`measure_path`); the report words that as unknown, not
-    /// as "0 bytes or more", the same as the uninstall review does.
+    /// as "0 B or more", the same as the uninstall review does.
     #[test]
     fn a_tree_that_could_not_be_read_at_all_is_not_given_a_floor() {
         let usage = |exists, size_bytes, size_complete| PathUsage {
@@ -2357,6 +2648,13 @@ mod tests {
             "2.0 KiB or more (part unreadable)"
         );
         assert_eq!(usage(true, Some(2048), true).size_text(), "2.0 KiB");
+        // A count under 1 KiB is `B` (it was `bytes`), and a terabyte is a TiB
+        // (it was `1024.0 GiB`).
+        assert_eq!(usage(true, Some(512), true).size_text(), "512 B");
+        assert_eq!(
+            usage(true, Some(2 * 1_099_511_627_776), true).size_text(),
+            "2.0 TiB"
+        );
         assert_eq!(usage(false, None, false).size_text(), "not present");
         assert_eq!(
             size_or_floor(0, false, "unknown size (unreadable)"),

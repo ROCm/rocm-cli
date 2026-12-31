@@ -298,19 +298,8 @@ fn append_diagnostic_stream(output: &mut String, name: &str, text: &str) {
         let _ = writeln!(
             output,
             "      {}",
-            truncate_diagnostic_line(line.trim(), 220)
+            crate::human_format::truncate_chars(line.trim(), 220)
         );
-    }
-}
-
-#[cfg(windows)]
-fn truncate_diagnostic_line(line: &str, max_chars: usize) -> String {
-    let mut chars = line.chars();
-    let truncated = chars.by_ref().take(max_chars).collect::<String>();
-    if chars.next().is_some() {
-        format!("{truncated}...")
-    } else {
-        truncated
     }
 }
 

@@ -2,28 +2,17 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Shared "bento" box — the single source of box chrome for the dash.
-//!
-//! One helper so every visible box reads as part of one design system:
-//! - rounded corners (`╭╮╰╯`);
-//! - a btop-style inline title whose border dips **down** on each side of the
-//!   label (a short descender), so the title reads as set into the frame
-//!   (see `aristocratos/btop` box titles);
-//! - a [`BoxRole`]-driven border color so color means something (telemetry vs
-//!   action vs warning) and adjacent boxes differ;
-//! - a faint per-role surface tint so boxes lift off the background with a hint
-//!   of their role hue, anchored to the theme bg so it stays legible in light
-//!   and dark themes;
-//! - generous left/top padding (backed off on tiny boxes).
+//! Shared "bento" box chrome for the dash: one helper so boxes read as part of one
+//! design system.
 //!
 //! The 4-tab folder panel ([`crate::ui::tabs::draw_tab_panel`]) is intentionally
 //! NOT drawn through here — it keeps its centered-label folder chrome.
 //!
-//! Popup geometry and framing live here too, beside [`popup`]: [`centered_rect`]
-//! (with [`centered_width`]), [`draw_popup_frame`] and [`grey_overlay`], shared by
-//! `ui/approval.rs`, `ui/job_console.rs` and the other overlays, and by the
-//! Modal renderers (`ui/help_modal.rs`, `ui/warnings_modal.rs`,
-//! `ui/theme_picker.rs` and `ui/menu.rs`).
+//! A bordered, titled box is drawn with [`bento`], or [`popup`] for an overlay,
+//! rather than an inline `Block::default()`.
+//!
+//! Popup geometry and framing ([`centered_rect`], [`draw_popup_frame`],
+//! [`grey_overlay`]) live here too, beside [`popup`].
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};

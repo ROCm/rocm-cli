@@ -2,17 +2,19 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Assert the release/metadata public keys pinned in the installers and
-//! `apps/rocm/src/therock/fetch.rs` match the canonical published keys under
-//! `docs/keys/`.
+//! Assert the public keys pinned in the installers (the release keys) and in
+//! `crates/rocm-core/src/model_catalog.rs` (the model recipe index keys, the
+//! slots of `rocm_core::trust_key`'s routine) match the canonical published keys
+//! under `docs/keys/`.
 //!
 //! This closes the gap where CI verifies release artifacts against the public key
 //! configured in its environment (see `cargo xtask verify-dist`) while
 //! installers and the binary trust a *separately embedded* copy. If those diverge,
 //! CI can bless a release that installers then reject, since installers verify
-//! every install against the pinned release key unless the user supplies
-//! another. This check enforces a single source of truth: the committed
-//! `docs/keys/*.pem` files.
+//! every install against the pinned release keys (the current and the next key;
+//! a release signed with either verifies) unless the user supplies another. This
+//! check enforces a single source of truth: the committed `docs/keys/*.pem`
+//! files.
 //!
 //! Design notes:
 //!
@@ -80,12 +82,14 @@
 //! - **CI cross-check.** When a CI signing public key is configured — the file
 //!   named by `ROCM_CLI_SIGNING_PUBLIC_KEY_PATH`, else the inline
 //!   `ROCM_CLI_SIGNING_PUBLIC_KEY_PEM` release/nightly CI wires from the secret —
-//!   it must equal the canonical *current* release key, so the key CI verifies
-//!   against is exactly the one users pin. Both environment sources are resolved
-//!   in the same order `cargo xtask verify-dist` uses (path before PEM). An
-//!   explicit `--public-key` passed to the gate is not visible here, and this
-//!   runs as its own workflow step, so a *relative* path would resolve against
-//!   each process's own working directory. No workflow does either today.
+//!   it must equal the canonical *current* or *next* release key, so the key CI
+//!   verifies against is one users pin. After a rotation CI signs with the next
+//!   key while the current key stays pinned for releases signed before it. Both
+//!   environment sources are resolved in the same order `cargo xtask verify-dist`
+//!   uses (path before PEM). An explicit `--public-key` passed to the gate is
+//!   not visible here, and this runs as its own workflow step, so a *relative*
+//!   path would resolve against each process's own working directory. No
+//!   workflow does either today.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -96,6 +100,7 @@ const PEM_BEGIN: &str = "-----BEGIN PUBLIC KEY-----";
 const PEM_END: &str = "-----END PUBLIC KEY-----";
 
 const CURRENT_RELEASE_KEY: &str = "release-current";
+const NEXT_RELEASE_KEY: &str = "release-next";
 
 /// The key sources, in the order `cargo xtask verify-dist` resolves them. The names
 /// are `verify-dist`'s own constants, so the two cannot read different variables.
@@ -146,7 +151,7 @@ const PINNED_KEYS: &[PinnedKey] = &[
         ],
     },
     PinnedKey {
-        name: "release-next",
+        name: NEXT_RELEASE_KEY,
         canonical: "docs/keys/rocm-cli-release-next-public.pem",
         sources: &[
             Source {
@@ -161,12 +166,22 @@ const PINNED_KEYS: &[PinnedKey] = &[
             },
         ],
     },
+    // The slots `rocm_core::trust_key` resolves a model recipe index's key from.
     PinnedKey {
-        name: "metadata",
-        canonical: "docs/keys/rocm-cli-metadata-public.pem",
+        name: "model-index-current",
+        canonical: "docs/keys/rocm-cli-model-index-current-public.pem",
         sources: &[Source {
-            path: "apps/rocm/src/therock/fetch.rs",
-            token: "PINNED_METADATA_PUBLIC_KEY_PEM",
+            path: "crates/rocm-core/src/model_catalog.rs",
+            token: "PINNED_MODEL_INDEX_PUBLIC_KEY_CURRENT",
+            embedding: Embedding::Rust,
+        }],
+    },
+    PinnedKey {
+        name: "model-index-next",
+        canonical: "docs/keys/rocm-cli-model-index-next-public.pem",
+        sources: &[Source {
+            path: "crates/rocm-core/src/model_catalog.rs",
+            token: "PINNED_MODEL_INDEX_PUBLIC_KEY_NEXT",
             embedding: Embedding::Rust,
         }],
     },
@@ -658,10 +673,11 @@ fn pinned_pem_body(
 fn check_pinned_keys(root: &Path, ci_public_key: Option<&str>) -> Result<Vec<String>> {
     let mut messages = Vec::new();
     let mut current_release_body: Option<String> = None;
+    let mut next_release_body: Option<String> = None;
 
     for entry in PINNED_KEYS {
-        let canonical_path = root.join(entry.canonical);
-        let canonical_body = match std::fs::read_to_string(&canonical_path) {
+        let canonical_file = root.join(entry.canonical);
+        let canonical_body = match std::fs::read_to_string(&canonical_file) {
             Ok(text) if !text.trim().is_empty() => Some(pem_body(&text).with_context(|| {
                 format!(
                     "{}: {} is not a valid PUBLIC KEY PEM",
@@ -672,6 +688,8 @@ fn check_pinned_keys(root: &Path, ci_public_key: Option<&str>) -> Result<Vec<Str
         };
         if entry.name == CURRENT_RELEASE_KEY {
             current_release_body.clone_from(&canonical_body);
+        } else if entry.name == NEXT_RELEASE_KEY {
+            next_release_body.clone_from(&canonical_body);
         }
 
         for source in entry.sources {
@@ -750,12 +768,16 @@ fn check_pinned_keys(root: &Path, ci_public_key: Option<&str>) -> Result<Vec<Str
     messages.extend(check_ci_public_key(
         ci_public_key,
         current_release_body.as_deref(),
+        next_release_body.as_deref(),
     )?);
     Ok(messages)
 }
 
-/// When a CI signing public key is configured, it must equal the canonical current
-/// release key — the key CI verifies release artifacts against.
+/// When a CI signing public key is configured, it must equal a canonical release
+/// key the installers pin, the current or the next one — the key CI verifies
+/// release artifacts against. During and after a key rotation CI signs with the
+/// next key while the current key stays pinned for releases signed before it, so
+/// either is a key users trust; any other key is one no installer trusts.
 ///
 /// An absent key is reported rather than passed over in silence. This check cannot
 /// *demand* one: `ci.yml` never exposes the signing secret, so requiring it would
@@ -764,6 +786,7 @@ fn check_pinned_keys(root: &Path, ci_public_key: Option<&str>) -> Result<Vec<Str
 fn check_ci_public_key(
     ci_public_key: Option<&str>,
     current_release_body: Option<&str>,
+    next_release_body: Option<&str>,
 ) -> Result<Vec<String>> {
     let env_pem = ci_public_key.unwrap_or_default();
     if env_pem.trim().is_empty() {
@@ -773,23 +796,41 @@ fn check_ci_public_key(
     }
     let env_body = pem_body(env_pem)
         .context("the configured CI signing public key is not a valid PUBLIC KEY PEM")?;
-    let Some(current) = current_release_body else {
+    if current_release_body.is_none() && next_release_body.is_none() {
         return Ok(vec![
-            "ci public key: configured, but no canonical current release key to compare \
-             against yet — skipped"
+            "ci public key: configured, but no canonical release key to compare against \
+             yet — skipped"
                 .to_owned(),
         ]);
-    };
-    if env_body != current {
-        bail!(
-            "the CI signing public key does not match the canonical current release key \
-             ({}); CI would verify against a different key than installers pin",
-            PINNED_KEYS[0].canonical
-        );
     }
-    Ok(vec![
-        "ci public key: matches the canonical current release key".to_owned(),
-    ])
+    for (label, body) in [
+        ("current", current_release_body),
+        ("next", next_release_body),
+    ] {
+        if body == Some(env_body.as_str()) {
+            return Ok(vec![format!(
+                "ci public key: matches the canonical {label} release key"
+            )]);
+        }
+    }
+    bail!(
+        "the CI signing public key matches neither canonical release key ({} or {}); CI \
+         would verify against a different key than installers pin",
+        canonical_path(CURRENT_RELEASE_KEY),
+        canonical_path(NEXT_RELEASE_KEY)
+    )
+}
+
+/// The canonical file of the pinned key called `name`, found by name so a
+/// reordered [`PINNED_KEYS`] cannot make a message or test name the wrong file.
+fn canonical_path(name: &str) -> &'static str {
+    PINNED_KEYS
+        .iter()
+        .find(|entry| entry.name == name)
+        .map_or_else(
+            || panic!("{name} is not a pinned key"),
+            |entry| entry.canonical,
+        )
 }
 
 /// Resolve the CI signing public key the way `verify-dist`'s
@@ -929,11 +970,15 @@ mod tests {
             Ok("the-next")
         );
 
-        let rust = "const PINNED_METADATA_PUBLIC_KEY_PEM: &str = \"the-meta\";\n";
+        let rust = "const PINNED_MODEL_INDEX_PUBLIC_KEY_CURRENT: &str = \"the-index\";\n";
         assert_eq!(
-            extract_constant(rust, "PINNED_METADATA_PUBLIC_KEY_PEM", Embedding::Rust)
-                .map(|c| c.value),
-            Ok("the-meta")
+            extract_constant(
+                rust,
+                "PINNED_MODEL_INDEX_PUBLIC_KEY_CURRENT",
+                Embedding::Rust
+            )
+            .map(|c| c.value),
+            Ok("the-index")
         );
 
         let ps = "$PinnedReleasePublicKeyCurrent = @\"\nthe-here\n\"@\n\
@@ -972,19 +1017,24 @@ mod tests {
     }
 
     /// A second and third distinct key, used as the canonical next-release and
-    /// metadata keys.
+    /// model index keys.
     const NEXT_KEY: &str = "-----BEGIN PUBLIC KEY-----\n\
         MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnextnextnextnext+/\n\
         abcDEF0123456789nextnextnextnextnextnextnextnextnextnextABCD==\n\
         -----END PUBLIC KEY-----\n";
-    const META: &str = "-----BEGIN PUBLIC KEY-----\n\
-        MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmetametametameta+/\n\
-        abcDEF0123456789metametametametametametametametametametaABCD==\n\
+    const INDEX_KEY: &str = "-----BEGIN PUBLIC KEY-----\n\
+        MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAindexindexindexmeta+/\n\
+        abcDEF0123456789indexindexindexindexindexindexindexindexindexmetaABCD==\n\
         -----END PUBLIC KEY-----\n";
 
     const SH_CURRENT: &str = "PINNED_RELEASE_PUBLIC_KEY_CURRENT";
     const PS_CURRENT: &str = "$PinnedReleasePublicKeyCurrent";
-    const RS_META: &str = "PINNED_METADATA_PUBLIC_KEY_PEM";
+    const RS_CURRENT: &str = "PINNED_MODEL_INDEX_PUBLIC_KEY_CURRENT";
+    const RS_NEXT: &str = "PINNED_MODEL_INDEX_PUBLIC_KEY_NEXT";
+    /// The model index's NEXT slot, empty: a fixture that varies the CURRENT slot
+    /// and does not name the NEXT one gets it appended, so the Rust source holds
+    /// both slots the check reads.
+    const RS_DORMANT_NEXT: &str = "const PINNED_MODEL_INDEX_PUBLIC_KEY_NEXT: &str = \"\";\n";
 
     /// The file the check reads `token` from, taken from [`PINNED_KEYS`] so the
     /// tests follow the constant when it moves to another file.
@@ -999,9 +1049,9 @@ mod tests {
             )
     }
 
-    /// The Rust file holding the metadata key.
+    /// The Rust file holding the model index keys.
     fn rs_path() -> &'static str {
-        source_path(RS_META)
+        source_path(RS_CURRENT)
     }
 
     /// The Rust file's name, as the shorter error fragments name it.
@@ -1011,7 +1061,7 @@ mod tests {
 
     /// A scratch repository with all three canonical keys published, so every
     /// slot is live rather than dormant.
-    fn scratch_repo(install_sh: &str, install_ps1: &str, therock_rs: &str) -> tempfile::TempDir {
+    fn scratch_repo(install_sh: &str, install_ps1: &str, index_rs: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::create_dir_all(root.join("docs/keys")).expect("mkdir docs/keys");
@@ -1021,13 +1071,18 @@ mod tests {
         for (file, key) in [
             ("rocm-cli-release-current-public.pem", SAMPLE),
             ("rocm-cli-release-next-public.pem", NEXT_KEY),
-            ("rocm-cli-metadata-public.pem", META),
+            ("rocm-cli-model-index-current-public.pem", INDEX_KEY),
         ] {
             std::fs::write(root.join("docs/keys").join(file), key).expect("write canonical key");
         }
         std::fs::write(root.join("install.sh"), install_sh).expect("write install.sh");
         std::fs::write(root.join("install.ps1"), install_ps1).expect("write install.ps1");
-        std::fs::write(rust, therock_rs).expect("write the Rust source");
+        let next = if index_rs.contains(RS_NEXT) {
+            ""
+        } else {
+            RS_DORMANT_NEXT
+        };
+        std::fs::write(rust, format!("{index_rs}{next}")).expect("write the Rust source");
         dir
     }
 
@@ -1067,15 +1122,15 @@ mod tests {
     }
 
     fn good_rs() -> String {
-        format!("const PINNED_METADATA_PUBLIC_KEY_PEM: &str = \"{META}\";\n")
+        format!("const {RS_CURRENT}: &str = \"{INDEX_KEY}\";\n")
     }
 
     /// Run the check over a scratch repo, require it to fail, and require the
     /// error to contain every `expected` fragment, so a test cannot pass on an
     /// unrelated failure in another slot.
     #[track_caller]
-    fn rejected(install_sh: &str, install_ps1: &str, therock_rs: &str, expected: &[&str]) {
-        let repo = scratch_repo(install_sh, install_ps1, therock_rs);
+    fn rejected(install_sh: &str, install_ps1: &str, index_rs: &str, expected: &[&str]) {
+        let repo = scratch_repo(install_sh, install_ps1, index_rs);
         let error = match check_pinned_keys(repo.path(), None) {
             Ok(messages) => panic!(
                 "the check passed, but the source trusts a different key than \
@@ -1092,8 +1147,8 @@ mod tests {
     }
 
     #[track_caller]
-    fn accepted(install_sh: &str, install_ps1: &str, therock_rs: &str) -> Vec<String> {
-        let repo = scratch_repo(install_sh, install_ps1, therock_rs);
+    fn accepted(install_sh: &str, install_ps1: &str, index_rs: &str) -> Vec<String> {
+        let repo = scratch_repo(install_sh, install_ps1, index_rs);
         check_pinned_keys(repo.path(), None).unwrap_or_else(|error| panic!("{error:#}"))
     }
 
@@ -1103,7 +1158,7 @@ mod tests {
         for expected in [
             "release-current: pinned in install.sh, install.ps1",
             "release-next: pinned in install.sh, install.ps1",
-            &format!("metadata: pinned in {}", rs_path()),
+            &format!("model-index-current: pinned in {}", rs_path()),
         ] {
             assert!(messages.iter().any(|m| m == expected), "{messages:?}");
         }
@@ -1127,18 +1182,14 @@ mod tests {
             let repo = scratch_repo(&sh, &ps, rs);
             for file in [
                 "rocm-cli-release-next-public.pem",
-                "rocm-cli-metadata-public.pem",
+                "rocm-cli-model-index-current-public.pem",
             ] {
                 std::fs::remove_file(repo.path().join("docs/keys").join(file)).expect("rm");
             }
             check_pinned_keys(repo.path(), None).map_err(|error| format!("{error:#}"))
         };
-        let messages = empty_next(
-            "",
-            "",
-            "const PINNED_METADATA_PUBLIC_KEY_PEM: &str = \"\";\n",
-        )
-        .expect("empty dormant slots pass");
+        let messages = empty_next("", "", &format!("const {RS_CURRENT}: &str = \"\";\n"))
+            .expect("empty dormant slots pass");
         assert!(
             messages.iter().any(|m| m
                 == "release-next: no canonical key yet — slots empty in install.sh, \
@@ -1146,23 +1197,15 @@ mod tests {
             "{messages:?}"
         );
 
-        let error = empty_next(
-            NEXT_KEY,
-            "",
-            "const PINNED_METADATA_PUBLIC_KEY_PEM: &str = \"\";\n",
-        )
-        .expect_err("a key pasted into a dormant shell slot must fail");
+        let error = empty_next(NEXT_KEY, "", &format!("const {RS_CURRENT}: &str = \"\";\n"))
+            .expect_err("a key pasted into a dormant shell slot must fail");
         assert!(
             error.contains("install.sh pins a key in PINNED_RELEASE_PUBLIC_KEY_NEXT on line 6")
                 && error.contains("holds no canonical key"),
             "{error}"
         );
-        let error = empty_next(
-            "",
-            NEXT_KEY,
-            "const PINNED_METADATA_PUBLIC_KEY_PEM: &str = \"\";\n",
-        )
-        .expect_err("a key pasted into a dormant PowerShell slot must fail");
+        let error = empty_next("", NEXT_KEY, &format!("const {RS_CURRENT}: &str = \"\";\n"))
+            .expect_err("a key pasted into a dormant PowerShell slot must fail");
         assert!(
             error.contains("install.ps1 pins a key in $PinnedReleasePublicKeyNext"),
             "{error}"
@@ -1170,7 +1213,54 @@ mod tests {
         let error = empty_next("", "", &good_rs())
             .expect_err("a key pasted into a dormant Rust slot must fail");
         assert!(
-            error.contains(&format!("{} pins a key in {RS_META}", rs_path())),
+            error.contains(&format!("{} pins a key in {RS_CURRENT}", rs_path())),
+            "{error}"
+        );
+    }
+
+    /// The Rust NEXT slot is compared like the others: once its canonical key is
+    /// published the slot must embed it, and until then it must stay empty.
+    #[test]
+    fn the_rust_next_slot_is_compared_with_its_canonical_key() {
+        let canonical_next = "docs/keys/rocm-cli-model-index-next-public.pem";
+        let current = format!("const {RS_CURRENT}: &str = \"{INDEX_KEY}\";\n");
+        let next = |key: &str| format!("{current}const {RS_NEXT}: &str = \"{key}\";\n");
+        let publish_next = |repo: &tempfile::TempDir| {
+            std::fs::write(repo.path().join(canonical_next), NEXT_KEY).expect("write next key");
+        };
+
+        let repo = scratch_repo(&good_sh(), &good_ps1(), &next(NEXT_KEY));
+        publish_next(&repo);
+        let messages = check_pinned_keys(repo.path(), None).unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(
+            messages
+                .iter()
+                .any(|m| m == &format!("model-index-next: pinned in {}", rs_path())),
+            "{messages:?}"
+        );
+
+        let repo = scratch_repo(&good_sh(), &good_ps1(), &next(&wrong()));
+        publish_next(&repo);
+        let error = format!(
+            "{:#}",
+            check_pinned_keys(repo.path(), None).expect_err("a wrong key in the slot must fail")
+        );
+        assert!(
+            error.contains(&format!("{} does not embed the canonical key", rs_path()))
+                && error.contains(RS_NEXT),
+            "{error}"
+        );
+
+        // With no canonical file behind it, a key in the slot is rejected.
+        let repo = scratch_repo(&good_sh(), &good_ps1(), &next(NEXT_KEY));
+        let error = format!(
+            "{:#}",
+            check_pinned_keys(repo.path(), None)
+                .expect_err("a key pasted into a dormant slot must fail")
+        );
+        assert!(
+            error.contains(&format!("{} pins a key in {RS_NEXT}", rs_path()))
+                && error.contains("holds no canonical key"),
             "{error}"
         );
     }
@@ -1209,7 +1299,7 @@ mod tests {
     #[test]
     fn rust_commented_canonical_above_a_different_const_is_rejected() {
         let rs = format!(
-            "// const {RS_META}: &str = \"{META}\";\nconst {RS_META}: &str = \"{}\";\n",
+            "// const {RS_CURRENT}: &str = \"{INDEX_KEY}\";\nconst {RS_CURRENT}: &str = \"{}\";\n",
             wrong()
         );
         rejected(
@@ -1218,7 +1308,7 @@ mod tests {
             &rs,
             &[
                 &format!("{} does not embed the canonical key", rs_path()),
-                &format!("{RS_META} (line 6)"),
+                &format!("{RS_CURRENT} (line 6)"),
             ],
         );
     }
@@ -1330,14 +1420,14 @@ mod tests {
             good_ps1()
         );
         let rs = format!(
-            "// {RS_META} stays \"empty\" until published.\n\
-             // const {RS_META}: &str = \"a retired key\";\n\
+            "// {RS_CURRENT} stays \"empty\" until published.\n\
+             // const {RS_CURRENT}: &str = \"a retired key\";\n\
              {}\
-             fn key() -> &'static str {{ {RS_META}.trim() }}\n\
-             fn empty() -> bool {{ {RS_META} == \"\" }}\n\
-             fn arm(k: &str) {{ match k {{ {RS_META} => {{}} _ => {{}} }} }}\n\
+             fn key() -> &'static str {{ {RS_CURRENT}.trim() }}\n\
+             fn empty() -> bool {{ {RS_CURRENT} == \"\" }}\n\
+             fn arm(k: &str) {{ match k {{ {RS_CURRENT} => {{}} _ => {{}} }} }}\n\
              const QUOTE: char = '\"';\n\
-             const OLD_{RS_META}: &str = \"other\";\n",
+             const OLD_{RS_CURRENT}: &str = \"other\";\n",
             good_rs()
         );
         accepted(&sh, &ps1, &rs);
@@ -1414,10 +1504,10 @@ mod tests {
         }
 
         for write in [
-            format!("fn f() {{ let {RS_META} = \"{w}\"; }}\n"),
-            format!("static {RS_META}: &str = \"{w}\";\n"),
-            format!("mod m {{ const {RS_META}: &str = \"{w}\"; }}\n"),
-            format!("/*\nconst {RS_META}: &str = \"{w}\";\n*/\n"),
+            format!("fn f() {{ let {RS_CURRENT} = \"{w}\"; }}\n"),
+            format!("static {RS_CURRENT}: &str = \"{w}\";\n"),
+            format!("mod m {{ const {RS_CURRENT}: &str = \"{w}\"; }}\n"),
+            format!("/*\nconst {RS_CURRENT}: &str = \"{w}\";\n*/\n"),
         ] {
             for rs in [
                 format!("{}{write}", good_rs()),
@@ -1427,7 +1517,7 @@ mod tests {
                     &good_sh(),
                     &good_ps1(),
                     &rs,
-                    &[rs_path(), RS_META, "2 times"],
+                    &[rs_path(), RS_CURRENT, "2 times"],
                 );
             }
         }
@@ -1447,8 +1537,8 @@ mod tests {
              $Global:PinnedReleasePublicKeyNext = \"{NEXT_KEY}\" # rotation slot\n"
         );
         for rs in [
-            format!("pub const {RS_META}: &str = \"{META}\"; // metadata trust root\n"),
-            format!("pub(crate) const {RS_META}: &str = \"{META}\";\n"),
+            format!("pub const {RS_CURRENT}: &str = \"{INDEX_KEY}\"; // index trust root\n"),
+            format!("pub(crate) const {RS_CURRENT}: &str = \"{INDEX_KEY}\";\n"),
         ] {
             accepted(&sh, &ps1, &rs);
         }
@@ -1515,8 +1605,8 @@ mod tests {
             );
         }
         for rs in [
-            format!("fn f() {{ let {RS_META}: &str = \"{META}\"; }}\n"),
-            format!("static {RS_META}: &str = \"{META}\";\n"),
+            format!("fn f() {{ let {RS_CURRENT}: &str = \"{INDEX_KEY}\"; }}\n"),
+            format!("static {RS_CURRENT}: &str = \"{INDEX_KEY}\";\n"),
         ] {
             rejected(
                 &good_sh(),
@@ -1639,12 +1729,12 @@ mod tests {
                 &good_sh(),
                 &good_ps1(),
                 &format!(
-                    "const {RS_META}: &str = \"{}\";\n",
-                    META.replace('\n', &format!("\n{indent}")).trim_end()
+                    "const {RS_CURRENT}: &str = \"{}\";\n",
+                    INDEX_KEY.replace('\n', &format!("\n{indent}")).trim_end()
                 ),
                 &[
                     &format!(
-                        "{} {RS_META} on line 1 has a key line that starts with whitespace",
+                        "{} {RS_CURRENT} on line 1 has a key line that starts with whitespace",
                         rs_file()
                     ),
                     "only install.ps1, which trims each line, may indent a pinned key",
@@ -1662,18 +1752,18 @@ mod tests {
             &good_sh(),
             &good_ps1(),
             &format!(
-                "const {RS_META}: &str = \"{}\";\n",
-                META.replace('\n', "\\n")
+                "const {RS_CURRENT}: &str = \"{}\";\n",
+                INDEX_KEY.replace('\n', "\\n")
             ),
         );
         rejected(
             &good_sh(),
             &good_ps1(),
             &format!(
-                "const {RS_META}: &str = \"{}\";\n",
-                META.replace('\n', "\\t")
+                "const {RS_CURRENT}: &str = \"{}\";\n",
+                INDEX_KEY.replace('\n', "\\t")
             ),
-            &[&format!("{} {RS_META} on line 1 holds `\\`", rs_file())],
+            &[&format!("{} {RS_CURRENT} on line 1 holds `\\`", rs_file())],
         );
     }
 
@@ -1696,10 +1786,10 @@ mod tests {
         rejected(
             &good_sh(),
             &good_ps1(),
-            &format!("const {RS_META}: &str = \"\";\n"),
+            &format!("const {RS_CURRENT}: &str = \"\";\n"),
             &[
                 &format!("{} does not embed the canonical key", rs_file()),
-                RS_META,
+                RS_CURRENT,
             ],
         );
     }
@@ -1778,9 +1868,9 @@ mod tests {
         rejected(
             &good_sh(),
             &good_ps1(),
-            &format!("const {RS_META}: &str = \"{META}\"; const X: u8 = 1;\n"),
+            &format!("const {RS_CURRENT}: &str = \"{INDEX_KEY}\"; const X: u8 = 1;\n"),
             &[&format!(
-                "{} assigns {RS_META} on line 1 to a string followed by",
+                "{} assigns {RS_CURRENT} on line 1 to a string followed by",
                 rs_file()
             )],
         );
@@ -1847,7 +1937,7 @@ mod tests {
         accepted(
             &sh(&format!("{SH_CURRENT}=\"{SAMPLE}\" # current trust root\n")),
             &ps1(&format!("{PS_CURRENT} = @\"\n{SAMPLE}\"@ # current\n")),
-            &format!("const {RS_META}: &str = \"{META}\"; // metadata trust root\n"),
+            &format!("const {RS_CURRENT}: &str = \"{INDEX_KEY}\"; // index trust root\n"),
         );
         accepted(
             &sh(&format!("{SH_CURRENT}=\"{SAMPLE}\";# current\n")),
@@ -2011,7 +2101,7 @@ mod tests {
 
     /// The real installers and Rust source pass as committed, and the check still
     /// bites on them. The copy takes every canonical key the repository
-    /// publishes, so this keeps holding once the NEXT or metadata key is added.
+    /// publishes, so this keeps holding once the NEXT or model index key is added.
     #[test]
     fn the_real_sources_pass_and_their_hardening_is_enforced() {
         let real = repo_root();
@@ -2086,7 +2176,7 @@ mod tests {
         // No CI key configured -> nothing to assert, but the skip is reported so an
         // unset/rotated-away secret does not read as a passing cross-check.
         for absent in [None, Some("   "), Some("")] {
-            let reported = check_ci_public_key(absent, Some(&current)).unwrap();
+            let reported = check_ci_public_key(absent, Some(&current), None).unwrap();
             assert!(
                 reported.iter().any(|m| m.contains("not configured")),
                 "absent CI key should report a skip, got {reported:?}"
@@ -2094,18 +2184,43 @@ mod tests {
         }
 
         // Configured but no canonical current key yet -> skipped, not an error.
-        let skipped = check_ci_public_key(Some(SAMPLE), None).unwrap();
+        let skipped = check_ci_public_key(Some(SAMPLE), None, None).unwrap();
         assert!(skipped.iter().any(|m| m.contains("skipped")));
 
         // Matching CI key -> accepted.
-        assert!(check_ci_public_key(Some(SAMPLE), Some(&current)).is_ok());
+        assert!(check_ci_public_key(Some(SAMPLE), Some(&current), None).is_ok());
 
         // Mismatched CI key -> rejected (CI would verify against a different key).
         let other = SAMPLE.replace("test", "diff");
-        assert!(check_ci_public_key(Some(&other), Some(&current)).is_err());
+        assert!(check_ci_public_key(Some(&other), Some(&current), None).is_err());
 
         // Malformed CI key -> rejected.
-        assert!(check_ci_public_key(Some("not a pem"), Some(&current)).is_err());
+        assert!(check_ci_public_key(Some("not a pem"), Some(&current), None).is_err());
+
+        // After a rotation CI verifies with the next key while the current one stays
+        // pinned: a CI key equal to either pinned release key is accepted and the
+        // log names which, and a key equal to neither is still rejected.
+        let next = pem_body(&other).unwrap();
+        let matched_next = check_ci_public_key(Some(&other), Some(&current), Some(&next)).unwrap();
+        assert!(
+            matched_next
+                .iter()
+                .any(|m| m.contains("canonical next release key")),
+            "{matched_next:?}"
+        );
+        let matched_current =
+            check_ci_public_key(Some(SAMPLE), Some(&current), Some(&next)).unwrap();
+        assert!(
+            matched_current
+                .iter()
+                .any(|m| m.contains("canonical current release key")),
+            "{matched_current:?}"
+        );
+        let third = SAMPLE.replace("test", "third");
+        assert!(check_ci_public_key(Some(&third), Some(&current), Some(&next)).is_err());
+        // A next key alone (nothing canonical for current) is still a key to compare.
+        assert!(check_ci_public_key(Some(&other), None, Some(&next)).is_ok());
+        assert!(check_ci_public_key(Some(&third), None, Some(&next)).is_err());
     }
 
     /// This cross-check and `cargo xtask verify-dist` must resolve the same key
@@ -2208,7 +2323,7 @@ mod tests {
         // ...and that resolved key is what reaches the comparison: a path key that
         // disagrees with the canonical one must fail rather than skip.
         let canonical = pem_body(&other).unwrap();
-        assert!(check_ci_public_key(Some(&resolved), Some(&canonical)).is_err());
+        assert!(check_ci_public_key(Some(&resolved), Some(&canonical), None).is_err());
 
         // The PEM is still used when no path is named.
         assert_eq!(
@@ -2322,7 +2437,7 @@ mod tests {
         let error = run_with(&root, env(wrong.to_str(), None))
             .expect_err("a path key that disagrees with docs/keys must fail the run");
         assert!(
-            format!("{error:#}").contains("does not match the canonical current release key"),
+            format!("{error:#}").contains("matches neither canonical release key"),
             "unexpected failure for a mismatched path key: {error:#}"
         );
 
@@ -2335,6 +2450,17 @@ mod tests {
                 .iter()
                 .any(|m| m.contains("matches the canonical current release key")),
             "a path key equal to docs/keys must be reported as a match, got {matched:?}"
+        );
+
+        // The next release key is one the installers pin too, so a CI key equal to it
+        // passes and is reported as the next key.
+        let next = root.join("docs/keys/rocm-cli-release-next-public.pem");
+        let matched_next = run_with(&root, env(next.to_str(), None)).expect("next key matches");
+        assert!(
+            matched_next
+                .iter()
+                .any(|m| m.contains("matches the canonical next release key")),
+            "a path key equal to the next release key must be reported as a match, got {matched_next:?}"
         );
 
         // The PEM source still reaches the comparison too, and loses to the path.
@@ -2382,7 +2508,7 @@ mod tests {
     /// The canonical current release key exactly as committed, so the checks
     /// below run against the real trust root rather than a fixture.
     fn canonical_release_key_text() -> String {
-        std::fs::read_to_string(repo_root().join(PINNED_KEYS[0].canonical))
+        std::fs::read_to_string(repo_root().join(canonical_path(CURRENT_RELEASE_KEY)))
             .expect("the canonical current release key is committed")
     }
 
@@ -2436,18 +2562,24 @@ mod tests {
     /// A repository root holding the real canonical current release key and the
     /// given installer sources, for running [`check_pinned_keys`] — the real
     /// comparison — end to end. The other canonical keys are absent, so their
-    /// entries are dormant; the check still reads the metadata key's Rust
+    /// entries are dormant; the check still reads the model index keys' Rust
     /// source to confirm its slot is empty, so the layout holds one.
     fn release_layout(canonical: &str, sh: &str, ps1: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(dir.path().join("docs/keys")).expect("create docs/keys");
-        std::fs::write(dir.path().join(PINNED_KEYS[0].canonical), canonical)
-            .expect("write canonical key");
+        std::fs::write(
+            dir.path().join(canonical_path(CURRENT_RELEASE_KEY)),
+            canonical,
+        )
+        .expect("write canonical key");
         let rust = dir.path().join(rs_path());
         std::fs::create_dir_all(rust.parent().expect("a parent"))
             .expect("create the Rust source dir");
-        std::fs::write(rust, "const PINNED_METADATA_PUBLIC_KEY_PEM: &str = \"\";\n")
-            .expect("write the dormant Rust source");
+        std::fs::write(
+            rust,
+            format!("const {RS_CURRENT}: &str = \"\";\n{RS_DORMANT_NEXT}"),
+        )
+        .expect("write the dormant Rust source");
         std::fs::write(dir.path().join("install.sh"), sh).expect("write install.sh");
         std::fs::write(dir.path().join("install.ps1"), ps1).expect("write install.ps1");
         dir
@@ -2630,7 +2762,7 @@ mod tests {
             &install_sh(&canonical, ""),
             &install_ps1(&canonical, ""),
         );
-        let next_canonical = root.path().join(PINNED_KEYS[1].canonical);
+        let next_canonical = root.path().join(canonical_path(NEXT_RELEASE_KEY));
 
         let cases = [
             (
@@ -2711,8 +2843,11 @@ mod tests {
 
         // Publish the key and pin it in install.sh, so the missing install.ps1
         // is the only fault left.
-        std::fs::write(root.path().join(PINNED_KEYS[0].canonical), &canonical)
-            .expect("write canonical key");
+        std::fs::write(
+            root.path().join(canonical_path(CURRENT_RELEASE_KEY)),
+            &canonical,
+        )
+        .expect("write canonical key");
         std::fs::write(root.path().join("install.sh"), install_sh(&canonical, ""))
             .expect("pin the key in install.sh");
         std::fs::remove_file(root.path().join("install.ps1")).expect("remove install.ps1");

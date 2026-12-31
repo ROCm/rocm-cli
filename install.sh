@@ -8,7 +8,6 @@ set -eu
 REPO="${ROCM_CLI_GITHUB_REPO:-ROCm/rocm-cli}"
 CHANNEL="${1:-release}"
 INSTALL_DIR="${ROCM_CLI_INSTALL_DIR:-${HOME}/.local/bin}"
-UPDATE_SHELL_PATH="${ROCM_CLI_UPDATE_SHELL_PATH:-1}"
 
 fail() {
   printf '%s\n' "${C_ERR}!!${C_RESET} rocm-cli installer: $*" >&2
@@ -30,10 +29,44 @@ sha256_file() {
   fi
 }
 
-truthy() {
-  case "${1:-}" in
-    1|true|TRUE|yes|YES|on|ON) return 0 ;;
-    *) return 1 ;;
+# Boolean switches. Every one is read through this, so they all accept the same
+# spellings, matched without regard to case and with surrounding spaces, tabs
+# and line breaks ignored (only those four, spelled out so that the result does
+# not depend on the locale or on what a shell's [:space:] holds): 1, true, yes
+# or on turns a switch on; 0, false, no or off turns it
+# off. An unset, empty or blank value is the switch's default. Anything else is
+# refused rather than guessed at: a mistyped ROCM_CLI_REQUIRE_SIGNATURE that fell
+# back to off would install an unverified bundle without saying so.
+# install.ps1's Get-BoolSwitch accepts the same spellings and words the refusal
+# the same way. The result is left in SWITCH_VALUE (1 or 0), not printed: the
+# refusal has to stop the installer, and `exit` inside a command substitution
+# would only end the substitution.
+parse_switch() {
+  switch_name="$1"
+  switch_raw="${2:-}"
+  switch_default="$3"
+  switch_value="${switch_raw}"
+  switch_tab="$(printf '\t')"
+  switch_cr="$(printf '\r')"
+  switch_nl='
+'
+  while :; do
+    case "${switch_value}" in
+      ' '*|"${switch_tab}"*|"${switch_cr}"*|"${switch_nl}"*) switch_value="${switch_value#?}" ;;
+      *) break ;;
+    esac
+  done
+  while :; do
+    case "${switch_value}" in
+      *' '|*"${switch_tab}"|*"${switch_cr}"|*"${switch_nl}") switch_value="${switch_value%?}" ;;
+      *) break ;;
+    esac
+  done
+  case "${switch_value}" in
+    '') SWITCH_VALUE="${switch_default}" ;;
+    1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]) SWITCH_VALUE=1 ;;
+    0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]) SWITCH_VALUE=0 ;;
+    *) fail "invalid value for ${switch_name}: '${switch_raw}' (use 1, true, yes or on to enable it; 0, false, no or off to disable it; case does not matter; only spaces, tabs and line breaks around the value are ignored)" ;;
   esac
 }
 
@@ -69,6 +102,15 @@ info() {
 ok() {
   printf '%s\n' "${C_OK}::${C_RESET} $*"
 }
+
+# Read every switch up front, so a bad value stops the installer before it
+# downloads or changes anything, whichever path it would have taken.
+parse_switch ROCM_CLI_UPDATE_SHELL_PATH "${ROCM_CLI_UPDATE_SHELL_PATH:-}" 1
+UPDATE_SHELL_PATH="${SWITCH_VALUE}"
+parse_switch ROCM_CLI_DOWNLOAD_ONLY "${ROCM_CLI_DOWNLOAD_ONLY:-}" 0
+DOWNLOAD_ONLY="${SWITCH_VALUE}"
+parse_switch ROCM_CLI_REQUIRE_SIGNATURE "${ROCM_CLI_REQUIRE_SIGNATURE:-}" 0
+REQUIRE_SIGNATURE="${SWITCH_VALUE}"
 
 # Width to draw a download progress bar at, or empty when no bar should be
 # drawn. curl sizes its bar from COLUMNS whenever that variable parses to a
@@ -181,17 +223,19 @@ fetch() {
 }
 
 # Pinned production release signing public keys (trust roots). The CURRENT slot
-# holds the published release key, whose canonical copy is
-# docs/keys/rocm-cli-release-current-public.pem; the NEXT slot stays "" until a
-# rotation key is published. resolve_public_keys falls back to these keys
-# whenever ROCM_CLI_SIGNING_PUBLIC_KEY_PATH and ROCM_CLI_SIGNING_PUBLIC_KEY_PEM
+# holds the key that releases up to the signing-key rotation were signed with,
+# whose canonical copy is docs/keys/rocm-cli-release-current-public.pem; the NEXT
+# slot holds the key that signs releases since, whose canonical copy is
+# docs/keys/rocm-cli-release-next-public.pem. resolve_public_keys falls back to
+# these keys whenever ROCM_CLI_SIGNING_PUBLIC_KEY_PATH and ROCM_CLI_SIGNING_PUBLIC_KEY_PEM
 # are unset, so while a release key is pinned every install on any channel
 # except a pr-<number> channel verifies the detached signature and a missing
 # .sig sidecar fails it, whether ROCM_CLI_REQUIRE_SIGNATURE is unset or 0. A
 # pr-<number> channel installs an unsigned CI bundle and empties this list. A key supplied through those env
 # vars replaces these keys rather than adding to them. Two slots support
 # zero-downtime key rotation: a release signed with either the current or the
-# pre-staged next key verifies, so the next key is trusted before its first use.
+# next key verifies, so releases published before the rotation keep verifying
+# and the next key was trusted before its first use.
 PINNED_RELEASE_PUBLIC_KEY_CURRENT="-----BEGIN PUBLIC KEY-----
 MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxuyScR/BzV+kuXqWAHtE
 +9xiPCWURUYnsio9MOrf2Xe01mBngP7qPcF13+5nrfT3EnuxOn5rSCYwjOndlS+c
@@ -201,7 +245,15 @@ pScZAZoy0LL3Afhn5Hiv71trfbfnnboVSdhnCoMmisl6/sK55zR7VM8hWDTTowl3
 ultUtiz4emTfXDCb2RptOgoydBA+mu9z6O4eVF8S5dVr/S834SK6dD2fWHNnT0dc
 JwIDAQAB
 -----END PUBLIC KEY-----"
-PINNED_RELEASE_PUBLIC_KEY_NEXT=""
+PINNED_RELEASE_PUBLIC_KEY_NEXT="-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwc0JnO8ZVa5ZXk33G/ws
+E0M+njW09r4wKt5P/vYHAhd0gCn/WlDtYSJI19rNw/BYufQSzhbS7GCXrZ6Km8je
+uErYy/nFRab0sybTFGegoZRjO9cpzkztKzXTqUZdVV798z+5gah70XQCfw/KK+nw
+1q+MxOJ4CxlhJGOshQmfy/FDHkJfnWk4wmMUDO40686IquoyRKClzMeJILpBHwXT
+/7fZGo47UdMD4WNIDDKsSaNrPYYOqcUjyryPyw016kyYEEOogNwB90ItfUy0jKdL
+QvnuL8ASGvOn3tTig73gS+sN84Ks/cG/viwMMAuTXTadUNkzFOzH1qzWZNtXGppP
+jQIDAQAB
+-----END PUBLIC KEY-----"
 # Keep each slot to the single assignment above: `cargo xtask verify-pinned-keys`
 # compares exactly that assignment with docs/keys/ and requires this readonly
 # line, which makes any later write fail instead of silently replacing the
@@ -212,21 +264,38 @@ has_pinned_release_keys() {
   [ -n "${PINNED_RELEASE_PUBLIC_KEY_CURRENT}" ] || [ -n "${PINNED_RELEASE_PUBLIC_KEY_NEXT}" ]
 }
 
+# Where the signing key comes from: path or pem when the user named one, else
+# pinned. resolve_public_keys, the pull request channel's key check and the
+# signature line all decide from this, so none can disagree with the others.
+signing_key_origin() {
+  if [ -n "${ROCM_CLI_SIGNING_PUBLIC_KEY_PATH:-}" ]; then
+    printf 'path\n'
+  elif [ -n "${ROCM_CLI_SIGNING_PUBLIC_KEY_PEM:-}" ]; then
+    printf 'pem\n'
+  else
+    printf 'pinned\n'
+  fi
+}
+
 # Emit the candidate signing public keys as newline-separated file paths. An
 # explicit env-provided key wins (an escape hatch for private mirrors); otherwise
 # the pinned production trust roots are used. Requires ${tmp_dir} to exist.
 resolve_public_keys() {
-  if [ -n "${ROCM_CLI_SIGNING_PUBLIC_KEY_PATH:-}" ]; then
-    printf '%s\n' "${ROCM_CLI_SIGNING_PUBLIC_KEY_PATH}"
-    return 0
-  fi
-
-  if [ -n "${ROCM_CLI_SIGNING_PUBLIC_KEY_PEM:-}" ]; then
-    key_path="${tmp_dir}/rocm-cli-signing-public-key.pem"
-    printf '%s\n' "${ROCM_CLI_SIGNING_PUBLIC_KEY_PEM}" > "${key_path}"
-    printf '%s\n' "${key_path}"
-    return 0
-  fi
+  case "$(signing_key_origin)" in
+    path)
+      printf '%s\n' "${ROCM_CLI_SIGNING_PUBLIC_KEY_PATH}"
+      return 0
+      ;;
+    pem)
+      key_path="${tmp_dir}/rocm-cli-signing-public-key.pem"
+      printf '%s\n' "${ROCM_CLI_SIGNING_PUBLIC_KEY_PEM}" > "${key_path}"
+      printf '%s\n' "${key_path}"
+      return 0
+      ;;
+    *)
+      # pinned: the keys below
+      ;;
+  esac
 
   pinned_index=0
   for pinned_pem in "${PINNED_RELEASE_PUBLIC_KEY_CURRENT}" "${PINNED_RELEASE_PUBLIC_KEY_NEXT}"; do
@@ -288,9 +357,6 @@ write_minimal_config_if_missing() {
 {
   "telemetry": {
     "mode": "local"
-  },
-  "permissions": {
-    "mode": "ask"
   },
   "setup": {
     "completed": false
@@ -433,14 +499,24 @@ profile_has_own_block() {
   ' "$1"
 }
 
+path_edit_record_path() {
+  printf '%s\n' "${INSTALL_DIR}/.rocm-cli-path-edit"
+}
+
+# Set when this run added a line to the record, so that the closing output
+# names the record only for edits this run made, never for a file an earlier
+# run left behind.
+PATH_EDIT_RECORDED=0
+
 # Add one line to the record of the PATH change this installer made, unless it
 # is already there.
 record_path_edit() {
-  record="${INSTALL_DIR}/.rocm-cli-path-edit"
+  record="$(path_edit_record_path)"
   if [ -f "${record}" ] && grep -qxF "$1" "${record}"; then
     return 0
   fi
   printf '%s\n' "$1" >> "${record}"
+  PATH_EDIT_RECORDED=1
 }
 
 # The folder fish reads its config from: $XDG_CONFIG_HOME/fish when that is
@@ -549,16 +625,49 @@ install_fish_completions() {
   fi
 }
 
-ensure_installer_process_path() {
-  case ":${PATH}:" in
-    *:"${INSTALL_DIR}":*)
-      return 0
-      ;;
-    *)
-      export PATH="${INSTALL_DIR}:${PATH}"
-      return 0
-      ;;
+# Whether directory $2 is an entry of the colon-separated path list $1.
+path_list_has_dir() {
+  case ":$1:" in
+    *:"$2":*) return 0 ;;
+    *) return 1 ;;
   esac
+}
+
+ensure_installer_process_path() {
+  if ! path_list_has_dir "${PATH}" "${INSTALL_DIR}"; then
+    export PATH="${INSTALL_DIR}:${PATH}"
+  fi
+  return 0
+}
+
+# Whether the installer offers plain `rocm` in its closing output: shell
+# profile updating is on, and either the running shell already runs the
+# installed binary when asked for `rocm` or the login profile holds or mentions
+# the install directory (a plain text match, see profile_has_path_entry). With
+# profile updating off the full path is offered even where `rocm` already
+# resolves, as before.
+# Arguments: $1 is 1 when profile updating is on, $2 is 1 when `rocm` resolved
+# to the installed binary on the PATH the installer started with, $3 is 1 when
+# the login profile holds or mentions the install directory.
+rocm_runs_by_name() {
+  [ "$1" = "1" ] && { [ "$2" = "1" ] || [ "$3" = "1" ]; }
+}
+
+# The closing next-step line(s), from the same three values as
+# rocm_runs_by_name, so the advice cannot disagree with whether plain `rocm`
+# is offered: a new terminal is advised only when the running shell did not
+# already run the installed `rocm` but the login profile holds or mentions the
+# install directory (which it puts first on PATH).
+next_step_hint() {
+  if ! rocm_runs_by_name "$1" "$2" "$3"; then
+    printf 'Run: %s/rocm examine\n' "${INSTALL_DIR}"
+  elif [ "$2" = "1" ]; then
+    printf '%s\n%s\n' \
+      "No restart needed: rocm is already on your PATH." \
+      "Run: rocm examine"
+  else
+    printf 'Open a new terminal, then run: rocm examine\n'
+  fi
 }
 
 print_completion_banner() {
@@ -622,10 +731,6 @@ esac
 # whatever installs it later can repeat every check performed here. Nothing is
 # skipped on either side -- this splits the trust chain across two machines, it
 # does not shorten it.
-DOWNLOAD_ONLY=0
-if truthy "${ROCM_CLI_DOWNLOAD_ONLY:-0}"; then
-  DOWNLOAD_ONLY=1
-fi
 DOWNLOAD_DIR="${ROCM_CLI_DOWNLOAD_DIR:-.}"
 
 # Install from an artifact already on disk instead of downloading one. The
@@ -781,14 +886,11 @@ public_keys="$(resolve_public_keys)"
 # CI does not sign pull request bundles, so the pinned release keys do not
 # apply to them: a key is used only when one was named explicitly or a
 # signature was required, and then the missing .sig fails the install.
-if [ -n "${PR_NUMBER}" ] && [ -z "${ROCM_CLI_SIGNING_PUBLIC_KEY_PATH:-}" ] && [ -z "${ROCM_CLI_SIGNING_PUBLIC_KEY_PEM:-}" ]; then
+if [ -n "${PR_NUMBER}" ] && [ "$(signing_key_origin)" = "pinned" ]; then
   public_keys=""
 fi
 
-require_sig=0
-if truthy "${ROCM_CLI_REQUIRE_SIGNATURE:-0}"; then
-  require_sig=1
-fi
+require_sig="${REQUIRE_SIGNATURE}"
 # This floor changes no outcome while a release key is pinned:
 # resolve_public_keys then always returns a key, and that alone makes the check
 # below verify. If both pinned slots were emptied, has_pinned_release_keys is
@@ -823,7 +925,17 @@ if [ "${require_sig}" -eq 1 ] || [ -n "${public_keys}" ]; then
     fetch "${sig_url}" "${sig_path}" "required signature sidecar is missing or unavailable: ${sig_url}"
   fi
   verify_signature "${archive_path}" "${sig_path}" "${public_keys}"
-  ok "signature verified"
+  if [ "$(signing_key_origin)" = "pinned" ]; then
+    signing_key_words="the pinned release key"
+  else
+    signing_key_words="the key you supplied"
+  fi
+  if [ -n "${LOCAL_ARCHIVE}" ]; then
+    verified_name="${LOCAL_ARCHIVE##*/}"
+  else
+    verified_name="${asset_base}"
+  fi
+  ok "signature verified: ${verified_name} against ${signing_key_words}"
 fi
 
 # Everything above ran unchanged. Only now, with the artifact proven, is it
@@ -853,19 +965,63 @@ bundle_dir="$(find "${extract_dir}" -mindepth 1 -maxdepth 1 -type d | head -n1)"
 
 mkdir -p "${INSTALL_DIR}"
 write_minimal_config_if_missing
+info "ROCm CLI keeps runtimes, engines, logs and caches in its data and cache folders (default: ~/.rocm); rocm examine --verbose shows them"
+
+# Set physical_dir_result to the symlink-free path of folder $1; fails when it
+# cannot be entered. A sentinel after the path keeps command substitution from
+# stripping trailing newlines that belong to the folder's own name: without it,
+# a folder `bin<newline>` resolves to the same text as `bin`.
+physical_dir() {
+  physical_dir_result="$(CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P && printf x)" || return 1
+  physical_dir_result="${physical_dir_result%x}"
+  # pwd ends its line with one newline of its own, which is not the name's.
+  physical_dir_result="${physical_dir_result%"
+"}"
+}
+
+# True when the install record entry $1 names something inside the install
+# folder. The record is a plain file anyone can edit, so the entry is not
+# trusted on its text: a `..` component can climb out of the folder, and a
+# symlinked folder inside it can lead out. The first is refused by name (as are
+# `.` components); an entry naming a real folder, with or without a trailing
+# slash, is refused too, as `rm -f` cannot remove it,
+# the second by resolving the entry's parent folder and comparing it with the
+# resolved install folder. The last component is not followed: removing a
+# symlink removes the link, not what it points at. Same intent as
+# Test-PathUnder in install.ps1.
+manifest_entry_is_inside_install_dir() {
+  entry="$1"
+  case "${entry}" in
+    "${INSTALL_DIR}"/*) ;;
+    *) return 1 ;;
+  esac
+  case "/${entry#"${INSTALL_DIR}"/}/" in
+    */../* | */./*) return 1 ;;
+    *) ;;
+  esac
+  if [ -d "${entry}" ] && [ ! -L "${entry}" ]; then
+    return 1
+  fi
+  physical_dir "${entry%/*}" || return 1
+  entry_parent="${physical_dir_result}"
+  physical_dir "${INSTALL_DIR}" || return 1
+  real_install_dir="${physical_dir_result}"
+  case "${entry_parent%/}/" in
+    "${real_install_dir%/}"/*) return 0 ;;
+    *) ;;
+  esac
+  return 1
+}
 
 if [ -f "${manifest_path}" ]; then
   step "removing previous rocm-cli install"
   while IFS= read -r installed_path; do
     [ -n "${installed_path}" ] || continue
-    case "${installed_path}" in
-      "${INSTALL_DIR}"/*)
-        rm -f "${installed_path}"
-        ;;
-      *)
-        echo "warning: skipping manifest entry outside install dir: ${installed_path}" >&2
-        ;;
-    esac
+    if manifest_entry_is_inside_install_dir "${installed_path}"; then
+      rm -f "${installed_path}"
+    else
+      printf 'warning: skipping manifest entry that is not a file inside install dir: %s\n' "${installed_path}" >&2
+    fi
   done < "${manifest_path}"
   rm -f "${manifest_path}"
 fi
@@ -886,12 +1042,37 @@ while IFS= read -r installed_path; do
   [ -n "${installed_path}" ] || continue
   info "${installed_path}"
 done < "${manifest_path}"
+info "install manifest: ${manifest_path}"
+
+# Read before ensure_installer_process_path puts the folder on the installer's
+# own PATH: whether asking for `rocm` on the PATH the installer inherited from
+# the user's shell runs the binary just installed (`-ef` also accepts another
+# spelling of the same file, such as a trailing slash or a symlinked folder;
+# tests/install-sh/run.sh covers both). This decides whether the closing hint
+# asks for a new terminal. Another `rocm` found first, or none, counts as not
+# found: a new terminal puts the install directory first on PATH.
+# This describes the terminal the installer runs from, not every terminal the
+# user will open (a login shell or an ssh session can start with another PATH).
+# `-ef` is not in POSIX `test`, but dash and bash have it. A shell without it
+# makes the test fail, which counts as not found, so the hint falls back to the
+# new-terminal or full-path advice and never claims `rocm` already works.
+if found_rocm="$(command -v rocm 2>/dev/null)" && [ -n "${found_rocm}" ] \
+  && [ "${found_rocm}" -ef "${INSTALL_DIR}/rocm" ]; then
+  rocm_found_at_start=1
+else
+  rocm_found_at_start=0
+fi
+# 1 once the login shell's profile was written with the PATH entry, or
+# profile_has_path_entry found its marker or the install directory in it. That
+# is a plain text match: a commented-out line, a block for another folder, or a
+# longer path that starts with this one counts.
+profile_holds_path=0
 
 ensure_installer_process_path
 
 case ":${PATH}:" in
   *:"${INSTALL_DIR}":*)
-    if [ "${UPDATE_SHELL_PATH}" = "1" ]; then
+    if [ "${UPDATE_SHELL_PATH}" -eq 1 ]; then
       profile_path="$(profile_path_for_shell)"
       path_expr="$(path_expr_for_profile "${INSTALL_DIR}")"
       profile_result="$(append_path_snippet "${profile_path}" "$(shell_name)" "${path_expr}")" || true
@@ -907,11 +1088,13 @@ case ":${PATH}:" in
       fi
       case "${profile_result}" in
         updated:*)
+          profile_holds_path=1
           ok "shell profile updated:"
           info "profile: ${profile_result#updated:}"
           info "new terminals can run: rocm"
           ;;
         unchanged:*)
+          profile_holds_path=1
           info "shell profile already configured:"
           info "profile: ${profile_result#unchanged:}"
           ;;
@@ -940,11 +1123,15 @@ case ":${PATH}:" in
     ;;
 esac
 
-if [ "${UPDATE_SHELL_PATH}" = "1" ]; then
+# rocm uninstall reads the record to undo the edits above.
+if [ "${PATH_EDIT_RECORDED}" -eq 1 ]; then
+  info "install record of these edits: $(path_edit_record_path)"
+fi
+
+if rocm_runs_by_name "${UPDATE_SHELL_PATH}" "${rocm_found_at_start}" "${profile_holds_path}"; then
   cmd="rocm"
-  next_hint="Open a new terminal, then run: rocm examine"
 else
   cmd="${INSTALL_DIR}/rocm"
-  next_hint="Run: ${cmd} examine"
 fi
+next_hint="$(next_step_hint "${UPDATE_SHELL_PATH}" "${rocm_found_at_start}" "${profile_holds_path}")"
 print_completion_banner "${cmd}" "${next_hint}"

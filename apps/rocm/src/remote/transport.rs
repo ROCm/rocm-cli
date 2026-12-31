@@ -7,7 +7,7 @@
 //! `rocm remote` needs exactly two things from a remote machine: run a command
 //! and read its output, and copy a file over. [`Transport`] captures those and
 //! nothing else, so the orchestration above it stays agnostic to how the host is
-//! reached. [`SshTransport`] is the one real implementation.
+//! reached. [`SshTransport`] implements it over the system `ssh`/`scp`.
 //!
 //! Why shell out to the system `ssh`/`scp` instead of a Rust SSH crate: the
 //! user's existing keys, agent, `~/.ssh/config`, `ProxyJump` hosts, and host
@@ -15,11 +15,9 @@
 //! dependency surface for something as security-sensitive as an SSH client. It
 //! also keeps this code synchronous, matching the command handlers around it.
 //!
-//! Note what is deliberately *absent*: there is no port-forwarding method. An
-//! earlier prototype opened a detached `ssh -L` tunnel and tracked its PID; this
-//! design instead has the remote publish its own service onto the tailnet, so
-//! the data path never runs through the control channel and no local process
-//! outlives the command.
+//! Note what is deliberately *absent*: there is no port-forwarding method. The
+//! remote publishes its own service onto the tailnet, so the data path does not run
+//! through the control channel and there is no local tunnel to keep alive.
 
 #[cfg(test)]
 use std::cell::RefCell;
@@ -495,6 +493,11 @@ pub(crate) struct ScriptedStep {
     /// which trains people to update expectations without reading them.
     matches: String,
     outcome: RemoteOutcome,
+    /// A command that must already have been run for this step to apply, set by
+    /// [`ScriptedStep::once_ran`]. It lets one command have a different reply
+    /// after another changed the machine, which a lookup table of fixed replies
+    /// cannot otherwise say (a status check before and after a withdrawal).
+    after: Option<String>,
 }
 
 #[cfg(test)]
@@ -509,7 +512,15 @@ impl ScriptedStep {
                 stdout: stdout.to_owned(),
                 stderr: String::new(),
             },
+            after: None,
         }
+    }
+
+    /// Apply this step only once a command containing `command` has been run,
+    /// and prefer it over an otherwise equal step that has no such condition.
+    pub(crate) fn once_ran(mut self, command: &str) -> Self {
+        self.after = Some(command.to_owned());
+        self
     }
 
     /// A step whose command runs but exits non-zero — the remote answering "no",
@@ -523,6 +534,7 @@ impl ScriptedStep {
                 stdout: String::new(),
                 stderr: stderr.to_owned(),
             },
+            after: None,
         }
     }
 }
@@ -586,14 +598,20 @@ impl Transport for ScriptedTransport {
             command: command.to_owned(),
             stdin: stdin.map(ToOwned::to_owned),
         });
+        let ran = |wanted: &str| {
+            self.calls.borrow().iter().any(|call| {
+                matches!(call, TransportCall::Exec { command, .. } if command.contains(wanted))
+            })
+        };
         self.steps
             .iter()
             .filter(|step| command.contains(&step.matches))
+            .filter(|step| step.after.as_deref().is_none_or(&ran))
             // Most specific wins. One remote command is often a suffix of
             // another — `rocm --version` and `$HOME/.local/bin/rocm --version`
             // differ only by a prefix — so first-match would answer the second
             // with the first's reply and silently test the wrong branch.
-            .max_by_key(|step| step.matches.len())
+            .max_by_key(|step| (step.matches.len(), step.after.is_some()))
             .map(|step| step.outcome.clone())
             .with_context(|| {
                 format!(
@@ -890,6 +908,32 @@ mod tests {
             .to_string();
         assert!(error.contains("no GPU available"), "{error}");
         assert!(error.contains("rocm serve tiny-model"), "{error}");
+    }
+
+    /// A step that applies only once another command has run is the reply to its
+    /// own command from then on, and the plain step answers before that. The
+    /// conditional step is pushed first on purpose: two steps of equal match
+    /// length tie, `max_by_key` keeps the last of equals, so with the plain step
+    /// pushed after it the plain one would win by order alone. Only the
+    /// preference for a step that has a condition makes the conditional one win
+    /// here, which is what the serve rollback tests rely on.
+    #[test]
+    fn a_step_conditional_on_an_earlier_command_wins_over_a_plain_one_pushed_after_it() {
+        let transport = ScriptedTransport::new(vec![
+            ScriptedStep::ok("status", "after").once_ran("withdraw"),
+            ScriptedStep::ok("status", "before"),
+            ScriptedStep::ok("withdraw", ""),
+        ]);
+
+        let before = transport.exec("status").expect("scripted").stdout;
+        transport.exec("withdraw").expect("scripted");
+        let after = transport.exec("status").expect("scripted").stdout;
+
+        assert_eq!(before, "before", "the condition has not been met yet");
+        assert_eq!(
+            after, "after",
+            "the conditional step must win once it is met"
+        );
     }
 
     #[test]

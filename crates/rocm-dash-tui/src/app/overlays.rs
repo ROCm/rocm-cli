@@ -3,12 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Overlay bookkeeping and input gating: which manager, console, approval or
-//! modal currently owns the keyboard, closing them, and the predicates the key
-//! handlers and the renderer consult to decide whether a key reaches the
-//! dashboard's global hotkeys or backs out of an overlay.
+//! modal currently owns the keyboard.
 //!
-//! A further `impl AppState` block, split out of `app/mod.rs` to keep the core
-//! reducer focused.
+//! A further `impl AppState` block of the reducer in `app/mod.rs`.
 
 use super::{ActiveTab, AppState, Focus, Modal};
 use crate::ui::job_console::{ConsoleExit, console_esc_closes};

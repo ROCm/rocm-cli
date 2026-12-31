@@ -2,19 +2,14 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Chat-input and chat-consent state: accepting or declining the endpoint
-//! prompt, the local-endpoint detection offer, whether the backing endpoint is
-//! still serving, submitting a turn, and applying the agent's reply or error.
-//!
-//! The liveness half folds two sources into one rule
+//! Chat-endpoint liveness folds two sources into one rule
 //! ([`AppState::chat_endpoint_health`]): what the managed-instance registry
-//! reports, and the answer to asking the endpoint itself, which is the only
-//! evidence available for an endpoint the registry never registered. The
+//! reports, and the answer to asking the endpoint itself, which is what
+//! decides for an endpoint the registry never registered. The
 //! asking happens in `event_loop`; everything here stays I/O-free.
 //!
-//! A further `impl AppState` block, split out of `app/mod.rs` to keep the core
-//! reducer focused. Distinct from `app/chat.rs`, which holds the chat-config
-//! and agent-factory free functions this state calls into.
+//! A further `impl AppState` block of the reducer in `app/mod.rs`. The chat-config
+//! and agent-factory free functions this state calls into are in `app/chat.rs`.
 
 use rocm_dash_core::metrics::InstanceStatus;
 

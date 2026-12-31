@@ -18,8 +18,7 @@
 //! runtime launch) or interpolated into a `-Command` string
 //! (`crate::fix::runners::path_export_windows`, `crate::diagnose`'s matching
 //! printed copy). A mistake in either one is a real command-injection or
-//! script-corruption bug, which is why both carry direct unit coverage here
-//! (ROCMAI-727 consolidated them out of per-call-site near-duplicates).
+//! script-corruption bug, which is why both carry direct unit coverage here.
 //!
 //! [`posix_shell_quote`] is also what `apps/rocm`'s `shell_quote` uses for
 //! the command lines the CLI *shows*: the chat approval card, the free-form

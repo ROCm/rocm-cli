@@ -131,13 +131,32 @@ function Confirm-Command {
     }
 }
 
-function Test-Truthy {
-    param([string] $Value)
-    if ([string]::IsNullOrWhiteSpace($Value)) {
+# Boolean switches. Every one is read through this, so they all accept the same
+# spellings, matched without regard to case and with surrounding spaces, tabs
+# and line breaks ignored: 1, true, yes or on turns a switch on; 0, false, no or off turns it
+# off. An unset, empty or blank value is the switch's default. Anything else is
+# refused rather than guessed at: a mistyped ROCM_CLI_REQUIRE_SIGNATURE that fell
+# back to off would install an unverified bundle without saying so. install.sh's
+# parse_switch accepts the same spellings and words the refusal the same way.
+function Get-BoolSwitch {
+    param(
+        [string] $Name,
+        [string] $Value,
+        [bool] $Default
+    )
+    # Only spaces, tabs and line breaks are ignored, as in install.sh: .NET's own
+    # Trim() also strips other Unicode whitespace, which install.sh would refuse.
+    $normalized = if ($null -eq $Value) { "" } else { $Value.Trim([char[]]@(" ", "`t", "`r", "`n")).ToLowerInvariant() }
+    if ($normalized.Length -eq 0) {
+        return $Default
+    }
+    if ($normalized -in @("1", "true", "yes", "on")) {
+        return $true
+    }
+    if ($normalized -in @("0", "false", "no", "off")) {
         return $false
     }
-    $normalized = $Value.Trim().ToLowerInvariant()
-    $normalized -in @("1", "true", "yes", "on")
+    Fail "invalid value for ${Name}: '$Value' (use 1, true, yes or on to enable it; 0, false, no or off to disable it; case does not matter; only spaces, tabs and line breaks around the value are ignored)"
 }
 
 function Resolve-InstallerPath {
@@ -173,18 +192,20 @@ function Convert-FileUriToPath {
 }
 
 # Pinned production release signing public keys (trust roots). The Current slot
-# holds the published release key, whose canonical copy is
-# docs/keys/rocm-cli-release-current-public.pem; the Next slot stays "" until a
-# rotation key is published. Resolve-SigningPublicKey falls back to these keys
-# whenever no key is passed with -SigningPublicKeyPath/-SigningPublicKeyPem (or
+# holds the key that releases up to the signing-key rotation were signed with,
+# whose canonical copy is docs/keys/rocm-cli-release-current-public.pem; the Next
+# slot holds the key that signs releases since, whose canonical copy is
+# docs/keys/rocm-cli-release-next-public.pem. Resolve-SigningPublicKey falls
+# back to these keys whenever no key is passed with -SigningPublicKeyPath/-SigningPublicKeyPem (or
 # ROCM_CLI_SIGNING_PUBLIC_KEY_PATH/ROCM_CLI_SIGNING_PUBLIC_KEY_PEM), so while a
 # release key is pinned every install on any channel except a pr-<number>
 # channel verifies the detached signature and a missing .sig sidecar fails it,
 # whether ROCM_CLI_REQUIRE_SIGNATURE is unset or 0. A pr-<number> channel
 # installs an unsigned CI bundle and empties this list. A key supplied that way replaces
 # these keys rather than adding to them. Two slots support zero-downtime key
-# rotation: a release signed with either the current or the pre-staged next key
-# verifies, so the next key is trusted before its first use.
+# rotation: a release signed with either the current or the next key verifies,
+# so releases published before the rotation keep verifying and the next key was
+# trusted before its first use.
 $PinnedReleasePublicKeyCurrent = @"
 -----BEGIN PUBLIC KEY-----
 MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxuyScR/BzV+kuXqWAHtE
@@ -196,11 +217,39 @@ ultUtiz4emTfXDCb2RptOgoydBA+mu9z6O4eVF8S5dVr/S834SK6dD2fWHNnT0dc
 JwIDAQAB
 -----END PUBLIC KEY-----
 "@
-$PinnedReleasePublicKeyNext = ""
+$PinnedReleasePublicKeyNext = @"
+-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwc0JnO8ZVa5ZXk33G/ws
+E0M+njW09r4wKt5P/vYHAhd0gCn/WlDtYSJI19rNw/BYufQSzhbS7GCXrZ6Km8je
+uErYy/nFRab0sybTFGegoZRjO9cpzkztKzXTqUZdVV798z+5gah70XQCfw/KK+nw
+1q+MxOJ4CxlhJGOshQmfy/FDHkJfnWk4wmMUDO40686IquoyRKClzMeJILpBHwXT
+/7fZGo47UdMD4WNIDDKsSaNrPYYOqcUjyryPyw016kyYEEOogNwB90ItfUy0jKdL
+QvnuL8ASGvOn3tTig73gS+sN84Ks/cG/viwMMAuTXTadUNkzFOzH1qzWZNtXGppP
+jQIDAQAB
+-----END PUBLIC KEY-----
+"@
 
 function Test-HasPinnedReleaseKey {
     return (-not [string]::IsNullOrWhiteSpace($PinnedReleasePublicKeyCurrent)) `
         -or (-not [string]::IsNullOrWhiteSpace($PinnedReleasePublicKeyNext))
+}
+
+# Where the signing key comes from: path or pem when the user named one, else
+# pinned. Resolve-SigningPublicKey, the pull request channel's key check and the
+# signature line all decide from this, so none can disagree with the others.
+function Get-SigningKeyOrigin {
+    param(
+        [string] $KeyPath,
+        [string] $KeyPem
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($KeyPath)) {
+        return "path"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($KeyPem)) {
+        return "pem"
+    }
+    return "pinned"
 }
 
 # Return the candidate signing public keys as an array of file paths. An explicit
@@ -213,11 +262,12 @@ function Resolve-SigningPublicKey {
         [string] $TempRoot
     )
 
-    if (-not [string]::IsNullOrWhiteSpace($KeyPath)) {
+    $origin = Get-SigningKeyOrigin $KeyPath $KeyPem
+    if ($origin -eq "path") {
         return @((Resolve-InstallerPath $KeyPath))
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($KeyPem)) {
+    if ($origin -eq "pem") {
         $path = Join-Path $TempRoot "rocm-cli-signing-public-key.pem"
         Set-Content -LiteralPath $path -Value $KeyPem -Encoding ascii
         return @($path)
@@ -589,9 +639,6 @@ function Write-MinimalConfigIfMissing {
   "telemetry": {
     "mode": "local"
   },
-  "permissions": {
-    "mode": "ask"
-  },
   "setup": {
     "completed": false
   }
@@ -712,6 +759,7 @@ function Add-InstallDirToUserPath {
     } else {
         Write-Ok "user PATH updated:"
         Write-Detail "added: $Path"
+        Write-Detail "install record of these edits: $recordPath"
         Write-Detail "new PowerShell windows can run: rocm"
     }
 
@@ -723,6 +771,12 @@ function Add-InstallDirToUserPath {
         Write-Detail "this PowerShell process can run: rocm"
     }
 }
+
+# Read every switch up front, so a bad value stops the installer before it
+# downloads or changes anything, whichever path it would have taken.
+$envRequireSignature = Get-BoolSwitch "ROCM_CLI_REQUIRE_SIGNATURE" $env:ROCM_CLI_REQUIRE_SIGNATURE $false
+$envUpdateUserPath = Get-BoolSwitch "ROCM_CLI_UPDATE_USER_PATH" $env:ROCM_CLI_UPDATE_USER_PATH $true
+$envUpdateShellPath = Get-BoolSwitch "ROCM_CLI_UPDATE_SHELL_PATH" $env:ROCM_CLI_UPDATE_SHELL_PATH $true
 
 if ([string]::IsNullOrWhiteSpace($Repo)) {
     $Repo = "ROCm/rocm-cli"
@@ -815,7 +869,7 @@ $shaPath = "$archivePath.sha256"
 $sigPath = "$archivePath.sig"
 $extractDir = Join-Path $tempRoot "extract"
 $manifestPath = Join-Path $InstallDir ".rocm-cli-manifest"
-$signatureRequired = $RequireSignature -or (Test-Truthy $env:ROCM_CLI_REQUIRE_SIGNATURE)
+$signatureRequired = $RequireSignature -or $envRequireSignature
 # This floor changes no outcome while a release key is pinned:
 # Resolve-SigningPublicKey then always returns a key, and that alone makes the
 # check below verify. If both pinned slots were emptied,
@@ -844,7 +898,7 @@ try {
         # not apply to them: a key is used only when one was named explicitly
         # or a signature was required, and then the missing .sig fails the
         # install.
-        if ([string]::IsNullOrWhiteSpace($SigningPublicKeyPath) -and [string]::IsNullOrWhiteSpace($SigningPublicKeyPem)) {
+        if ((Get-SigningKeyOrigin $SigningPublicKeyPath $SigningPublicKeyPem) -eq "pinned") {
             $signingPublicKeys = @()
         }
         $prDir = Join-Path $tempRoot "pr-artifact"
@@ -886,7 +940,12 @@ try {
             Fail "required signature sidecar is missing from the pull request artifact: $assetBase.sig"
         }
         Confirm-ArchiveSignature $archivePath $sigPath $signingPublicKeys
-        Write-Ok "signature verified"
+        if ((Get-SigningKeyOrigin $SigningPublicKeyPath $SigningPublicKeyPem) -eq "pinned") {
+            $signingKeyWords = "the pinned release key"
+        } else {
+            $signingKeyWords = "the key you supplied"
+        }
+        Write-Ok "signature verified: $assetBase against $signingKeyWords"
     }
 
     Expand-RocmArchive $archivePath $extractDir
@@ -903,6 +962,7 @@ try {
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     Write-MinimalConfigIfMissing
+    Write-Detail "ROCm CLI keeps runtimes, engines, logs and caches in its data and cache folders (default: %USERPROFILE%\.rocm); rocm examine --verbose shows them"
 
     if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
         Write-Step "removing previous rocm-cli install"
@@ -935,9 +995,10 @@ try {
     foreach ($entry in $manifestEntries) {
         Write-Detail $entry
     }
+    Write-Detail "install manifest: $manifestPath"
 
     $updateUserPath = -not $NoPathUpdate
-    if ($env:ROCM_CLI_UPDATE_USER_PATH -eq "0" -or $env:ROCM_CLI_UPDATE_SHELL_PATH -eq "0") {
+    if (-not $envUpdateUserPath -or -not $envUpdateShellPath) {
         $updateUserPath = $false
     }
 

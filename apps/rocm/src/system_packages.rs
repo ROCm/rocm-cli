@@ -7,15 +7,12 @@
 //! one given the caller's consent, and running its commands (`sudo` apt, dnf or
 //! zypper) without a shell.
 //!
-//! Relocated from `runtime_install_finalize.rs` with no behavior change.
-//!
-//! A leaf: it uses only `std`, `anyhow` and `rocm_core`. The consent bundle for
-//! `rocm install sdk` (`SdkInstallConsents`) stays in `runtime_install_finalize.rs`,
-//! which passes the plain `system_packages` bool in. That module re-exports
-//! `ensure_openmpi_for_vllm`, `ensure_libatomic_for_torch` and
-//! `ensure_libnuma_for_torch` for `install_cmd.rs` and `engines_cmd.rs`. Every plan
-//! here reads the real host's os-release through
-//! `rocm_core::hardware_root::real_os_release`.
+//! A leaf: its production code uses only `std`, `anyhow` and `rocm_core`. The
+//! consent bundle for `rocm install sdk` (`SdkInstallConsents`) stays in
+//! `runtime_install_finalize.rs`, which passes the plain `system_packages` bool
+//! in. The plans read the real
+//! host's os-release through `rocm_core::hardware_root::real_os_release`;
+//! `no_caller_in_this_binary_reads_the_real_os_release_by_hand` says why.
 
 use std::process::{Command as ProcessCommand, Stdio};
 

@@ -52,9 +52,10 @@
 //!   in `cli.rs` keeps every row on one line down to 80 columns);
 //! - a `{` or `}` inside a string in a `#[cfg(test)]` item can end the skipped
 //!   item early or late;
-//! - advice whose verb is a format argument (`{action}` in `service_hints.rs`,
-//!   `{command}` in `runtime_services.rs`) is excluded and checked through the
-//!   functions that build it; advice assembled at run time (the uninstall
+//! - advice whose verb is a format argument (`{command}` in `runtime_services.rs`,
+//!   `{action}` in `rocm_core::service_hints`, whose text is `concat!`ed from a
+//!   macro) is excluded and checked through the functions that build it;
+//!   advice assembled at run time (the uninstall
 //!   refusals' `Try:` line, from `uninstall_command_line`) has no literal and
 //!   is checked by the `uninstall_*_advice_parses_and_clears_the_refusal` tests;
 //! - separate optional groups are tried one at a time, never together (they
@@ -472,18 +473,18 @@ fn walk(dir: &Path, extensions: &[&str], skip: &[&str], files: &mut Vec<PathBuf>
     }
 }
 
-/// Every advised invocation on a source surface. Help text is collected
-/// separately by [`help_text_advice`].
-pub(crate) fn source_advice() -> Vec<Advice> {
-    let root = repo_root();
-    let rel = |path: &Path| {
-        path.strip_prefix(&root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/")
-    };
-    let mut advice = Vec::new();
+/// A path relative to the repository root, with `/` separators.
+fn repo_relative(path: &Path) -> String {
+    path.strip_prefix(repo_root())
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
 
+/// The Rust files whose string literals a user can be shown: every file under
+/// `apps/`, `crates/` and `engines/` that is not test code or build tooling.
+fn production_rust_files() -> Vec<PathBuf> {
+    let root = repo_root();
     // `tests` directories and `*tests.rs` files are test code; `target` is
     // build output; `e2e-report` renders CI reports for contributors.
     let rust_skip = ["target", "tests", "e2e-report", "benches"];
@@ -492,18 +493,27 @@ pub(crate) fn source_advice() -> Vec<Advice> {
         walk(&root.join(top), &["rs"], &rust_skip, &mut rust_files);
     }
     let test_only = test_only_module_files(&rust_files);
-    for path in rust_files {
-        if std::fs::canonicalize(&path).is_ok_and(|path| test_only.contains(&path)) {
-            continue;
-        }
+    rust_files.retain(|path| {
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
         // This module's own fixtures are not advice.
-        if name.ends_with("tests.rs") || name == "build.rs" {
-            continue;
-        }
+        !(std::fs::canonicalize(path).is_ok_and(|path| test_only.contains(&path))
+            || name.ends_with("tests.rs")
+            || name == "build.rs")
+    });
+    rust_files
+}
+
+/// Every advised invocation on a source surface. Help text is collected
+/// separately by [`help_text_advice`].
+pub(crate) fn source_advice() -> Vec<Advice> {
+    let root = repo_root();
+    let rel = |path: &Path| repo_relative(path);
+    let mut advice = Vec::new();
+
+    for path in production_rust_files() {
         extract_rust(&path, &rel(&path), &mut advice);
     }
 
@@ -1293,14 +1303,6 @@ const NOT_INVOCATIONS: &[(&str, &str, &str)] = &[
         "`launcher` label recorded in a benchmark result, not advice",
     ),
     (
-        "apps/rocm/src/service_hints.rs",
-        "rocm services {action} {} --yes",
-        "the verb is a format argument; every value it takes is checked against the \
-         real hint by `service_action_retry_advice_parses_for_generated_ids` (the \
-         `service_action_approved` verbs) and `every_service_action_hint_verb_parses` \
-         (each literal verb a caller passes)",
-    ),
-    (
         "apps/rocm/src/runtime_services.rs",
         "rocm runtimes {command} --restart-services --yes",
         "the subcommand is a format argument; the real hint for every `rocm runtimes` \
@@ -1532,21 +1534,21 @@ fn every_source_is_scanned() {
     );
     assert!(
         has(
-            "apps/rocm/src/service_records.rs:",
-            "rocm services prune --dry-run",
+            "apps/rocm/src/config_cmd.rs:",
+            "rocm config set-provider-key",
             Surface::CommandLine
         ),
-        "labelled `Try: rocm services prune --dry-run` line not found: labelled-line \
+        "labelled `next step: rocm config set-provider-key` line not found: labelled-line \
          extraction is broken"
     );
     assert!(
         has(
-            "apps/rocm/src/service_records.rs:",
-            "rocm services prune --yes",
+            "engines/lemonade/src/backend_probe.rs:",
+            "rocm fix",
             Surface::CommandLine
         ),
-        "labelled `Then: rocm services prune --yes` line (after a `\\n` in the same \
-         literal) not found: per-line literal extraction is broken"
+        "labelled `apply with: rocm fix` line (after a `\\n` in the same literal) not \
+         found: per-line literal extraction is broken"
     );
     assert!(count(Origin::Rust, Surface::CommandLine) >= 90);
     assert!(count(Origin::Rust, Surface::InlineProse) >= 130);
@@ -1600,6 +1602,101 @@ fn exclusions_still_match_something() {
             "NOT_INVOCATIONS entry ({file}, {raw:?}: {reason}) no longer matches any \
              extracted text; remove it"
         );
+    }
+}
+
+/// Where production source may spell a `rocm services` command itself rather
+/// than build it with `rocm_core::service_hints`: `(file, needle, reason)`. A
+/// line of the file that holds the needle is allowed; an empty needle allows
+/// the whole file.
+///
+/// A message that sends the user to a `rocm services` command calls a builder,
+/// so renaming the command group, or changing how a hint spells it, is an edit
+/// to the builders. What is listed here is text that is not such a hint.
+const SERVICES_COMMAND_HOLDERS: &[(&str, &str, &str)] = &[
+    (
+        "crates/rocm-core/src/service_hints.rs",
+        "",
+        "the hint builders",
+    ),
+    (
+        "crates/rocm-dash-tui/src/ui/service_hints.rs",
+        "",
+        "the dash-TUI's copy of the hint builders, which it may not take from `rocm-core`; \
+         `the_dash_tui_copy_prints_and_runs_the_command_the_builders_name` holds it to them",
+    ),
+    (
+        "apps/rocm/src/cli.rs",
+        "",
+        "the command tree's own help text, which moves with the command it describes",
+    ),
+    (
+        "apps/rocm/src/remote/mod.rs",
+        "services list --json",
+        "the command `rocm remote` runs on the remote machine to read its records back, \
+         which is run, not shown as a next step",
+    ),
+];
+
+/// Whether a line of production source types out a `rocm services` command: the
+/// local binary's name, or a `{…}` argument standing for a remote machine's.
+fn names_a_services_command(line: &str) -> bool {
+    line.contains("rocm services") || line.contains("} services ")
+}
+
+#[test]
+fn a_production_source_names_no_services_command_outside_the_hint_builders() {
+    let mut loose = Vec::new();
+    let mut matched = vec![false; SERVICES_COMMAND_HOLDERS.len()];
+    for path in production_rust_files() {
+        let file = repo_relative(&path);
+        let text = std::fs::read_to_string(&path).expect("read Rust source");
+        for (line_no, line) in rust_production_lines(&text) {
+            if !names_a_services_command(&line) {
+                continue;
+            }
+            let holder = SERVICES_COMMAND_HOLDERS
+                .iter()
+                .position(|(holder, needle, _)| *holder == file && line.contains(needle));
+            match holder {
+                Some(index) => matched[index] = true,
+                None => loose.push(format!("{file}:{line_no}: {}", line.trim())),
+            }
+        }
+    }
+    assert!(
+        loose.is_empty(),
+        "these lines type a `rocm services` command instead of calling a builder in \
+         `rocm_core::service_hints` (or, for the dash-TUI, `rocm_dash_tui::ui::service_hints`); \
+         call one, or add a builder for the hint. Add to SERVICES_COMMAND_HOLDERS only text \
+         that is not a next-step hint:\n{}",
+        loose.join("\n")
+    );
+    for ((file, needle, reason), matched) in SERVICES_COMMAND_HOLDERS.iter().zip(matched) {
+        assert!(
+            matched,
+            "SERVICES_COMMAND_HOLDERS entry ({file}, {needle:?}: {reason}) no longer matches \
+             any production line; remove it"
+        );
+    }
+}
+
+// Mutation: matching only the literal `rocm services` fails the remote line.
+#[test]
+fn a_hint_typed_out_is_seen_as_naming_a_services_command() {
+    for line in [
+        r#"println!("  list: rocm services");"#,
+        r#""Check with: ssh {} -- {remote_cli} services list","#,
+        r#""check `rocm services logs {id}` if it does not come up""#,
+    ] {
+        assert!(names_a_services_command(line), "{line}");
+    }
+    for line in [
+        r#"format!("rocm runtimes {command} --restart-services --yes")"#,
+        "let services = load_managed_services(paths)?;",
+        "let hint = service_hints::services_list_all_hint();",
+    ] {
+        assert!(!names_a_services_command(line), "{line}");
     }
 }
 

@@ -52,7 +52,7 @@ No reboot is needed: ROCDXG is userspace.
 
 Confirm afterwards with `rocm examine --verbose`, which should report
 `driver_status: wsl_rocdxg_ready`. Plain `rocm examine` says the same in its
-`Driver:` line (`wsl rocdxg ready`).
+`Driver:` line (`WSL GPU setup complete`).
 
 The download is verified before it is installed. `rocm install driver` carries a
 SHA-256 digest for each published ROCDXG release and checks the `.deb` against
@@ -92,20 +92,26 @@ unverified.
 ### Doing it by hand
 
 The equivalent manual steps, for reference or for a host where the CLI is not
-installed yet. Do not skip the `sha256sum -c` check, because `apt install`
-runs the package's maintainer scripts as root, and run it on the root-owned
-copy rather than on a file in `/tmp` that another user could swap after it is
-checked. Each command in the chain runs only if the one before it succeeded,
-so a failed download stops the block before the check rather than letting it
-check and reinstall a copy an earlier run left staged. The chain runs in a
-subshell whose exit removes the private download directory either way, and the
-block's exit status is the chain's, so a failed download, check or install
-does not report success. `rocm install driver` checks the root-owned copy against a digest pinned in the ROCm CLI source
-(`ROCDXG_PINNED_DIGESTS` in `apps/rocm/src/driver_plan/rocdxg.rs`), which also
-catches a replaced release asset. A digest read from the release page at
-install time catches only a corrupted download. For a version listed in
-`ROCDXG_PINNED_DIGESTS`, use the pinned digest. Set `ROCDXG_VERSION` to the
-release you want and `ROCDXG_SHA256` to its digest:
+installed yet.
+
+- **Verify on the root-owned copy:** Do not skip the `sha256sum -c` check,
+  because `apt install` runs the package's maintainer scripts as root, and run
+  it on the root-owned copy instead of on a file in `/tmp` that another user
+  could swap after it is checked.
+- **Stop on first failure and clean up:** Each command in the chain runs only
+  if the previous one succeeded, so a failed download stops before the check
+  instead of reinstalling an earlier staged copy. The chain runs in a subshell
+  whose exit removes the private download directory either way, and its exit
+  status is the chain's, so a failed download, check, or install does not
+  report success.
+- **Use a pinned digest when available:** `rocm install driver` checks the
+  root-owned copy against a digest pinned in the ROCm CLI source
+  (`ROCDXG_PINNED_DIGESTS` in `apps/rocm/src/driver_plan/rocdxg.rs`), which
+  also catches a replaced release asset; a digest read from the release page at
+  install time catches only a corrupted download. For a version listed in
+  `ROCDXG_PINNED_DIGESTS`, use the pinned digest.
+
+Set `ROCDXG_VERSION` to the release you want and `ROCDXG_SHA256` to its digest:
 
 ```bash
 ROCDXG_VERSION=<version>
@@ -192,7 +198,7 @@ the GPU at about 20 MiB/s, where 10.1.0 on the same host managed at least severa
 hundred MiB/s.
 Loading a large model, which is mostly such copies, can then take far longer than
 usual, and `rocm serve` stays not-ready while its server is still loading. The
-slowdown is in the runtime rather than in `rocm-cli`; it is tracked in
+slowdown is in the runtime instead of in ROCm CLI; it is tracked in
 [issue 1143](https://github.com/ROCm/rocm-cli/issues/1143). Other GPUs and newer
 10.2.x builds have not been measured.
 
@@ -388,6 +394,30 @@ wsl -d <name> --exec /bin/sh -c "echo ok"
 ```
 
 Resolve that error first, then run `rocm diagnose --distro` again.
+
+If it reports `could not inspect '<name>'; wsl.exe timed out after <n> s, so the
+probe inside the distribution did not finish`, the distribution did not stop:
+it was slow to start, or a command in the probe did not finish in time. Where the
+distribution has a `timeout` command, the probe gives `rocminfo` a limit of its
+own, well under the limit for the whole probe, so a `rocminfo` that hangs no
+longer causes this refusal. The diagnosis runs on the other facts instead, and
+its only effect on the findings is that the `fix-wsl-6` case "plumbing complete
+but no GPU enumerated" has no evidence from this distribution, as when
+`rocminfo` is not found; `rocm diagnose --distro` does not print that `rocminfo`
+did not answer. A `rocminfo` that needs more than its own limit is read the same
+way, where before the probe waited for it until the limit for the whole probe.
+Where the distribution has no `timeout` command, `rocminfo` has no limit inside
+the probe and a hang in it is one way to get this refusal, so it is the first
+thing to check. To see how long `rocminfo` takes in the distro, run it there:
+
+```powershell
+wsl -d <name> --exec rocminfo
+```
+
+If it hangs, or takes more than a few seconds, fix that first, then run
+`rocm diagnose --distro` again. If it answers at once, the time went into
+starting the distribution: run the `echo ok` command above once to start it, then
+run `rocm diagnose --distro` again.
 
 ## What `rocm examine` Reports On WSL
 

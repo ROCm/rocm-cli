@@ -17,22 +17,20 @@
 //!   ([`configured_planner_provider`]), [`resolve_freeform_plan_with_provider`]
 //!   sends a structured prompt ([`build_provider_planner_prompt`]) and parses
 //!   the provider's tool-call response
-//!   ([`provider_planner_response_to_plan`]), validating it the same way a
-//!   deterministic plan is validated — it can never bypass the GPU-required or
-//!   local-bind-only rules the deterministic path enforces.
+//!   ([`provider_planner_response_to_plan`]), whose `serve` calls are held to
+//!   the GPU-required and local-bind rules by
+//!   `tool_policy::validate_serve_command_safety`.
 //!
 //! [`render_structured_request_plan`] renders a plan for the no-`--yes` review
 //! path; [`plan_next_action`] reduces a plan to the single next
-//! [`FreeformPlanAction`] the dispatch flow executes.
-//! [`plan_freeform_request_with_context`] builds a plan exactly once and
-//! derives both from that same value, so a provider-assisted plan (not
-//! guaranteed deterministic across calls) can never describe one command to
-//! the caller that renders it and a different one to the caller that executes
-//! it. Everything downstream of "is this request freeform at all"
+//! [`FreeformPlanAction`] the dispatch flow executes. A provider-assisted
+//! plan's argvs go through `tool_policy.rs`'s `validate_model_chosen_argv`.
+//!
+//! Everything downstream of "is this request freeform at all"
 //! (`parse_freeform_invocation`/`should_treat_as_freeform`, which stay in
-//! `main.rs`) and "is this action safe to execute" (`validate_freeform_execution_action`,
-//! which moved to `freeform_execution.rs` in a later follow-up, ROCMAI-726) is
-//! out of scope here — this module only builds and renders the plan.
+//! `main.rs`) and "is this action safe to execute"
+//! (`validate_freeform_execution_action`, in `freeform_execution.rs`) is out of
+//! scope here: this module only builds and renders the plan.
 
 use anyhow::{Context, Result, bail};
 use clap::Parser as _;
@@ -44,9 +42,9 @@ use serde::Deserialize;
 use std::fmt::Write as _;
 
 // `format_structured_tool_call` lives in `rocm_argv.rs` and stays reachable here
-// as `freeform_planner::format_structured_tool_call` (read by `comfyui.rs`,
-// `freeform_execution.rs` and `providers.rs`'s tests).
+// as `freeform_planner::format_structured_tool_call`.
 pub(crate) use crate::rocm_argv::format_structured_tool_call;
+use crate::serve_engine_select::recipe_leading_engine;
 use crate::shell_quote::has_terminal_control_character;
 use crate::{Cli, prompt_text, providers, rocm_argv, tool_policy};
 
@@ -382,7 +380,7 @@ fn build_freeform_plan_on(
             .or(requested_model)
             .unwrap_or(tool_policy::PLAN_MODEL_PLACEHOLDER);
         let engine = prompt_text::infer_engine_from_request(&lower)
-            .or_else(|| resolved_recipe.as_ref().and_then(planner_recipe_engine))
+            .or_else(|| resolved_recipe.as_ref().and_then(recipe_leading_engine))
             .unwrap_or(default_engine);
         let device_policy = infer_device_policy_from_request(&lower).or_else(|| {
             resolved_recipe
@@ -1162,17 +1160,6 @@ pub(crate) fn render_structured_request_plan(
     output
 }
 
-/// The recipe's first preferred engine, unless it is AIM with another engine
-/// listed behind it. AIM is host-gated (GPU family, platform, Hugging Face
-/// token), so the planner leaves the engine to the host default instead of
-/// emitting an explicit `--engine aim` that `rocm serve` would never override.
-/// An AIM-only recipe has no alternative and keeps AIM.
-pub(crate) fn planner_recipe_engine(recipe: &ModelRecipeRecord) -> Option<&str> {
-    let first = recipe.preferred_engines.first()?;
-    (!(first.eq_ignore_ascii_case("aim") && recipe.preferred_engines.len() > 1))
-        .then_some(first.as_str())
-}
-
 fn planner_is_serve_request(lower: &str) -> bool {
     lower.contains("serve")
         || lower.contains("run a small local model")
@@ -1338,7 +1325,6 @@ mod tests {
             recipe.preferred_engines.first().map(String::as_str),
             Some("aim")
         );
-        assert_eq!(planner_recipe_engine(&recipe), None);
         let plan = build_freeform_plan_with_recipes(
             "serve Qwen/Qwen3-32B",
             &RocmCliConfig::default(),

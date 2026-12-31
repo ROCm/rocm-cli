@@ -22,6 +22,11 @@
 //! genuine multi-line script, and Rust's CVE-2024-24576 mitigation rejects
 //! any newline-containing argument once the target resolves to a batch file.
 //!
+//! With `FAKE_PYTHON_HANG_GPU_CHECK` set to a file path, the GPU check form
+//! writes its own process id there and then never returns, the way an `import
+//! torch` that hangs on the GPU does, so a scenario can show what the CLI does
+//! with a check that does not finish and that it ended this process.
+//!
 //! Only the two forms `probe_comfyui` and the torch-stack probe actually use
 //! are accepted; anything else fails loudly rather than guessing, the same
 //! rule `fake-tailscale` follows for an unexpected command.
@@ -43,6 +48,13 @@ fn main() {
         }
         // `python <probe.py> <result.json>`: the post-install GPU check.
         Some(script) if script.ends_with(".py") && args.len() == 3 => {
+            if let Ok(pid_file) = std::env::var("FAKE_PYTHON_HANG_GPU_CHECK") {
+                std::fs::write(&pid_file, std::process::id().to_string())
+                    .unwrap_or_else(|e| panic!("failed to write the process id: {e}"));
+                loop {
+                    std::thread::sleep(std::time::Duration::from_hours(1));
+                }
+            }
             let result_path = &args[2];
             std::fs::write(result_path, GPU_PROBE_JSON)
                 .unwrap_or_else(|e| panic!("failed to write GPU probe result: {e}"));

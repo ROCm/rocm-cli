@@ -45,7 +45,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::disk_space::format_bytes;
+use crate::human_format::format_bytes;
 
 /// Longest a [`StepProgress`] stays silent.
 ///
@@ -98,6 +98,10 @@ pub struct Sample<'a> {
 /// The trailing `" <bytes> / <total> (<pct>%)"` (or `" <bytes>"` when the
 /// total is unknown) portion of a progress label, kept apart from the
 /// operation prefix so a caller can always keep it visible.
+///
+/// This is the one "bytes / total (percent)" formatter, shared by the CLI's
+/// spinners and [`StepProgress`]: a new progress display reuses it rather than
+/// formatting its own.
 pub fn format_progress_suffix(bytes: u64, total: Option<u64>) -> String {
     match total {
         Some(total) if total > 0 => {

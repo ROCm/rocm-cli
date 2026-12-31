@@ -30,6 +30,46 @@ pub(crate) const HOME_UPDATE_CHECK_JOB_ID: &str = "home-update-check";
 /// not the reverse), so this value isn't required to match it.
 const HOME_UPDATE_CHECK_TIMEOUT_SECS: u64 = 5;
 
+/// Overall bound on one background check, from spawn to exit. The per-lookup
+/// timeout above does not cover the whole `rocm update --json` process (for
+/// example a wheel runtime resolved through Python or uv), so without this a
+/// hung child would leave the tile on "Checking…" and, since `pending` blocks
+/// the next spawn, stop every later check for the session.
+const UPDATE_CHECK_DEADLINE: Duration = Duration::from_mins(1);
+
+/// The `rocm update --json` document in a finished job's output lines.
+///
+/// The CLI prints the document as indented JSON over several lines, and the
+/// job's ring also holds any stderr line, so no one line is the document. The
+/// document starts at an unindented `{` (the nested objects inside it are
+/// indented), the last such line winning, and runs from there; text after its
+/// closing brace is ignored. A document printed on one line, as older builds of
+/// the CLI printed it, is found the same way. When the last candidate does not
+/// parse, the one before it is tried.
+///
+/// Not `classify_report` in `ui/examine_manager.rs`, which skips to the first `{`
+/// and parses everything after it strictly: that one gates whether a report may
+/// be sent, so it fails closed on any stray line. This one only feeds a status
+/// that already reads `Error` when nothing parses, so it takes the last document
+/// it can read and tolerates text after it. A stderr line inside the document
+/// still fails the parse, and the job's output ring keeps only the last
+/// `JOB_OUTPUT_RING_CAP` lines (`rocm_dash_core::state`), so a document longer
+/// than that (about nine lines per managed runtime) loses its opening; both
+/// read as `Error`.
+fn update_document(output: &std::collections::VecDeque<String>) -> Option<serde_json::Value> {
+    let lines: Vec<&str> = output.iter().map(String::as_str).collect();
+    (0..lines.len())
+        .rev()
+        .filter(|&start| lines[start].starts_with('{'))
+        .find_map(|start| {
+            let text = lines[start..].join("\n");
+            serde_json::Deserializer::from_str(&text)
+                .into_iter::<serde_json::Value>()
+                .next()?
+                .ok()
+        })
+}
+
 /// Reduce a parsed `rocm update --json` document's `runtimes` array into an
 /// [`UpdateStatus`]. Empty ⇒ nothing managed to check; any update-available or
 /// repair-available row wins over up-to-date/error rows (the tile surfaces the
@@ -95,18 +135,32 @@ pub(super) fn refresh_update_status(
             return Vec::new();
         };
         if !job.is_terminal() {
-            return Vec::new();
+            if state
+                .update_check_deadline
+                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+            {
+                // `CancelJob` marks the job `Cancelled` at once and signals
+                // `jobs::run_job` to kill the child; the terminal-job path
+                // below then resolves it to `Error` on this same call.
+                state
+                    .jobs
+                    .apply(rocm_dash_core::state::StateEvent::CancelJob(
+                        HOME_UPDATE_CHECK_JOB_ID.to_owned(),
+                    ));
+            } else {
+                return Vec::new();
+            }
         }
+        let Some(job) = state.jobs.job(HOME_UPDATE_CHECK_JOB_ID) else {
+            return Vec::new();
+        };
         state.update_status = match &job.status {
-            rocm_dash_core::state::JobStatus::Done { code: 0 } => job
-                .output
-                .iter()
-                .rev()
-                .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            rocm_dash_core::state::JobStatus::Done { code: 0 } => update_document(&job.output)
                 .map_or(UpdateStatus::Error, |doc| reduce_update_json(&doc)),
             _ => UpdateStatus::Error,
         };
         state.update_status_pending = false;
+        state.update_check_deadline = None;
         state.update_check_due_at = std::time::Instant::now() + UPDATE_CHECK_INTERVAL;
         return Vec::new();
     }
@@ -133,6 +187,7 @@ pub(super) fn refresh_update_status(
         });
     if !fx.is_empty() {
         state.update_status_pending = true;
+        state.update_check_deadline = Some(std::time::Instant::now() + UPDATE_CHECK_DEADLINE);
     }
     fx
 }
@@ -162,6 +217,33 @@ mod tests {
         assert!(!fx.is_empty(), "a due check spawns a job");
         assert!(s.update_status_pending);
         assert!(s.jobs.job(HOME_UPDATE_CHECK_JOB_ID).is_some());
+    }
+
+    #[test]
+    fn refresh_update_status_abandons_a_check_that_outlives_its_deadline() {
+        let _guard = UPDATE_CHECK_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = st();
+        let _ = refresh_update_status(&mut s);
+        assert!(s.update_status_pending);
+        assert!(s.update_check_deadline.is_some(), "spawn arms the deadline");
+        let cancel = s.jobs.job(HOME_UPDATE_CHECK_JOB_ID).unwrap().cancel.clone();
+
+        // Before the deadline the still-running job is left alone.
+        let _ = refresh_update_status(&mut s);
+        assert!(s.update_status_pending);
+
+        // Past it: the tile leaves "Checking…", the child is told to die, and
+        // the next check is re-armed rather than blocked forever.
+        s.update_check_deadline = Some(std::time::Instant::now());
+        let fx = refresh_update_status(&mut s);
+        assert!(fx.is_empty());
+        assert!(!s.update_status_pending, "tile must not stay on Checking…");
+        assert_eq!(s.update_status, UpdateStatus::Error);
+        assert!(cancel.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(s.update_check_deadline.is_none());
+        assert!(s.update_check_due_at > std::time::Instant::now());
     }
 
     #[test]
@@ -243,6 +325,130 @@ mod tests {
             UpdateStatus::UpdateAvailable {
                 latest_version: "7.1.0".into()
             }
+        );
+    }
+
+    /// `rocm update --json` prints indented JSON, one document over many lines,
+    /// and its two runtimes make nested objects that start lines of their own:
+    /// the tile reads the whole document, not the last object inside it, and
+    /// not a stderr line that came before it.
+    #[test]
+    fn refresh_update_status_resolves_from_an_indented_multi_line_document() {
+        let _guard = UPDATE_CHECK_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = st();
+        let _ = refresh_update_status(&mut s);
+        assert!(s.update_status_pending);
+
+        let row = |key: &str, status: &str| {
+            serde_json::json!({
+                "runtime_key": key,
+                "channel": "stable",
+                "family": "rocm",
+                "installed_version": "7.0.0",
+                "latest_version": "7.1.0",
+                "status": status,
+                "message": null,
+            })
+        };
+        // The first row is the actionable one, so reading only the last nested
+        // object (an up-to-date row) would give a different answer.
+        let document = serde_json::json!({
+            "runtimes": [row("rocm", "update_available"), row("rocm-nightly", "up_to_date")]
+        });
+        let pretty = serde_json::to_string_pretty(&document).expect("serializes");
+        assert!(pretty.lines().count() > 10, "the premise: many lines");
+        for line in std::iter::once("warning: a note on stderr").chain(pretty.lines()) {
+            s.jobs.apply(rocm_dash_core::state::StateEvent::JobLine {
+                id: HOME_UPDATE_CHECK_JOB_ID.into(),
+                line: line.into(),
+            });
+        }
+        s.jobs.apply(rocm_dash_core::state::StateEvent::JobDone {
+            id: HOME_UPDATE_CHECK_JOB_ID.into(),
+            code: 0,
+        });
+
+        let _ = refresh_update_status(&mut s);
+        assert_eq!(
+            s.update_status,
+            UpdateStatus::UpdateAvailable {
+                latest_version: "7.1.0".into()
+            }
+        );
+    }
+
+    fn output_of(lines: &[&str]) -> std::collections::VecDeque<String> {
+        lines.iter().map(|line| (*line).to_owned()).collect()
+    }
+
+    /// Two unindented `{` lines: the document is the last one, not a stray
+    /// object an earlier line happens to print.
+    #[test]
+    fn update_document_reads_the_last_unindented_object() {
+        let output = output_of(&[r#"{"stray": true}"#, r#"{"runtimes": []}"#]);
+        assert_eq!(
+            update_document(&output),
+            Some(serde_json::json!({ "runtimes": [] }))
+        );
+    }
+
+    /// When the last unindented `{` line does not parse as the start of a
+    /// document, the one before it is tried.
+    #[test]
+    fn update_document_falls_back_to_an_earlier_start_when_the_last_does_not_parse() {
+        let output = output_of(&[r#"{"runtimes": []}"#, "{ not json"]);
+        assert_eq!(
+            update_document(&output),
+            Some(serde_json::json!({ "runtimes": [] }))
+        );
+    }
+
+    /// The indented document, one entry per output line, for the two tests below.
+    fn indented_document_lines() -> Vec<String> {
+        let document = serde_json::json!({
+            "runtimes": [{ "runtime_key": "rocm", "status": "up_to_date" }]
+        });
+        serde_json::to_string_pretty(&document)
+            .expect("serializes")
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A stderr line spliced into the middle of the document fails the parse
+    /// rather than reading as something else: `None`, which the tile shows as
+    /// `Error`.
+    #[test]
+    fn update_document_is_none_when_a_stray_line_sits_inside_the_document() {
+        let mut lines = indented_document_lines();
+        assert!(
+            lines.len() > 4,
+            "the premise: a document with interior lines"
+        );
+        lines.insert(2, "warning: a note on stderr".to_owned());
+        assert_eq!(update_document(&lines.into_iter().collect()), None);
+    }
+
+    /// A document whose opening the job's output ring has evicted has no
+    /// unindented `{` left, so it reads as nothing rather than as a nested object.
+    #[test]
+    fn update_document_is_none_when_the_opening_of_the_document_is_gone() {
+        let lines = indented_document_lines();
+        assert_eq!(update_document(&lines[1..].iter().cloned().collect()), None);
+        assert!(
+            update_document(&lines.iter().cloned().collect()).is_some(),
+            "the whole document reads"
+        );
+    }
+
+    #[test]
+    fn update_document_finds_nothing_in_output_without_an_unindented_object() {
+        assert_eq!(update_document(&output_of(&["warning: a note"])), None);
+        assert_eq!(
+            update_document(&output_of(&["  {", r#"    "runtimes": []"#, "  }"])),
+            None
         );
     }
 

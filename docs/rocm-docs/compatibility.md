@@ -37,7 +37,9 @@ The engine tables below use these statuses:
 
 For the minimum Linux release and the library versions the Lemonade engine
 needs, see [Installing ROCm CLI](install/installation.md). For WSL2 setup, see
-[ROCm CLI on WSL2](install/wsl.md).
+[ROCm CLI on WSL2](install/wsl.md). What the live dashboard shows on Windows,
+which is less than on Linux and WSL2, is in
+[Interactive interfaces](getting-started.md#interactive-interfaces).
 
 ## Engines by platform
 

@@ -2,11 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Shared type and enum definitions for the dashboard reducer: `Focus`,
-//! `ResolvedArgs`, connection/tab/chat/replay state, `Modal`, `UpdateStatus`,
-//! `PaneFocus`, `ScrollTarget`, and the slash/plan/approval payload types. No
-//! `AppState` access — split out of `app/mod.rs` to keep the core reducer
-//! focused.
+//! Shared type and enum definitions for the dashboard reducer, with no `AppState`
+//! access.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -558,7 +555,7 @@ pub struct PlannedAction {
 
 /// A surfaced mutating-tool approval awaiting the operator's decision (Phase 4).
 /// Reusable for any [`crate::tool_exec::ApprovalIntent`] (the same modal serves
-/// later phases: update/uninstall, permissions, plan). The modal owns keyboard
+/// later phases: update/uninstall, plan). The modal owns keyboard
 /// focus while `Some`; on Approve the `(name, arguments)` are replayed through
 /// `execute_approved`; on Deny/Cancel nothing runs.
 #[derive(Debug, Clone)]

@@ -8,10 +8,11 @@
 //! embedded in `rocm` (`rocm daemon`, which enters through
 //! [`crate::run_from_args`]). The two binaries do not answer the same commands:
 //! `supervise` belongs to `rocmd` alone, and the hidden engine commands
-//! (`__engine-serve-http`, `__engine-stdio`) belong to `rocm` alone. A spawn
-//! that re-executes the current executable is right only in the host that has
-//! the command, so a spawn asks this module for the binary instead of reading
-//! `current_exe` itself.
+//! (`__engine-serve-http`, `__engine-stdio`) and the commands the daemon's MCP
+//! and sandbox tools run (`examine`, `update`, ...) belong to `rocm` alone. A
+//! spawn that re-executes the current executable is right only in the host that
+//! has the command, so a spawn asks this module for the binary instead of
+//! reading `current_exe` itself.
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -131,8 +132,9 @@ impl DaemonHost {
         )
     }
 
-    /// The binary that has the hidden engine commands: this one when the daemon
-    /// is embedded in `rocm`, the `rocm` installed beside `rocmd` when it is not.
+    /// The binary that has the hidden engine commands and the `rocm` commands a
+    /// daemon tool runs: this one when the daemon is embedded in `rocm`, the
+    /// `rocm` installed beside `rocmd` when it is not.
     pub(crate) fn rocm_binary(&self) -> Result<PathBuf> {
         self.rocm_binary_via(rocm_core::sibling_binary_path_from)
     }
@@ -156,8 +158,8 @@ impl DaemonHost {
             self.refuse_sibling_lookup(ROCM_BINARY)?;
         }
         sibling(&self.current_exe, ROCM_BINARY).context(
-            "the `rocmd` binary has no engine commands, and a managed service's engine \
-             runs through the `rocm` binary installed next to it",
+            "the `rocmd` binary has no engine commands and none of the `rocm` commands a \
+             daemon tool runs; they run through the `rocm` binary installed next to it",
         )
     }
 

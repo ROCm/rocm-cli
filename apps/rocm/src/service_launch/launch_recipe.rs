@@ -14,13 +14,15 @@
 //!
 //! Which of the two a request gets depends on whether such a service is live, and
 //! that can change between any early look and the launch. So the early caller
-//! (`serve()`) passes only what is stable (the request as the user made it, and
+//! (`serve()`) passes what is stable (the request as the user made it, and
 //! whether the host's GPU shares system memory), and [`LaunchRecipes::for_reuse`]
 //! and [`LaunchRecipes::for_new_launch`] settle it from the live services the
 //! transaction itself reads, under the launch lock
 //! ([`rocm_core::AppPaths::managed_launch_lock_path`]) that
 //! [`super::spawn::spawn_managed_engine_child`] runs in. A matching service that
 //! died after the early look therefore no longer costs the launch its default.
+//! The reservation that was applied travels on `ManagedLaunchReport`
+//! (`shared_memory_default`), and the note about it is printed from that value.
 
 use anyhow::{Context, Result};
 use rocm_core::ManagedServiceRecord;

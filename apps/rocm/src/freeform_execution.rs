@@ -2,47 +2,17 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The freeform natural-language planner's plan-*execution*/consent cluster,
-//! the half that `freeform_planner.rs` left behind.
+//! Whether a freeform plan's next action may run, and the consent it is given: the
+//! execution half of the freeform planner, whose plan-building half is `freeform_planner.rs`.
 //!
-//! Mechanically relocated from `main.rs` with no behavior change — `main.rs`'s
-//! `execute_freeform_next_action()` call sites stay byte-identical
-//! (`prepare_freeform_execution(...)`/`render_freeform_execution_header(...)`,
-//! re-imported via
-//! `use crate::freeform_execution::{prepare_freeform_execution, render_freeform_execution_header};`).
-//! `execute_freeform_next_action()` and `run_freeform()` stay in `main.rs`:
-//! the first is the dispatch fn that hands this cluster's output to
-//! `Cli::try_parse_from`/`dispatch()`, and the second is the top-level
-//! `rocm <request>` entry point that decides whether to call it at all — both
-//! dispatch-level, not part of deciding whether a plan's next action is safe
-//! to execute.
+//! Running the action is not done here: `execute_freeform_next_action` and
+//! `run_freeform` live in `main.rs`.
 //!
-//! This is the other half of the freeform-planner cluster that
-//! `freeform_planner.rs` deliberately left behind: that
-//! module builds a plan; this one reads/acts on its `FreeformPlanAction`
-//! internals, grants it the consent the outer `--yes` already carries, and
-//! computes planner-specific output text — a dispatch-adjacent concern
-//! distinct from building the plan (see `docs/architecture.md`'s
-//! `freeform_execution.rs` entry). Follows the same mechanical-relocation,
-//! dispatch-adjacent pattern as `driver_install.rs`: large enough to own its
-//! own `pub(crate)` type (`FreeformExecution`) rather than leaving it in `main.rs`.
-//!
-//! `FreeformExecution` stays `pub(crate)`, as it already was — both `main.rs`
-//! and this module's own tests read it. `prepare_freeform_execution` and
-//! `render_freeform_execution_header` are widened from module-private to
-//! `pub(crate)` here, since `main.rs`'s `execute_freeform_next_action` now
-//! reaches them across the module boundary (`prepare_freeform_execution` has
-//! a second, test-only caller: `providers.rs`'s
-//! `freeform_execution_reuses_the_rendered_plan_without_rebuilding` test, the
-//! ROCMAI-725 single-build regression, via the same re-import);
-//! `validate_freeform_execution_action` and `apply_freeform_execution_consent`
-//! have no caller outside this module and stay module-private, unchanged from
-//! before the move. `prepare_freeform_execution` takes the already-built `plan` by
-//! value rather than `request`/`paths`/`config`, matching ROCMAI-725's
-//! build-once fix in `main.rs`: the caller already built the plan (and
-//! rendered it to the operator), and a second build here could call out to a
-//! configured cloud `planner_provider` again, which is not guaranteed
-//! deterministic.
+//! `prepare_freeform_execution` takes the already-built `plan` by value rather than
+//! the request, paths and config: the caller already built and rendered it, and a
+//! second build could call a configured cloud `planner_provider` again
+//! (`freeform_planner.rs`'s `resolve_freeform_plan_with_provider`), which is not
+//! guaranteed deterministic.
 
 use std::fmt::Write as _;
 

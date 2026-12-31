@@ -2,29 +2,20 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The local provider's hand-rolled HTTP/1.1 transport: a blocking JSON POST
-//! ([`post_json_to_local_endpoint`]) and a streamed POST that feeds an SSE
-//! emitter in whichever body framing the engine answers with
-//! ([`stream_json_from_local_endpoint`]: chunked, `Content-Length`, or
-//! close-delimited), plus the `http://` endpoint parser both rely on.
+//! The local provider's hand-rolled HTTP/1.1 transport to an `http://` engine
+//! endpoint: a blocking JSON POST and a streamed one that feeds an SSE emitter.
 //!
-//! The streamed path decodes into the OpenAI-format emitter, so this module
-//! reads `OpenAiSseEmitter`; that is the only edge back into `providers`
-//! besides its shared types.
-//!
-//! Both posts answer a non-200 with the engine's own body alongside the status
-//! line ([`local_endpoint_refusal`]), and both take that body through the same
-//! [`read_refusal_body`], so chunk framing is stripped and the text is capped
-//! whichever funnel the caller came down. The transport does not interpret it
-//! beyond that: a context overflow and any other refusal leave here in the
-//! same shape, and `providers.rs` decides which of them is worth rewriting
-//! (ROCMAI-1407).
+//! Both posts take a non-200 answer's body through the same
+//! [`read_refusal_body`], so a refusal reads the same whichever funnel the
+//! caller came down. The transport does not interpret it: `providers.rs`
+//! decides which refusal is worth rewriting.
 
 use super::wire::OpenAiSseEmitter;
 use super::{ProviderStreamEvent, SseBytesEmitter};
 use anyhow::{Context, Result, bail};
 use rocm_core::{
-    connect_tcp_stream, format_host_port, read_http_response_bounded_bytes, write_all_tcp_stream,
+    connect_tcp_stream, format_host_port, parse_http_endpoint, read_http_response_bounded_bytes,
+    write_all_tcp_stream,
 };
 use std::io::{BufRead, BufReader, Read};
 use std::time::Duration;
@@ -462,22 +453,6 @@ fn read_chunked_sse_body<R: BufRead>(
     Ok(())
 }
 
-fn parse_http_endpoint(endpoint_url: &str) -> Option<(String, u16)> {
-    let without_scheme = endpoint_url.trim().strip_prefix("http://")?;
-    let authority = without_scheme.split('/').next()?.trim();
-    if authority.is_empty() {
-        return None;
-    }
-    if let Some(rest) = authority.strip_prefix('[') {
-        let end = rest.find(']')?;
-        let host = rest[..end].to_owned();
-        let port = rest[end + 1..].strip_prefix(':')?.parse().ok()?;
-        return Some((host, port));
-    }
-    let (host, port) = authority.rsplit_once(':')?;
-    Some((host.to_owned(), port.parse().ok()?))
-}
-
 #[cfg(test)]
 mod proptests;
 
@@ -608,14 +583,6 @@ mod tests {
                 headers
             ),
             r#"{"error":{"message""#
-        );
-    }
-
-    #[test]
-    fn local_provider_endpoint_parser_supports_ipv6_loopback() {
-        assert_eq!(
-            parse_http_endpoint("http://[::1]:11435/v1"),
-            Some(("::1".to_owned(), 11435))
         );
     }
 

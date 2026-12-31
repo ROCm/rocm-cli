@@ -6,7 +6,7 @@
 //! or from standard input when the path is `-`, instead of from a shell
 //! argument.
 //!
-//! A pasted error is hostile to every shell's argument parser: bash runs a
+//! A pasted error is hostile to a shell's argument parser: bash runs a
 //! `$(...)` inside double quotes, PowerShell does the same and also treats a
 //! leading `-` and a stray quote its own way, and cmd.exe has no single-quote at
 //! all. Reading the text as data sidesteps all three, so the only rule this
@@ -20,11 +20,10 @@
 //! - a UTF-8 byte-order mark is dropped (PowerShell adds one when
 //!   `$OutputEncoding` is UTF-8 with a BOM, and `Out-File -Encoding utf8` writes
 //!   one), and text with a UTF-16 byte-order mark, which Windows PowerShell's
-//!   `>` writes, is decoded. On Windows `--symptom` arrives as UTF-16 and is
-//!   converted the same way, so the matcher sees the same string;
+//!   `>` writes, is decoded;
 //! - anything else must be UTF-8. Input that is not, an unreadable path, and
 //!   input past [`MAX_SYMPTOM_BYTES`] are refused with a [`SymptomFileError`],
-//!   which the dispatcher turns into a usage error (exit code 2).
+//!   which [`usage_error`] renders as a usage error (exit code 2).
 //!
 //! When the path is `-` and standard input is a terminal, nothing has been
 //! piped in, so the user is told on stderr how to paste the text and end it

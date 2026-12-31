@@ -3,12 +3,6 @@
 // SPDX-License-Identifier: MIT
 
 //! Shared helpers for launching `rocm` sub-commands from operational screens.
-//!
-//! Every screen that routes a mutating action through the
-//! approval gate + job-bridge resolves the binary the same way, so the logic
-//! lives here once instead of being re-implemented per screen. That includes
-//! the `rocm runtimes adopt` argv: the runtime manager and the onboarding
-//! wizard both stage it for approval, so [`adopt_args`] builds it for both.
 
 use std::path::Path;
 

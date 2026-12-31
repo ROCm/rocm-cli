@@ -4,16 +4,12 @@
 
 //! Say why a `rocm serve` run printed no `resolved model:` line.
 //!
-//! `rocm serve` prints its plan (`serve plan` / `resolved model: ...`) only after a
-//! chain of refusals has passed, among them, in the order `serve_cmd.rs` runs
-//! them: the OS gate that rules an engine out (vLLM on native Windows), the
-//! no-usable-GPU bail, the Docker-aware engine gate, the "no active ROCm runtime"
-//! bail and the engine's model-resolution call.
-//! A run that stops at any of them leaves stdout without the line, and the refusal
-//! goes to stderr. The short-name scenarios used to keep stdout only, so every
-//! such run read as "the name was not expanded" whatever actually stopped it. The
-//! lane logs show exactly that: a vLLM serve whose stdout was empty, with nothing
-//! to say which refusal it was.
+//! `rocm serve` prints its plan (`serve plan` / `resolved model: ...`) only after its
+//! refusals have passed. A run that stops at any of them leaves stdout without the
+//! line, and the refusal goes to stderr. Keeping stdout alone would make every such
+//! run read as "the name was not expanded" whatever actually stopped it, with
+//! nothing to say which refusal it was (a vLLM serve whose stdout is empty, say), so
+//! [`ServeRun`] keeps stderr alongside stdout.
 
 /// One `rocm serve` run: the engine it asked for and everything it produced.
 #[derive(Debug, Clone, PartialEq, Eq)]

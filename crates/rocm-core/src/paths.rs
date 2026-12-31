@@ -563,7 +563,7 @@ impl AppPaths {
     }
 
     /// The directive file that moves `rocm dash`'s telemetry daemon off wall time
-    /// and onto a logical observation clock (see `docs/release-trust.md`).
+    /// and onto a logical observation clock.
     ///
     /// `rocm dash` reads it in every build, and nothing in rocm-cli creates it —
     /// only the E2E harness plants one, in its isolated data root. Both resolve it

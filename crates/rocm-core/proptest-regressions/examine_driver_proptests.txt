@@ -4,4 +4,4 @@
 #
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
-cc 4f22a6b41e30f0e449b891bb36a3f8806e75d89ce2fda068a5cc0fe7ae194d84 # shrinks to bytes = 1048525
+cc 1e7ddbf0d048e94cedb32511e2deae7ddf2cf97b7d266e4864887dc292fe6d32 # shrinks to (line, expected) = ("blacklistamdgpu", false)

@@ -10,7 +10,7 @@
 mod check;
 mod diff;
 mod lock;
-mod mise_lock;
+pub(crate) mod mise_lock;
 /// The generator `crates/rocm-deps/build.rs` runs, compiled in so `deps check`
 /// applies the build's own rules to the lock instead of a second copy of them.
 #[path = "../../../crates/rocm-deps/src/pins_gen.rs"]
@@ -22,13 +22,9 @@ mod verify;
 use anyhow::Result;
 use clap::Subcommand;
 
-/// The command that re-locks every runtime. `deps check`'s message uses this
-/// constant; the design doc, `runtimes/mise.toml` and the workflows are
-/// checked to spell it the same way (`docs/testing/runtime-locks.md` and
-/// `docs/engine-plugins.md` spell it too, unchecked). It is run from the
-/// repository root; mise only finds the tasks with `--cd runtimes`. The
-/// `runtime-locks` CI job runs exactly this, which is what shows it clears
-/// a missing or stale lock.
+/// The command that re-locks every runtime, run from the repository root; mise
+/// only finds the tasks with `--cd runtimes`. The `runtime-locks` CI job runs
+/// exactly this, which is what shows it clears a missing or stale lock.
 pub(crate) const LOCK_COMMAND: &str = "runtimes/bin/mise run --cd runtimes lock";
 
 #[derive(Subcommand)]
@@ -91,38 +87,42 @@ pub(crate) fn run(command: DepsCommand) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::LOCK_COMMAND;
+    use super::mise_lock::{MISE_CONFIG, MiseConfig};
 
-    /// Every place that tells someone how to clear a stale or missing lock
-    /// spells the command the same way. (That the `runtime-locks` job's own
-    /// `run:` line is this command is pinned by `workflow_contract`.)
+    /// The `runtime-locks` job tells people to run the command `deps check`
+    /// advises. The workflow cannot read the constant. (That the job itself
+    /// runs it is pinned by `workflow_contract`.)
     #[test]
-    fn the_remediation_command_is_spelled_the_same_in_its_checked_files() {
+    fn the_runtime_locks_job_advises_the_lock_command() {
         let root = crate::paths::workspace_root().unwrap();
-        for file in [
-            // `docs/testing/runtime-locks.md` and `docs/engine-plugins.md`
-            // also spell the command but are not read here: a doc an xtask
-            // test reads forces every crate's tests to run on each edit
-            // (`XTASK_READ_DOCS`), and those two are edited by most pull
-            // requests.
-            "docs/runtime-dependencies.md",
-            "runtimes/mise.toml",
-            ".github/workflows/ci.yml",
-            ".github/workflows/runtime-deps-update.yml",
-        ] {
-            let text = std::fs::read_to_string(root.join(file)).unwrap();
-            // The update workflow names the `update` task, not `lock`.
-            if !file.ends_with("runtime-deps-update.yml") {
-                assert!(
-                    text.contains(LOCK_COMMAND),
-                    "{file} does not name `{LOCK_COMMAND}`"
-                );
-            }
-            assert!(
-                !text.contains("runtimes/bin/mise run lock")
-                    && !text.contains("runtimes/bin/mise run update"),
-                "{file} names a task without `--cd runtimes`, which mise cannot find from the root"
-            );
-        }
+        let ci = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+        assert!(ci.contains(&format!("or run '{LOCK_COMMAND}'.")));
+    }
+
+    /// Each binary pin has one automation that moves it. The `update` task
+    /// moves every tool but Lemonade, whose bump also re-reads the host needs
+    /// (`cargo xtask bump-pins`); a tool added to `mise.toml` and named by
+    /// neither would fall behind with nothing reporting it.
+    #[test]
+    fn the_update_task_moves_every_tool_but_lemonade() {
+        let root = crate::paths::workspace_root().unwrap();
+        let text = std::fs::read_to_string(root.join(MISE_CONFIG)).unwrap();
+        let upgrade = text
+            .lines()
+            .find_map(|line| line.trim().split_once(" upgrade --bump"))
+            .expect("the update task runs `mise upgrade --bump`")
+            .1;
+        let mut moved: Vec<&str> = upgrade
+            .trim_end_matches(['"', ','])
+            .split_whitespace()
+            .collect();
+        moved.sort_unstable();
+        let lemonade = format!("github:{}", rocm_deps::LEMONADE_GITHUB_REPO);
+        let mut declared = MiseConfig::parse(&text).unwrap().tools;
+        assert!(declared.contains(&lemonade), "{declared:?}");
+        declared.retain(|tool| *tool != lemonade);
+        declared.sort();
+        assert_eq!(moved, declared);
     }
 
     /// Both bootstrap launchers start the same mise, and the Windows CI step
@@ -165,14 +165,9 @@ mod tests {
                 "current_version drifted from the default"
             );
         }
-        // The regeneration command and the doc that cite the version.
         assert!(
             read("MANIFEST.md").contains(&format!("install-script --version {windows} ")),
             "MANIFEST.md must record the command for mise {windows}"
-        );
-        assert!(
-            read("docs/runtime-dependencies.md").contains(&format!("(mise {windows})")),
-            "docs/runtime-dependencies.md must name mise {windows}"
         );
         // A whole line, `|| exit /b 1` included: without it a version
         // mismatch would print and still pass the step.

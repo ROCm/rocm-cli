@@ -309,6 +309,7 @@ pub fn finish_run<'a>(
         capability: cap,
         versions,
         lane_failure: verdict.fatal.clone(),
+        command_surface: Vec::new(),
         expectations: resolved
             .iter()
             .map(|r| {

@@ -107,12 +107,12 @@ mise's copyright and MIT licence text travel with them in
 | bytes | 1.12.0 | MIT |
 | castaway | 0.2.4 | MIT |
 | cbc | 0.1.2 | MIT OR Apache-2.0 |
-| cc | 1.13.0 | MIT OR Apache-2.0 |
+| cc | 1.14.0 | MIT OR Apache-2.0 |
 | cfg-if | 1.0.4 | MIT OR Apache-2.0 |
 | cfg_aliases | 0.1.1 | MIT |
 | cfg_aliases | 0.2.1 | MIT |
 | chacha20 | 0.10.2 | MIT OR Apache-2.0 |
-| chrono | 0.4.45 | MIT OR Apache-2.0 |
+| chrono | 0.4.46 | MIT OR Apache-2.0 |
 | cipher | 0.4.4 | MIT OR Apache-2.0 |
 | clap | 4.6.10 | MIT OR Apache-2.0 |
 | clap_builder | 4.6.10 | MIT OR Apache-2.0 |
@@ -197,7 +197,7 @@ mise's copyright and MIT licence text travel with them in
 | fastrand | 2.4.1 | Apache-2.0 OR MIT |
 | filedescriptor | 0.8.3 | MIT |
 | filetime | 0.2.29 | MIT/Apache-2.0 |
-| find-msvc-tools | 0.1.17 | MIT OR Apache-2.0 |
+| find-msvc-tools | 0.1.18 | MIT OR Apache-2.0 |
 | finl_unicode | 1.4.0 | (MIT OR Apache-2.0) AND Unicode-DFS-2016 |
 | fixedbitset | 0.4.2 | MIT/Apache-2.0 |
 | flate2 | 1.1.11 | MIT OR Apache-2.0 |
@@ -387,7 +387,7 @@ mise's copyright and MIT licence text travel with them in
 | r-efi | 6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
 | rand | 0.8.7 | MIT OR Apache-2.0 |
 | rand | 0.9.5 | MIT OR Apache-2.0 |
-| rand | 0.10.4 | MIT OR Apache-2.0 |
+| rand | 0.10.5 | MIT OR Apache-2.0 |
 | rand_chacha | 0.3.1 | MIT OR Apache-2.0 |
 | rand_chacha | 0.9.0 | MIT OR Apache-2.0 |
 | rand_core | 0.6.4 | MIT OR Apache-2.0 |
@@ -408,8 +408,7 @@ mise's copyright and MIT licence text travel with them in
 | regex | 1.13.2 | MIT OR Apache-2.0 |
 | regex-automata | 0.4.19 | MIT OR Apache-2.0 |
 | regex-syntax | 0.8.12 | MIT OR Apache-2.0 |
-| reqwest | 0.12.28 | MIT OR Apache-2.0 |
-| reqwest | 0.13.4 | MIT OR Apache-2.0 |
+| reqwest | 0.13.5 | MIT OR Apache-2.0 |
 | rig-core | 0.38.1 | MIT |
 | ring | 0.17.14 | Apache-2.0 AND ISC |
 | rpassword | 7.5.5 | Apache-2.0 |
@@ -441,9 +440,9 @@ mise's copyright and MIT licence text travel with them in
 | security-framework-sys | 2.17.0 | MIT OR Apache-2.0 |
 | self-replace | 1.5.1 | Apache-2.0 |
 | semver | 1.0.28 | MIT OR Apache-2.0 |
-| serde | 1.0.229 | MIT OR Apache-2.0 |
-| serde_core | 1.0.229 | MIT OR Apache-2.0 |
-| serde_derive | 1.0.229 | MIT OR Apache-2.0 |
+| serde | 1.0.230 | MIT OR Apache-2.0 |
+| serde_core | 1.0.230 | MIT OR Apache-2.0 |
+| serde_derive | 1.0.230 | MIT OR Apache-2.0 |
 | serde_derive_internals | 0.29.1 | MIT OR Apache-2.0 |
 | serde_json | 1.0.157 | MIT OR Apache-2.0 |
 | serde_path_to_error | 0.1.20 | MIT OR Apache-2.0 |
@@ -493,7 +492,7 @@ mise's copyright and MIT licence text travel with them in
 | sysinfo | 0.40.5 | MIT |
 | system-configuration | 0.7.0 | MIT OR Apache-2.0 |
 | system-configuration-sys | 0.6.0 | MIT OR Apache-2.0 |
-| tar | 0.4.46 | MIT OR Apache-2.0 |
+| tar | 0.4.47 | MIT OR Apache-2.0 |
 | tempfile | 3.27.0 | MIT OR Apache-2.0 |
 | termina | 0.3.3 | MIT OR MPL-2.0 |
 | terminal_size | 0.4.4 | MIT OR Apache-2.0 |
@@ -512,7 +511,7 @@ mise's copyright and MIT licence text travel with them in
 | tinystr | 0.8.3 | Unicode-3.0 |
 | tinyvec | 1.11.0 | Zlib OR Apache-2.0 OR MIT |
 | tinyvec_macros | 0.1.1 | MIT OR Apache-2.0 OR Zlib |
-| tokio | 1.54.1 | MIT |
+| tokio | 1.54.2 | MIT |
 | tokio-macros | 2.7.0 | MIT |
 | tokio-rustls | 0.26.4 | MIT OR Apache-2.0 |
 | tokio-tungstenite | 0.28.0 | MIT |
@@ -527,15 +526,15 @@ mise's copyright and MIT licence text travel with them in
 | tower-http | 0.7.1 | MIT |
 | tower-layer | 0.3.3 | MIT |
 | tower-service | 0.3.3 | MIT |
-| tracing | 0.1.44 | MIT |
-| tracing-appender | 0.2.5 | MIT |
-| tracing-attributes | 0.1.31 | MIT |
+| tracing | 0.1.45 | MIT |
+| tracing-appender | 0.2.6 | MIT |
+| tracing-attributes | 0.1.32 | MIT |
 | tracing-core | 0.1.36 | MIT |
 | tracing-error | 0.2.1 | MIT |
 | tracing-futures | 0.2.5 | MIT |
 | tracing-log | 0.2.0 | MIT |
 | tracing-serde | 0.2.0 | MIT |
-| tracing-subscriber | 0.3.23 | MIT |
+| tracing-subscriber | 0.3.24 | MIT |
 | try-lock | 0.2.5 | MIT |
 | tungstenite | 0.28.0 | MIT OR Apache-2.0 |
 | typed-builder | 0.23.2 | MIT OR Apache-2.0 |
@@ -662,13 +661,20 @@ No pre-built binaries are bundled in this repository. All binaries are built
 from the workspace source. The user-facing binaries are:
 
 - `rocm` (`apps/rocm`) — the main CLI binary; user-facing commands for SDK
-  install, engine management, configuration, and the TUI dashboard
-- `rocmd` (`apps/rocmd`) — the engine daemon; spawned by `rocm` to host engine
-  processes and expose a local HTTP API
+  install, engine management, configuration, and the TUI dashboard. The
+  first-party serving engines are compiled into it and run in-process (see
+  [docs/architecture.md](docs/architecture.md))
+- `rocmd` (`apps/rocmd`) — the background daemon; `rocm` starts it on demand by
+  re-running itself as `rocm daemon`, and the standalone `rocmd` binary runs the
+  same code. It runs the enabled automation watchers and supervises and
+  health-checks managed model servers. Its stdio MCP server (`rocmd mcp-server`)
+  is started by an MCP client, not by that autostart. It starts engines through
+  `rocm`, not through separate engine binaries
 
-In addition, each engine crate under `engines/` builds its own
-`rocm-engine-<name>` host binary (for example `rocm-engine-lemonade`,
-`rocm-engine-vllm`), spawned by `rocmd` to run a specific inference engine.
+The engine crates under `engines/` also build standalone `rocm-engine-<name>`
+binaries (for example `rocm-engine-lemonade`, `rocm-engine-vllm`). They are not
+part of a release bundle, which ships only `rocm` and `rocmd`, and `rocmd` does
+not spawn them.
 
 All binaries are compiled from the workspace source using the standard Cargo
 toolchain (see `rust-toolchain.toml` for the pinned toolchain version).
@@ -720,7 +726,8 @@ When a wheel-format SDK install is performed and no `uv` binary is available
 via `ROCM_CLI_UV_BINARY`, the CLI downloads a standalone `uv` binary from the
 official uv GitHub releases at `https://github.com/astral-sh/uv/releases/`.
 The binary is cached in the rocm-cli managed data directory and reused for
-subsequent operations. The version may be pinned via `ROCM_CLI_UV_VERSION`.
+subsequent operations. This build downloads the `uv` release it pins, in its own
+folder, and `ROCM_CLI_UV_VERSION` chooses another release or `latest`.
 
 `uv`'s own content-addressed package cache is also kept in the managed data
 directory (at `<data-dir>/uv-cache`), so that it is reachable from the
@@ -741,7 +748,7 @@ When `rocm engines install lemonade` is run, the CLI downloads a prebuilt
 Lemonade embeddable archive from the official Lemonade SDK GitHub releases at
 `https://github.com/lemonade-sdk/lemonade/releases/`. The archive is extracted
 to the rocm-cli managed data directory and is reused for subsequent
-`rocm engines start lemonade` invocations. This is a self-contained binary
+`rocm serve <model> --engine lemonade` invocations. This is a self-contained binary
 distribution; no Python packages are installed for Lemonade by rocm-cli.
 On Linux/WSL and Windows, `rocm engines install lemonade` may also list
 `https://api.github.com/repos/lemonade-sdk/llama.cpp/releases` (the 30 newest
@@ -878,18 +885,19 @@ from the dependency lockfile by [`cargo-about`] using the committed `about.toml`
 dependency tree changes — and as part of every release — with:
 
 ```bash
-cargo install cargo-about@0.9.1 --locked --features cli   # one-time
 cargo xtask tpn
 ```
 
-With the prek hooks installed this runs automatically whenever you commit a
-dependency-graph change, so the notices rarely go stale by hand; the hook skips
-if cargo-about is absent or not the pinned version.
+`cargo xtask tpn` needs `cargo-about` at one version; it names that version and
+prints the install command when yours is missing or different. With the prek hooks
+installed this runs automatically whenever you commit a dependency-graph change, so
+the notices rarely go stale by hand; the hook skips if cargo-about is absent or
+not that version.
 
 CI verifies the committed file is current with `cargo xtask tpn --check`; a new
 dependency under a license not listed in `about.toml` fails the check until the
-license is reviewed and added (or the dependency dropped). CI pins the
-cargo-about version shown above — install that same version so your regenerated
-file matches the check.
+license is reviewed and added (or the dependency dropped). CI runs the same
+cargo-about version `cargo xtask tpn` names, so your regenerated file matches the
+check.
 
 [`cargo-about`]: https://github.com/EmbarkStudios/cargo-about

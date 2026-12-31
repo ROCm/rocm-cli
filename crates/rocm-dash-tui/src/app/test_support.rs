@@ -2,10 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Test-only helpers shared across `app`'s submodule test suites, and
-//! (`press`, `caps`, `st`, `with_registry_probe`) `crate::ui`'s test modules too — the
-//! module itself and those fns are `pub(crate)` rather than `pub(super)` for
-//! exactly that cross-module reach.
+//! Test-only helpers shared across `app`'s submodule test suites, and, for `press`, `caps`,
+//! `st` and `with_registry_probe`, `crate::ui`'s test modules too: the module itself and
+//! those fns are `pub(crate)` rather than `pub(super)` so `crate::ui` can reach them.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 

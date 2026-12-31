@@ -10,9 +10,9 @@
 //! than a chat prompt with tool definitions needs, so the load must be given a
 //! size instead.
 //!
-//! The estimate is `rocm-core`'s [`estimate_fit`], the one `rocm diagnose --model`
-//! runs: from the GGUF header, the largest context whose weights, KV cache,
-//! compute buffer and runtime reserve fit. What it is compared against is the
+//! The estimate is `rocm-core`'s [`estimate_fit`]: from the GGUF header, the
+//! largest context whose weights, KV cache, compute buffer and runtime reserve
+//! fit. What it is compared against is the
 //! pool an integrated GPU shares with the operating system (the same figure
 //! [`rocm_core::detect_host_unified_memory_gib`] reads for the readiness check),
 //! scaled by [`SHARED_POOL_BUDGET`] because that figure is a ceiling the rest of
@@ -31,10 +31,15 @@
 //! already about to serve. Where the window cannot be chosen, or would come out
 //! smaller than the 4096 tokens Lemonade falls back to anyway, the load is left
 //! exactly as it would have been and the reason goes to the serve log.
+//!
+//! On the router route `reference_for_checkpoint` here resolves a checkpoint to a cached
+//! GGUF through `direct_llama.rs`'s `parse_hf_checkpoint`, `hf_checkpoint_gguf_matches` and
+//! `first_shard_of_complete_set`, which own the hub-cache and split-shard lookup.
 
 use rocm_core::gguf::parse_gguf_header;
 use rocm_core::gguf_fit::{CannotEstimateReason, FitRequest, KvCacheType, estimate_fit};
 use rocm_core::gguf_source::{GgufRef, GgufSource, LiveGgufSource, parse_gguf_ref};
+use rocm_core::human_format::{GibRounding, format_gib_tenths};
 use rocm_core::model_readiness::AcceleratorMemory;
 use rocm_core::{AppPaths, format_http_base_url, http_get_text_with_auth};
 use rocm_engine_protocol::{ENGINE_RECIPE_CONTRACT_VERSION, EngineRecipeHint};
@@ -258,15 +263,17 @@ fn computed_context(
     let Some(tokens) = window_within_bounds(estimate.max_context) else {
         let floor = MIN_COMPUTED_CONTEXT;
         return Err(format!(
-            "no window of at least {floor} tokens fits in the {pool_gib:.1} GiB this integrated \
-             GPU shares with the operating system"
+            "no window of at least {floor} tokens fits in the {} this integrated \
+             GPU shares with the operating system",
+            format_gib_tenths(pool_gib, GibRounding::Floor),
         ));
     };
     Ok(ComputedContext {
         tokens,
         notice: format!(
-            "Context window: {tokens} tokens, chosen from the model file and the {pool_gib:.1} GiB \
-             of memory this integrated GPU shares with the operating system."
+            "Context window: {tokens} tokens, chosen from the model file and the {} \
+             of memory this integrated GPU shares with the operating system.",
+            format_gib_tenths(pool_gib, GibRounding::Floor),
         ),
     })
 }
@@ -639,6 +646,20 @@ mod tests {
         let computed =
             computed_context(96.0, Some(128.0), &four_b_source(), &reference(), DESCRIBED).unwrap();
         assert_eq!(computed.tokens, MAX_COMPUTED_CONTEXT);
+    }
+
+    /// The pool is a measured figure, so a host that shares 7.96 GiB is told
+    /// 7.9, in the notice that names the window and in the reason none fits.
+    #[test]
+    fn the_pool_is_quoted_as_measured_not_rounded_up() {
+        let computed =
+            computed_context(7.96, Some(15.0), &four_b_source(), &reference(), DESCRIBED).unwrap();
+        assert!(computed.notice.contains("the 7.9 GiB"), "{computed:?}");
+
+        let none_fits =
+            computed_context(1.96, Some(4.0), &four_b_source(), &reference(), DESCRIBED)
+                .expect_err("a 2.5 GiB file does not fit in a 1.96 GiB pool");
+        assert!(none_fits.contains("the 1.9 GiB"), "{none_fits}");
     }
 
     /// The three ways no window is chosen must not be reported as each other.

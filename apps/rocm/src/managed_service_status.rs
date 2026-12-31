@@ -4,39 +4,6 @@
 
 //! Managed-service liveness classification and the dashboard-sidebar
 //! status/counts helpers derived from it.
-//!
-//! Mechanically relocated from `main.rs` with no behavior change (the
-//! `relocation` class in `docs/architecture.md`). `dispatch()`'s call sites are
-//! unaffected: none of this module's functions are called directly from
-//! `dispatch()`.
-//!
-//! This module owns: reading and liveness-refreshing the on-disk managed-service
-//! registry (`load_managed_services`, `read_managed_service_records`, which reads
-//! the records without refreshing them, `refresh_managed_service_runtime_liveness`,
-//! `recorded_service_pids`, `settle_pending_stop_key_cleanup`), the idempotency
-//! guard that finds an already-live service for a given engine+model
-//! (`existing_live_managed_service_in`, and the records-in-hand match rule
-//! `find_live_managed_service` serve's reuse check uses), the serve reuse pre-gate that decides whether
-//! asking the engine about reuse is worth a round-trip
-//! (`live_managed_services_for_model`), the "is this record live" classifier
-//! (`managed_service_is_live`), and the dashboard sidebar's ready/starting/past-
-//! attempts counts and one-line status text
-//! (`ManagedServiceSidebarCounts`/`managed_service_sidebar_counts`/
-//! `local_server_sidebar_status`) plus the engine display-name helper
-//! (`friendly_engine_label`), which only `chat/summaries.rs` reads. `service_records.rs`
-//! calls into it for the in-use check behind service-record removal and pruning
-//! (`managed_service_is_live`, `recorded_service_pids`) and for
-//! `load_managed_services` in prune planning, and `bridge_snapshot.rs` calls
-//! `load_managed_services` for the codex-bridge snapshot;
-//! `services_text.rs` reads the sidebar helpers for the local-servers view;
-//! `chat/turn.rs` and `chat/mcp_bridge.rs` call into it for the services tool
-//! and the local-assistant readiness check;
-//! `runtime_services.rs` calls into it when reconciling live servers against a
-//! runtime activation; `service_launch.rs` is the only caller of the
-//! `existing_live_managed_service_in` duplicate-launch guard it runs before
-//! spawning a new managed service. Shared types/config (`ManagedServiceRecord`,
-//! `AppPaths`) and the `endpoint_keys` module stay reachable through
-//! `crate::`/`rocm_core::`, as for other mechanically relocated modules.
 
 use std::fs;
 use std::time::Duration;

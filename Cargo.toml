@@ -96,6 +96,24 @@ tokio = { version = "1.48", features = ["macros", "net", "rt-multi-thread", "sig
 [profile.dev.package."*"]
 debug = "line-tables-only"
 
+# Several xtask tests parse every Rust file in the workspace with `syn` (the ones
+# that call `module_size::reached_source_files` or `visit_production_files`, such as
+# `manifest_downloads_contract` and the committed-baseline test in
+# `duplicate_helpers.rs`). At the dev profile's opt-level 0 that parse took several
+# times longer than with `syn` and `proc-macro2` lightly optimised (three of the
+# slowest of those tests ran 2-3x faster in a measurement), and those tests were
+# among the slowest in the suite. Both packages are needed: with only one of them at
+# opt-level 1 the gain was partial. Only these two packages are named, not `"*"`:
+# every other dependency stays at opt-level 0, and opt-level leaves debug assertions
+# and overflow checks on. The setting covers every version of the two packages,
+# including the copies built for proc macros and build scripts, so it adds to a cold
+# build by an amount that was not established.
+[profile.dev.package.syn]
+opt-level = 1
+
+[profile.dev.package.proc-macro2]
+opt-level = 1
+
 [workspace.lints.rust]
 # `deny` (not `forbid`) so the few functions doing platform FFI can opt back in
 # with a documented `#[allow(unsafe_code)]`; everything else is denied.

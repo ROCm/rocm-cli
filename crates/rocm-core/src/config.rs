@@ -4,7 +4,7 @@
 
 //! The unified `rocm-cli` config and its nested sections.
 //!
-//! `RocmCliConfig`: engine/provider/watcher/telemetry/permissions/setup
+//! `RocmCliConfig`: engine/provider/watcher/telemetry/setup
 //! knobs (including `WatcherMode`, the persisted watcher-review-mode enum, and
 //! the built-in watcher catalog, `BuiltinWatcherSpec`/`builtin_watcher(s)`,
 //! whose entries carry a default `WatcherMode`), and the rocm-dash dashboard
@@ -146,42 +146,6 @@ pub struct TelemetryConfig {
     pub mode: String,
 }
 
-pub const PERMISSIONS_MODE_ASK: &str = "ask";
-pub const PERMISSIONS_MODE_FULL_ACCESS: &str = "full_access";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PermissionsConfig {
-    #[serde(default = "default_permissions_mode")]
-    pub mode: String,
-}
-
-impl Default for PermissionsConfig {
-    fn default() -> Self {
-        Self {
-            mode: PERMISSIONS_MODE_ASK.to_owned(),
-        }
-    }
-}
-
-impl PermissionsConfig {
-    pub fn mode_label(&self) -> &str {
-        let mode = self.mode.trim();
-        if mode.eq_ignore_ascii_case(PERMISSIONS_MODE_FULL_ACCESS) {
-            PERMISSIONS_MODE_FULL_ACCESS
-        } else {
-            PERMISSIONS_MODE_ASK
-        }
-    }
-
-    pub fn full_access_enabled(&self) -> bool {
-        self.mode_label() == PERMISSIONS_MODE_FULL_ACCESS
-    }
-}
-
-fn default_permissions_mode() -> String {
-    PERMISSIONS_MODE_ASK.to_owned()
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SetupConfig {
     /// Described in: `rocm setup status`/`reset` output, their `--help` doc
@@ -258,8 +222,6 @@ pub struct RocmCliConfig {
     pub onboarding_dismissed: bool,
     #[serde(default)]
     pub telemetry: TelemetryConfig,
-    #[serde(default)]
-    pub permissions: PermissionsConfig,
     #[serde(default)]
     pub setup: SetupConfig,
     #[serde(default)]
@@ -1171,11 +1133,9 @@ mod tests {
     }
 
     #[test]
-    fn config_defaults_to_ask_permissions_and_incomplete_setup() {
+    fn config_defaults_to_incomplete_setup() {
         let config = RocmCliConfig::default();
 
-        assert_eq!(config.permissions.mode_label(), PERMISSIONS_MODE_ASK);
-        assert!(!config.permissions.full_access_enabled());
         assert!(!config.setup.completed);
         assert!(config.setup.therock_venv.is_none());
         assert!(config.planner_provider.is_none());
@@ -1183,7 +1143,7 @@ mod tests {
     }
 
     #[test]
-    fn config_persists_setup_permissions_and_managed_tools() -> Result<()> {
+    fn config_persists_setup_and_managed_tools() -> Result<()> {
         let (root, paths) = temp_app_paths("config-managed-state");
         let mut config = RocmCliConfig::default();
         let venv = paths.data_dir.join("runtimes").join("therock");
@@ -1193,7 +1153,6 @@ mod tests {
             .join("python")
             .join("python.exe");
 
-        config.permissions.mode = PERMISSIONS_MODE_FULL_ACCESS.to_owned();
         config.planner_provider = Some("local".to_owned());
         config.setup.completed = true;
         config.setup.therock_venv = Some(venv.clone());
@@ -1209,13 +1168,42 @@ mod tests {
         let loaded = RocmCliConfig::load(&paths)?;
         fs::remove_dir_all(root).ok();
 
-        assert!(loaded.permissions.full_access_enabled());
         assert_eq!(loaded.planner_provider.as_deref(), Some("local"));
         assert!(loaded.setup.completed);
         assert_eq!(loaded.setup.therock_venv.as_deref(), Some(venv.as_path()));
         let tool = loaded.tools.get("python").expect("python tool should load");
         assert!(tool.managed);
         assert_eq!(tool.path.as_deref(), Some(python.as_path()));
+        Ok(())
+    }
+
+    /// A `config.json` written before the permissions setting was removed still
+    /// loads, keeps its other settings, and the next save does not write the
+    /// old field back.
+    #[test]
+    fn config_with_a_removed_permissions_field_loads_and_is_not_written_back() -> Result<()> {
+        let (root, paths) = temp_app_paths("config-removed-permissions");
+        fs::create_dir_all(&paths.config_dir)?;
+        fs::write(
+            paths.config_path(),
+            br#"{"active_runtime_key": "kept", "permissions": {"mode": "full_access"}}"#,
+        )?;
+
+        let loaded = RocmCliConfig::load(&paths)?;
+        RocmCliConfig::update(&paths, |config| {
+            config.planner_provider = Some("local".to_owned());
+            Ok(())
+        })?;
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(paths.config_path())?)?;
+        fs::remove_dir_all(root).ok();
+
+        assert_eq!(loaded.active_runtime_key.as_deref(), Some("kept"));
+        assert_eq!(saved["active_runtime_key"], "kept");
+        assert_eq!(saved["planner_provider"], "local");
+        assert!(
+            saved.get("permissions").is_none(),
+            "the removed field was written back: {saved}"
+        );
         Ok(())
     }
 

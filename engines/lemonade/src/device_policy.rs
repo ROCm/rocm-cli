@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Device policy and GPU selection for Lemonade: GPU required, never a CPU fallback.
+
 use crate::ROCM_BACKEND_NAME;
 use anyhow::{Result, bail};
 use rocm_engine_protocol::{DevicePolicy, EngineDeviceAvailability, GpuSelection};

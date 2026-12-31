@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Judging the active runtime folder the full `rocm examine` report prints.
+
 /// The field `rocm examine` prints for the managed runtime's install folder.
 const ACTIVE_RUNTIME_ROOT_FIELD: &str = "active_runtime_root";
 

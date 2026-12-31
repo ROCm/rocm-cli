@@ -6,23 +6,15 @@
 //!
 //! The headline operational screen: a compact **model-first** form that builds
 //! a `rocm serve …` invocation and runs it **through the approval gate and the
-//! job-bridge** — never inline, never with a legacy `std::thread::spawn` +
-//! `try_recv`. A served model launched here surfaces in the services manager
-//! and the dashboard's live `gen_tps`.
+//! job-bridge** — never inline.
 //!
-//! Progressive disclosure: the default form is Model → `Advanced settings` →
-//! Launch. Everything else (engine, device policy, host, port, mode) is
-//! automatic and lives behind the inline `Advanced settings` row — expanded in
-//! place, never as a second modal. Because the defaults are genuinely
-//! automatic, the default invocation is exactly `rocm serve MODEL`: the CLI
-//! stays the single resolution authority for engine choice, the GPU-required
-//! policy, the loopback host, the port, and managed mode.
+//! The defaults are automatic, so the default invocation is exactly
+//! `rocm serve MODEL` and the CLI decides the rest. The default host and port are
+//! literal copies of the CLI's, because this crate cannot depend on `rocm-core`; the
+//! `rocm` binary's test `dash_serve_wizard_defaults_are_the_cli_defaults` (in `serve_port.rs`)
+//! holds them equal.
 //!
-//! The model field can be typed directly (a recipe name, alias, or path) or
-//! filled from the reusable [`FolderBrowser`] for a local model path
-//! (`Tab` on the Model field). The approval *decision* is the user's, captured
-//! by the render+event seam; the CLI owns the actual launch — the read-only
-//! chat invariant is untouched.
+//! The approval *decision* is the user's; the CLI owns the actual launch.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
@@ -41,6 +33,7 @@ use crate::ui::folder_browser::{FolderBrowser, FolderOutcome, draw_folder_browse
 use crate::ui::job_console::{ConsoleOutcome, cancel_job, console_esc_closes, on_console_key};
 use crate::ui::model_picker::{ModelPicker, ModelRecipeSummary, PickerOutcome, draw_model_picker};
 use crate::ui::panel::{self, BoxRole};
+use crate::ui::service_hints;
 use crate::ui::theme::Theme;
 use crate::ui::widgets::{apply_char_key, apply_char_key_filtered};
 
@@ -910,10 +903,10 @@ fn detach_running_request(model: &str, focused_host: bool) -> ApprovalRequest {
         // Honest about what leaving does NOT undo: a managed launch spawns its
         // engine session-detached (`service_launch::spawn`), so a server that
         // already came up outlives this window and keeps its port and GPU.
-        body.push(
-            "A managed server that already started keeps running — check `rocm services`."
-                .to_string(),
-        );
+        body.push(format!(
+            "A managed server that already started keeps running — check `{}`.",
+            service_hints::services_overview_hint()
+        ));
         body.push("Approve: stop this launch and return to the menu.".to_string());
     } else {
         body.push(

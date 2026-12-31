@@ -17,11 +17,12 @@ e2e-test-hooks = []
 # Compiles test helpers so a dependent crate's tests can use them: the
 # `foreign_temp_probe` probe, `atomic_write::stage_owner_only_file_unpublished`
 # (the leftover a killed owner-only store leaves), the examine scenarios'
-# planted `lspci` lines (`rocm_core::examine::TEST_FIXTURE_LSPCI_LINE_*`) and,
-# on Windows, `owner_only_file::owner_only_dacl_mismatch` (reads a file's DACL
-# back), and `test_scratch::TestRoot`, the scratch directory tests create outside
-# the checkout. Enabled only from a `[dev-dependencies]` entry; never in a shipped
-# build.
+# planted `lspci` lines (`rocm_core::examine::TEST_FIXTURE_LSPCI_LINE_*`),
+# `test_scratch::TestRoot`, the scratch directory tests create outside the
+# checkout, and, on Windows, `owner_only_file::owner_only_dacl_mismatch` (reads
+# a file's DACL back) and `directory_link`'s `plant_directory_symlink_or_junction`/
+# `plant_directory_junction` (plants a directory symlink or junction fixture).
+# Enabled only from a `[dev-dependencies]` entry; never in a shipped build.
 test-support = ["dep:tempfile"]
 
 [build-dependencies]

@@ -9,6 +9,8 @@
 //! manager would put it and a dry run is made from that copy, so the run judges
 //! the copy's own folder. Only `--dry-run` is ever used, so nothing here
 //! removes the copy or anything else; the copy is checked to still be there.
+//! The runs reuse the isolated environment and runner of
+//! [`uninstall_steps`](super::uninstall_steps).
 
 use std::path::{Path, PathBuf};
 

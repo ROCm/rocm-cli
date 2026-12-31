@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Steps for `serve-88` in `model_serving.feature`: the vLLM server the CLI
+//! Steps for `serve-90` in `model_serving.feature`: the vLLM server the CLI
 //! started runs inside the managed TheRock runtime.
 //!
 //! The scenario takes the server from `rocm services list --json`, the way a

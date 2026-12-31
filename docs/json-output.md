@@ -20,7 +20,9 @@ commands that do not have it yet.
   the two.
 - **Errors are not JSON today.** A command that fails with `--json` prints its
   error to stderr, prints nothing on stdout, and exits 1, unless the command
-  documents its own code, as `rocm fix` does. Command lines the argument parser
+  documents its own code, as `rocm fix` does. `rocm examine --check --json` is
+  a different case: the examination ran, so the whole document is printed to
+  stdout, and the command then exits 3 when the machine is not ready. Command lines the argument parser
   rejects (an unknown flag, such as `--json` on a command without one, or a
   missing argument) exit 2 with a usage message on stderr, before the command
   runs. A script tells success from failure by the exit code, not by parsing an
@@ -44,19 +46,24 @@ commands that do not have it yet.
     [manifest.rs](../crates/rocm-core/src/fix/manifest.rs), 1 today). The
     rocm-doctor skill states the version it needs, and scenario `skill-07`
     holds the two equal.
-- **New commands print through the shared helper.** A command whose output is
-  one value implements `JsonOrText` and calls `print_json_or_text` in
-  [cli_report.rs](../apps/rocm/src/cli_report.rs), which writes pretty JSON plus
-  one newline, or the text, and nothing else.
+- **Every `rocm` command with `--json` prints pretty JSON through the shared
+  printer.**
+  [cli_report.rs](../apps/rocm/src/cli_report.rs) writes the document as pretty
+  JSON plus one newline, and nothing else. A command whose output is one value
+  with one text rendering implements `JsonOrText` and calls
+  `print_json_or_text`; the others call `print_json` or `write_json`. `rocm update --json`
+  printed one compact line before this release and now prints pretty JSON like
+  the rest; the fields are unchanged, so a parser that reads stdout as one JSON
+  document is unaffected.
 
 ## Which commands have `--json`
 
 | Command | Today | Decision | Proven by |
 |---|---|---|---|
-| `rocm examine` | supported; pretty JSON | supported, frozen | `examine-07`, `examine-08`; `examination_top_level_keys_match_examine_py_contract` |
+| `rocm examine` | supported; pretty JSON. `summary.readiness` (`ready`, `state`, `next_step`) says whether a model can be served here; `--check` makes the exit code say the same, and the examination's top-level keys do not change | supported, frozen | `examine-07`, `examine-08`, `examine-114` to `examine-116`, `examine-118`, `examine-119`; `examination_top_level_keys_match_examine_py_contract`, `the_readiness_object_names_the_stage_and_the_next_step` |
 | `rocm diagnose` | supported; pretty JSON (`DiagnoseOutput` through `JsonOrText`); with `--report`, the prepared report or its refusal | supported | `diagnose-02`, `diagnose-03`, `diagnose-138` |
 | `rocm fix` | the catalog only: `--json` is refused with a fix id; `contract_version` 1 | catalog supported, frozen; a JSON result for applying one fix waits for the envelope | `skill-07` |
-| `rocm update` | supported for the check; one compact JSON line, not pretty, and refused with `--apply` and `--dry-run` | supported; the compact form is a known difference from the others | `update-02`, `update-03` |
+| `rocm update` | supported for the check; pretty JSON, and refused with `--apply` and `--dry-run` | supported | `update-02`, `update-03` |
 | `rocm storage report` | supported; pretty JSON through `JsonOrText` | supported | `json_or_text_impl_renders_the_report_and_serializes_it` |
 | `rocm services list` | supported; pretty JSON. `rocm remote` reads it back over its control channel | supported | `services_json_round_trips_and_applies_the_same_liveness_filter_as_the_table`; exercised indirectly by `remote-15` (`@requires-docker`), whose `rocm remote` reads it back |
 | `rocm runtimes list` | supported; pretty JSON through `JsonOrText` | supported, additive-only, no version field yet | `runtime-lifecycle-23` to `runtime-lifecycle-31` and `runtimes_list_json_has_exactly_the_documented_fields_newest_install_first`; what each covers is in [runtime_lifecycle.feature](../tests/e2e-cucumber/features/runtime_lifecycle.feature) |

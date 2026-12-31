@@ -659,8 +659,8 @@ impl PlatformReport {
         // artifact name nor the slug can say which GPU took it (a lane downloaded
         // without its artifact directory is named from the slug): the queue's own
         // record beside the report can. It is read beside any lane's report, and
-        // only the queue lane's gate strips a forged one (see
-        // `docs/nightly-on-the-queue.md`, "The hardware").
+        // only the queue lane's gate strips a forged one (what a forged one can
+        // do is said at `parse_queue_hardware` in sidecars.rs).
         let hardware = parse_queue_hardware(json_path);
         if let Some(model) = hardware.as_ref().and_then(QueueHardware::model) {
             desc.platform = pr_queue_platform(&model);
@@ -699,6 +699,14 @@ impl PlatformReport {
     /// `platform.json`; `None` when it passed or the artifact predates it.
     fn lane_failure(&self) -> Option<&str> {
         self.manifest.as_ref()?.lane_failure.as_deref()
+    }
+
+    /// The commands of the `rocm` binary this platform's run tested, from
+    /// `platform.json`; empty when the artifact predates the field.
+    pub(crate) fn command_surface(&self) -> &[String] {
+        self.manifest
+            .as_ref()
+            .map_or(&[], |manifest| manifest.command_surface.as_slice())
     }
 
     /// The channel that governs this platform's rendering. See
@@ -916,7 +924,7 @@ mod tests {
     use super::markdown::consolidated_summary_markdown;
     use super::test_support::{feature_json, grid_order, write_platform, write_report};
     use super::*;
-    use crate::command_coverage::{KNOWN_COMMAND_SURFACE, command_coverage_summary};
+    use crate::command_coverage::command_coverage_summary;
 
     #[test]
     fn platform_report_normal_tier_ok_only_when_no_failures() {
@@ -2181,43 +2189,60 @@ mod tests {
     // through the private `PlatformReport::load` and the shared `feature_json`
     // helper, both local to this module.
 
+    /// A `platform.json` that records the command surface the run tested.
+    fn platform_with_surface(commands: &[&str]) -> String {
+        serde_json::json!({
+            "platform_slug": "mock",
+            "command_surface": commands,
+        })
+        .to_string()
+    }
+
+    /// A platform's artifact: a passing report, its `platform.json` and the
+    /// recorded `commands.jsonl` lines.
+    fn write_platform_with_commands(
+        surface: &[&str],
+        recorded: &str,
+    ) -> (tempfile::TempDir, std::path::PathBuf) {
+        let (dir, report) = write_platform(
+            &feature_json(&[(&[], &["passed"])]),
+            &platform_with_surface(surface),
+        );
+        std::fs::write(dir.path().join("commands.jsonl"), recorded).expect("write commands");
+        (dir, report)
+    }
+
     #[test]
     fn command_coverage_counts_the_storage_commands() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let report = dir.path().join("report.json");
-        std::fs::write(&report, feature_json(&[(&[], &["passed"])])).expect("write report");
-        std::fs::write(
-            dir.path().join("commands.jsonl"),
+        let (_dir, report) = write_platform_with_commands(
+            &[
+                "rocm storage report",
+                "rocm storage remove-old-installs",
+                "rocm storage remove-downloads",
+            ],
             concat!(
                 r#"{"scenario":"s0","subcommand":"rocm storage report","model":null,"engine":null,"rc":0}"#,
                 "\n",
                 r#"{"scenario":"s0","subcommand":"rocm storage remove-downloads","model":null,"engine":null,"rc":1}"#,
                 "\n",
             ),
-        )
-        .expect("write commands");
+        );
 
         let reports = vec![PlatformReport::load("e2e-gpu-report".to_string(), &report)];
-        let (covered, _, uncovered) = command_coverage_summary(&reports);
+        let (covered, total, uncovered) =
+            command_coverage_summary(&reports).expect("a surface was recorded");
         assert_eq!(covered, 2, "storage report + remove-downloads covered");
-        assert!(!uncovered.contains(&"rocm storage report"));
-        assert!(!uncovered.contains(&"rocm storage remove-downloads"));
-        assert!(
-            uncovered.contains(&"rocm storage remove-old-installs"),
-            "the third storage command ran nowhere, so it stays uncovered"
-        );
+        assert_eq!(total, 3);
+        assert_eq!(uncovered, ["rocm storage remove-old-installs"]);
     }
 
     #[test]
-    fn command_coverage_counts_against_known_surface() {
+    fn command_coverage_counts_against_the_recorded_surface() {
         // A report whose commands.jsonl exercised examine + serve (+ a serve
-        // variant) → those count once against the known surface; total is the
-        // full catalog; uncovered excludes what ran.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let report = dir.path().join("report.json");
-        std::fs::write(&report, feature_json(&[(&[], &["passed"])])).expect("write report");
-        std::fs::write(
-            dir.path().join("commands.jsonl"),
+        // variant) → those count once against the recorded surface; total is
+        // the whole surface; uncovered excludes what ran.
+        let (_dir, report) = write_platform_with_commands(
+            &["rocm examine", "rocm serve", "rocm dash", "rocm bench load"],
             concat!(
                 r#"{"scenario":"s0","subcommand":"rocm examine","model":null,"engine":null,"rc":0}"#,
                 "\n",
@@ -2226,18 +2251,15 @@ mod tests {
                 r#"{"scenario":"s0","subcommand":"rocm serve Qwen3-0.6B-GGUF (default engine)","model":"Qwen3-0.6B-GGUF","engine":null,"rc":0}"#,
                 "\n",
             ),
-        )
-        .expect("write commands");
+        );
 
         let reports = vec![PlatformReport::load("e2e-gpu-report".to_string(), &report)];
-        let (covered, total, uncovered) = command_coverage_summary(&reports);
-        assert_eq!(total, KNOWN_COMMAND_SURFACE.len());
+        let (covered, total, uncovered) =
+            command_coverage_summary(&reports).expect("a surface was recorded");
+        assert_eq!(total, 4);
         // examine + serve (both variants normalize to "rocm serve") = 2 covered.
         assert_eq!(covered, 2, "expected examine + serve covered");
-        assert_eq!(total - covered, uncovered.len());
-        assert!(uncovered.contains(&"rocm dash"), "dash should be uncovered");
-        assert!(!uncovered.contains(&"rocm examine"));
-        assert!(!uncovered.contains(&"rocm serve"));
+        assert_eq!(uncovered, ["rocm bench load", "rocm dash"]);
 
         // The rendered markdown surfaces the % and the fold-out.
         let md = consolidated_summary_markdown(&load_platform_reports(&[(
@@ -2245,13 +2267,67 @@ mod tests {
             report,
         )]));
         assert!(
-            md.contains("CLI surface coverage:"),
+            md.contains("CLI surface coverage: 2/4 commands (50%)"),
             "coverage line missing:\n{md}"
         );
         assert!(
-            md.contains("Uncovered commands ("),
+            md.contains("Uncovered commands (2)") && md.contains("- `rocm bench load`"),
             "uncovered fold missing:\n{md}"
         );
+    }
+
+    #[test]
+    fn command_coverage_takes_its_denominator_from_the_runs_not_from_the_report() {
+        // The surface is whatever the runs recorded: a command no code here has
+        // ever heard of counts, and a platform that recorded a different set
+        // adds to it rather than replacing it. Plumbing the harness lists is
+        // left out.
+        let (_a, first) = write_platform_with_commands(
+            &["rocm brand-new", "rocm completions", "rocm shared"],
+            "",
+        );
+        let (_b, second) = write_platform_with_commands(&["rocm shared", "rocm only-here"], "");
+        let reports = vec![
+            PlatformReport::load("e2e-gpu-report".to_string(), &first),
+            PlatformReport::load("e2e-cpu-report".to_string(), &second),
+        ];
+        let (covered, total, uncovered) =
+            command_coverage_summary(&reports).expect("a surface was recorded");
+        assert_eq!((covered, total), (0, 3));
+        assert_eq!(
+            uncovered,
+            ["rocm brand-new", "rocm only-here", "rocm shared"]
+        );
+    }
+
+    #[test]
+    fn command_coverage_makes_no_percentage_without_a_recorded_surface() {
+        // An artifact that predates the recorded surface still gets its
+        // table, but a share of an unknown total is not made up.
+        let (dir, report) = write_platform(
+            &feature_json(&[(&[], &["passed"])]),
+            r#"{"platform_slug": "mock"}"#,
+        );
+        std::fs::write(
+            dir.path().join("commands.jsonl"),
+            r#"{"scenario":"s0","subcommand":"rocm examine","model":null,"engine":null,"rc":0}"#,
+        )
+        .expect("write commands");
+        let reports = vec![PlatformReport::load("e2e-gpu-report".to_string(), &report)];
+        assert!(command_coverage_summary(&reports).is_none());
+
+        let md = consolidated_summary_markdown(&load_platform_reports(&[(
+            "e2e-gpu-report".to_string(),
+            report,
+        )]));
+        assert!(md.contains("### Command coverage"), "{md}");
+        assert!(
+            md.contains("`rocm examine`"),
+            "the table is still there:\n{md}"
+        );
+        assert!(!md.contains("CLI surface coverage:"), "{md}");
+        assert!(md.contains("did not record the CLI's command list"), "{md}");
+        assert!(!md.contains("Uncovered commands"), "{md}");
     }
 
     #[test]

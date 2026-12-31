@@ -5,37 +5,6 @@
 //! `rocm automations` command handler, the automation-status/proposal
 //! rendering it prints, and the `rocm daemon --status` background-helper
 //! summary.
-//!
-//! Mechanically relocated from `main.rs` with no behavior change — the
-//! `dispatch()` call site stays `automations(command)`, re-imported with
-//! `render_daemon_text` via
-//! `use crate::automations::{automations, render_daemon_text};`. This
-//! module also owns the rendering/classification helpers behind
-//! `render_automations_text` (the `rocm automations` status
-//! report: watcher status/policy lines, recent automation activity, and
-//! plain-language proposal/audit summaries) and `render_daemon_text` (the
-//! `rocm daemon --status` summary) — both folded in from `main.rs` alongside
-//! the `update_cmd.rs` split in the same PR.
-//!
-//! This module owns: `render_automations_text`, the `ProposalKind`
-//! classification it renders through (`proposal_kind`,
-//! `fallback_tool_for_automation_action`, `proposal_plain_summary`,
-//! `proposal_plain_reason`), the small plain-language label helpers
-//! (`proposal_status_label`, `proposal_bool_argument`,
-//! `automation_event_plain_summary`, `audit_event_plain_summary`,
-//! `watcher_mode_plain_label`, `watcher_last_check`, `watcher_plain_name`,
-//! `watcher_plain_trigger`, `watcher_plain_action`, `watcher_policy_note`),
-//! and `render_daemon_text`. `render_automations_text` and
-//! `render_daemon_text` are `pub(crate)`: `main.rs`'s `dispatch()` calls
-//! `render_daemon_text` directly (via the re-import above), and `chat/mcp_bridge.rs`'s
-//! read-only command runner calls both. Everything else here has no
-//! caller outside this module (including `watcher_policy_note`, which the
-//! `automations()` handler and `render_automations_text` both reach locally
-//! rather than through a crate-root re-import) and stays private.
-//!
-//! The cluster's regression tests live in this module's own `mod tests`,
-//! reaching the shared `test_paths` fixture through `crate::tests::` the
-//! same way other mechanically relocated modules do.
 
 use std::fmt::Write as _;
 
@@ -43,11 +12,12 @@ use anyhow::{Result, bail};
 use rocm_core::{
     AppPaths, AuditEventRecord, AutomationEventRecord, AutomationProposalRecord,
     AutomationRuntimeState, RocmCliConfig, WatcherMode, builtin_watcher, builtin_watchers,
-    load_recent_audit_events, load_recent_automation_events, load_recent_automation_proposals,
+    format_bytes, load_recent_audit_events, load_recent_automation_events,
+    load_recent_automation_proposals,
 };
 
+use crate::AutomationsCommand;
 use crate::service_launch::ensure_background_helper_running;
-use crate::{AutomationsCommand, format_bytes};
 
 pub(crate) fn automations(command: Option<AutomationsCommand>) -> Result<()> {
     let paths = AppPaths::discover()?;
@@ -221,13 +191,6 @@ pub(crate) fn render_automations_text(paths: &AppPaths, config: &RocmCliConfig) 
                 let _ = writeln!(
                     output,
                     "      effect: show a driver plan only; no driver install"
-                );
-            }
-            if proposal.status == "pending" {
-                let _ = writeln!(
-                    output,
-                    "      controls: /automations approve {} | /automations reject {}",
-                    proposal.proposal_id, proposal.proposal_id
                 );
             }
         }
@@ -552,6 +515,55 @@ mod tests {
         Ok(())
     }
 
+    /// An approved download cap is worded by the shared byte formatter: a cap
+    /// under 1 KiB in `B`, and one of a TiB or more in `TiB`.
+    #[test]
+    fn an_approved_download_cap_is_worded_in_the_shared_byte_units() -> Result<()> {
+        let (root, paths) = test_paths("automation-download-cap-units");
+        for (at_unix_ms, proposal_id, cap) in [
+            (50, "proposal-small", 512_u64),
+            (51, "proposal-large", 1_099_511_627_776),
+        ] {
+            rocm_core::append_automation_proposal(
+                &paths,
+                &AutomationProposalRecord {
+                    at_unix_ms,
+                    proposal_id: proposal_id.to_owned(),
+                    watcher_id: "cache-warm".to_owned(),
+                    action: "queue_prefetch_proposal".to_owned(),
+                    title: "queue prefetch proposal".to_owned(),
+                    message: "cache warm requested artifact prefetch".to_owned(),
+                    status: "pending".to_owned(),
+                    service_id: None,
+                    tool: Some("prefetch_artifact".to_owned()),
+                    arguments: serde_json::json!({
+                        "artifact_ref": "tiny/model#gguf",
+                        "allow_artifact_download": true,
+                        "artifact_max_bytes": cap
+                    }),
+                    reviewed_at_unix_ms: None,
+                },
+            )?;
+        }
+
+        let rendered = render_automations_text(&paths, &RocmCliConfig::default())?;
+        let _ = fs::remove_dir_all(root);
+
+        assert!(
+            rendered.contains("download: approved up to 512 B"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("download: approved up to 1.0 TiB"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("512 bytes") && !rendered.contains("1024.0 GiB"),
+            "{rendered}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn render_automations_text_uses_plain_proposal_history() -> Result<()> {
         let (root, paths) = test_paths("automation-plain-proposal-history");
@@ -633,9 +645,8 @@ mod tests {
         assert!(rendered.contains("proposal-file [waiting for review] Prepare a model file"));
         assert!(rendered.contains("model file: tiny/model#gguf"));
         assert!(rendered.contains("download: approved up to 1.0 MiB"));
-        assert!(rendered.contains(
-            "controls: /automations approve proposal-plain | /automations reject proposal-plain"
-        ));
+        assert!(!rendered.contains("/automations approve"));
+        assert!(!rendered.contains("/automations reject"));
         assert!(rendered.contains("recent background activity:"));
         assert!(rendered.contains("A review request changed status."));
         assert!(!rendered.contains("queue_restart_proposal"));
@@ -651,7 +662,10 @@ mod tests {
         assert!(!rendered.contains("local_webhook_endpoint"));
         assert!(!rendered.contains("command id:"));
         assert!(!rendered.contains("mode:"));
-        assert!(!rendered.contains("1048576 bytes"));
+        assert!(
+            !rendered.contains("1048575"),
+            "no raw byte count: {rendered}"
+        );
         assert!(!rendered.contains("recent events:"));
         assert!(!rendered.contains("recent audit:"));
         assert!(!rendered.contains("tool:"));

@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Crate root of the `rocm` binary: `main` and `run`, `dispatch()` over the clap
+//! `Command` tree, and the handlers for `version` and bare `rocm`.
+
 #[cfg(test)]
 mod advised_commands;
 /// Shared archive generator and filesystem oracle for the extraction property
@@ -58,6 +61,7 @@ mod provider_keys;
 mod providers;
 mod python_install;
 mod remote;
+mod remove_with_fallback;
 mod rocm_argv;
 mod runtime_adopt;
 mod runtime_advisory;
@@ -125,10 +129,10 @@ mod update_cmd;
 // `therock_install_version_selector` (from `install_cmd.rs`) is re-imported for
 // the same reason: `chat/mcp_bridge.rs` reaches it as
 // `crate::therock_install_version_selector`.
-// `build_codex_bridge_gpu_snapshot` and `builtin_codex_bridge_engine_inventory`
-// (from `bridge_snapshot.rs`) are re-imported only so `chat/mcp_bridge.rs` keeps
-// reaching them as `crate::<name>`; `build_codex_bridge_snapshot` is called from
-// `dispatch()` as well.
+// `build_codex_bridge_gpu_snapshot`, `build_codex_bridge_snapshot` and
+// `builtin_codex_bridge_engine_inventory` (from `bridge_snapshot.rs`) are
+// re-imported only so `chat/mcp_bridge.rs` keeps reaching them as
+// `crate::<name>`.
 // The clap command tree and its value enums (from `cli.rs`) are re-imported so
 // every module keeps reaching them as `crate::Command`, `crate::Provider` and so
 // on; `main.rs` itself matches on `Command` in `dispatch()`.
@@ -170,7 +174,7 @@ use crate::freeform_execution::{prepare_freeform_execution, render_freeform_exec
 use crate::gpu_policy::parse_gpu_indices_arg;
 use crate::install_cmd::{install, therock_install_version_selector};
 use crate::model_catalog_text::{
-    format_bytes, render_model_registry_text_with_context_and_host,
+    render_model_registry_text_with_context_and_host,
     render_model_registry_verbose_text_with_context_and_host,
 };
 use crate::model_fit::{
@@ -178,17 +182,13 @@ use crate::model_fit::{
 };
 use crate::runtimes_cmd::{current_runtime_manifest, runtimes};
 use crate::serve_cmd::{ServeArgs, serve};
-use crate::service_control::run_internal_sandbox_tool;
 use crate::service_log_follow::follow_service_logs;
 // Reached only as `super::service_action_approved` from
 // `advised_commands.rs`'s test, so a non-test build does not carry it.
 #[cfg(test)]
 use crate::services_cmd::service_action_approved;
 use crate::services_cmd::services;
-use crate::services_text::{
-    render_internal_status_text, render_logs_browser_text, render_logs_text,
-    render_service_logs_text,
-};
+use crate::services_text::{render_logs_browser_text, render_logs_text, render_service_logs_text};
 use crate::setup_cmd::{render_setup_status_text, setup};
 use crate::uninstall::uninstall;
 use crate::uninstall_plan::UninstallOptions;
@@ -196,12 +196,12 @@ use crate::update_cmd::update;
 
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, FromArgMatches, Parser};
-use rocm_core::{
-    AppPaths, EndpointReadiness, RocmCliConfig, interactive_terminal, uv_cache_source,
-};
+use rocm_core::exit_code::{self, process_status};
+use rocm_core::{AppPaths, EndpointReadiness, RocmCliConfig, interactive_terminal};
 use rocm_engine_protocol::DevicePolicy;
 use std::fs;
 use std::io::{self, Write};
+#[cfg(test)]
 use std::path::PathBuf;
 use std::process::ExitCode;
 #[cfg(test)]
@@ -233,9 +233,11 @@ fn reset_sigpipe() {
 fn reset_sigpipe() {}
 
 /// Marker error carrying a command's chosen exit code back through `main()`'s
-/// ordinary return path (`rocm fix`'s codes, and the declined status other
-/// commands end a "no" with, see [`declined`]), instead of calling `std::process::exit` mid-stack
-/// and skipping the `_log_guard` destructor held in `run()`.
+/// ordinary return path (`rocm fix`'s codes, the declined status other
+/// commands end a "no" with, see [`declined`], and `rocm examine --check`'s
+/// not-ready code), instead of calling `std::process::exit` mid-stack
+/// and skipping the `_log_guard` destructor held in `run()`. The code is one of
+/// `rocm_core::exit_code`'s.
 ///
 /// `exit_code_for` recovers the code via `downcast_ref`, which searches the
 /// whole error chain — wrapping the `fix()` call with `.context(...)` is
@@ -260,7 +262,7 @@ impl std::error::Error for FixExitCode {}
 /// the same as an error would repeat it. Returned through `exit_code_for`, so
 /// it must stay in the error chain like any [`FixExitCode`].
 fn declined() -> anyhow::Error {
-    FixExitCode(rocm_core::confirm::DECLINED_EXIT_CODE).into()
+    FixExitCode(exit_code::DECLINED).into()
 }
 
 /// Marker error carrying a clap usage/parse error's exit code back through
@@ -307,19 +309,19 @@ fn exit_code_for(result: Result<()>) -> ExitCode {
 /// read what the user would see.
 fn exit_code_reporting_to(result: Result<()>, stderr: &mut dyn Write) -> ExitCode {
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => process_status(exit_code::OK),
         Err(e) => {
             if let Some(FixExitCode(code)) = e.downcast_ref::<FixExitCode>() {
-                ExitCode::from(*code as u8)
+                process_status(*code)
             } else if let Some(ClapExitCode(code)) = e.downcast_ref::<ClapExitCode>() {
-                ExitCode::from(*code as u8)
+                process_status(*code)
             } else {
                 // Match the standard `Result<(), E>` `Termination` behavior exactly:
                 // ignore a failed write here rather than `eprintln!`, which panics.
                 // A caller with a closed stderr pipe must still see exit code 1, not
                 // a panic that replaces it.
                 let _ = writeln!(stderr, "{}", render_error_for_terminal(&e));
-                ExitCode::FAILURE
+                process_status(exit_code::INTERNAL)
             }
         }
     }
@@ -346,15 +348,20 @@ fn run() -> Result<()> {
     // Held for the whole process lifetime: dropping it flushes and stops the
     // non-blocking file writer, so an early drop would silently truncate the
     // log. A failed/missing `AppPaths::discover()` degrades to no logging
-    // rather than a startup failure.
+    // rather than a startup failure. The logger gate reads the parsed command;
+    // the parse outcome, including a clap error, is only reported where it
+    // always was, after the freeform routing below.
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let _log_guard = logging::is_enabled_for(&raw_args)
-        .then(AppPaths::discover)
-        .and_then(Result::ok)
-        .and_then(|paths| logging::init(&paths));
+    let parsed = parse_cli();
+    let _log_guard = logging::is_enabled_for(
+        parsed.as_ref().ok().and_then(|cli| cli.command.as_ref()),
+        &raw_args,
+    )
+    .then(AppPaths::discover)
+    .and_then(Result::ok)
+    .and_then(|paths| logging::init(&paths));
 
     maybe_migrate_legacy_dashboard_config();
-    maybe_notice_legacy_uv_cache();
 
     if raw_args.is_empty() {
         return launch_default();
@@ -381,7 +388,7 @@ fn run() -> Result<()> {
         );
     }
 
-    dispatch(parse_cli()?)
+    dispatch(parsed.map_err(clap_exit_code)?)
 }
 
 /// Build the root `rocm` command with its top-level subcommands ordered
@@ -416,15 +423,17 @@ fn cli_command() -> clap::Command {
 /// builds from `Cli::command()` directly and therefore cannot pick up either
 /// override.
 ///
-/// Returns a [`ClapExitCode`]-carrying error instead of calling
-/// `clap::Error::exit()` directly, so `run()`'s caller can unwrap the code
-/// after `_log_guard` has dropped rather than mid-stack. This covers both
-/// places clap can fail here: `try_get_matches()` for an ordinary argv parse
-/// error (a bad flag, `--help`, a missing required argument — the common
-/// case), and `from_arg_matches()` for the derive step below it.
-fn parse_cli() -> Result<Cli> {
-    let matches = cli_command().try_get_matches().map_err(clap_exit_code)?;
-    Cli::from_arg_matches(&matches).map_err(clap_exit_code)
+/// Returns clap's error without printing it or exiting, so `run()` can decide
+/// from the parsed command whether the logger starts and still report a
+/// failure, `--help` or `--version` where it always did, through
+/// [`clap_exit_code`] so the exit code reaches the caller after `_log_guard`
+/// has dropped rather than mid-stack. clap can fail in both places here:
+/// `try_get_matches()` for an ordinary argv parse error (a bad flag, `--help`,
+/// a missing required argument — the common case), and `from_arg_matches()`
+/// for the derive step below it.
+fn parse_cli() -> Result<Cli, clap::Error> {
+    let matches = cli_command().try_get_matches()?;
+    Cli::from_arg_matches(&matches)
 }
 
 /// What every version-reporting surface (`-V`/`--version`, `rocm version`, and
@@ -455,8 +464,8 @@ fn cli_version_number() -> String {
 /// callers.
 ///
 /// "The ROCm SDK" prefers the active managed TheRock runtime (what `rocm`
-/// itself runs engines against), falling back to a detected but unmanaged
-/// system ROCm install -- the same precedence `rocm`'s freeform "ROCm status"
+/// itself runs engines against), falling back to a detected but unmanaged (or
+/// distribution-installed) system ROCm install -- the same precedence `rocm`'s freeform "ROCm status"
 /// answer already uses, just without its other, heavier probing.
 fn version() -> Result<()> {
     println!("rocm-cli {}", cli_version_string());
@@ -464,22 +473,18 @@ fn version() -> Result<()> {
     let paths = AppPaths::discover()?;
     let config = RocmCliConfig::load(&paths).unwrap_or_default();
     let manifests = therock::load_runtime_manifests(&paths).unwrap_or_default();
-    match current_runtime_manifest(&config, &manifests) {
-        Some(manifest) => println!(
-            "ROCm SDK: {} ({})",
+    let managed = current_runtime_manifest(&config, &manifests).map(|manifest| {
+        format!(
+            "{} ({})",
             therock::runtime_version_display(&manifest.version),
             manifest.install_root.display()
-        ),
-        None => match rocm_core::detect_legacy_rocm_sdk() {
-            Some((version, path)) => {
-                println!(
-                    "ROCm SDK: {version} (unmanaged install at {})",
-                    path.display()
-                );
-            }
-            None => println!("ROCm SDK: not detected"),
-        },
-    }
+        )
+    });
+    // The same detection `rocm examine` reports, so the two cannot disagree.
+    println!(
+        "{}",
+        sdk_version_line(managed, rocm_core::detect_legacy_rocm_summary)
+    );
 
     match rocm_core::detect_gpu_driver_version() {
         Some(version) => println!("GPU driver: {version}"),
@@ -489,52 +494,36 @@ fn version() -> Result<()> {
     Ok(())
 }
 
-/// Legacy `uv` cache location, used before the cache was colocated with the managed
-/// data directory. Kept relative so the check works on every platform's home dir.
-const LEGACY_UV_CACHE_RELATIVE: [&str; 2] = [".cache", "uv"];
-
-/// One-shot notice that a pre-colocation `uv` cache is still occupying space at the
-/// default `uv` location. Nothing is migrated or deleted: the cache is
-/// content-addressed and may be shared with unrelated `uv` projects on the machine, so
-/// removing it is the user's call. Silent when the managed cache does not exist yet
-/// (nothing has moved) or when an override is in effect.
-fn maybe_notice_legacy_uv_cache() {
-    let Ok(paths) = AppPaths::discover() else {
-        return;
-    };
-    let cache = uv_cache_source(&paths);
-    if cache.is_override() {
-        return;
+/// The `ROCm SDK:` line of `rocm version`: the managed runtime where there is
+/// one, otherwise what the machine's own detection found, which is an install by
+/// path, the distribution's package, or both.
+fn sdk_version_line(
+    managed: Option<String>,
+    detect_legacy: impl FnOnce() -> rocm_core::LegacyRocmSummary,
+) -> String {
+    if let Some(managed) = managed {
+        return format!("ROCm SDK: {managed}");
     }
-    // Only worth mentioning once the managed cache is actually in use; otherwise the
-    // legacy directory is simply the cache still being used by other tools.
-    if !cache.path().is_dir() {
-        return;
-    }
-    let Some(home) = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-    else {
-        return;
-    };
-    let legacy = LEGACY_UV_CACHE_RELATIVE
-        .iter()
-        .fold(home, |dir, part| dir.join(part));
-    if !legacy.is_dir() {
-        return;
-    }
-    // One-shot: a standing reminder on every invocation would be noise, and the user may
-    // reasonably decide to keep the legacy cache for other uv projects.
-    let marker = paths.data_dir.join(".legacy-uv-cache-notice");
-    if marker.exists() {
-        return;
-    }
-    eprintln!(
-        "rocm: the uv cache now lives at {}; the previous cache at {} is no longer used by rocm-cli and can be removed if no other uv project needs it",
-        cache.path().display(),
-        legacy.display()
-    );
-    let _ = fs::write(&marker, b"");
+    let legacy = detect_legacy();
+    // An install found by path is reported whether or not its version could be
+    // read: the path is what was found, and the version is only what it says.
+    legacy
+        .describe_existing(
+            |path, version| match version {
+                Some(version) => format!("{version} (unmanaged install at {})", path.display()),
+                None => format!("unmanaged install at {} (version unknown)", path.display()),
+            },
+            |sdk| {
+                sdk.version.as_deref().map_or_else(
+                    || "installed from the distribution (version unknown)".to_owned(),
+                    |version| format!("{version} (installed from the distribution)"),
+                )
+            },
+        )
+        .map_or_else(
+            || "ROCm SDK: not detected".to_owned(),
+            |found| format!("ROCm SDK: {found}"),
+        )
 }
 
 /// One-shot, best-effort migration of a legacy rocm-dash `config.toml` into the
@@ -686,8 +675,7 @@ pub(crate) struct ChatInferenceParams {
 fn dispatch(cli: Cli) -> Result<()> {
     // `storage` is excluded alongside the other self-referential commands: it
     // reports and reclaims disk, and the startup update check writes its own
-    // record to the cache and asks the network (and on the ROCm 10 layout can
-    // fetch `uv`), which a disk report should not.
+    // record to the cache and asks the network, which a disk report should not.
     if !matches!(
         cli.command,
         Some(
@@ -703,9 +691,10 @@ fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
         Some(Command::Examine {
             json,
+            check,
             verbose,
             framework,
-        }) => examine(json, verbose, framework.into()),
+        }) => examine(json, check, verbose, framework.into()),
         Some(Command::Diagnose {
             symptom,
             symptom_file,
@@ -772,31 +761,6 @@ fn dispatch(cli: Cli) -> Result<()> {
             parse_engine_recipe_json_arg(engine_recipe_json)?,
         ),
         Some(Command::EngineStdio { engine }) => run_builtin_engine_stdio(&engine),
-        Some(Command::InternalStatus) => {
-            let paths = AppPaths::discover()?;
-            print!("{}", render_internal_status_text(&paths)?);
-            Ok(())
-        }
-        Some(Command::InternalBridgeSnapshot { pretty }) => {
-            let paths = AppPaths::discover()?;
-            let snapshot = build_codex_bridge_snapshot(&paths)?;
-            if pretty {
-                println!("{}", serde_json::to_string_pretty(&snapshot)?);
-            } else {
-                println!("{}", serde_json::to_string(&snapshot)?);
-            }
-            Ok(())
-        }
-        Some(Command::InternalSandboxRun {
-            tool,
-            service_id,
-            allow_native_fallback,
-        }) => {
-            let paths = AppPaths::discover()?;
-            let value = run_internal_sandbox_tool(&paths, tool, service_id, allow_native_fallback)?;
-            println!("{}", serde_json::to_string_pretty(&value)?);
-            Ok(())
-        }
         Some(Command::McpCall {
             name,
             arguments_json,
@@ -1255,6 +1219,87 @@ pub(crate) mod tests {
         );
     }
 
+    fn legacy_summary(
+        paths: &[&str],
+        version: Option<&str>,
+        distro: Option<rocm_core::DistroSdk>,
+    ) -> rocm_core::LegacyRocmSummary {
+        rocm_core::LegacyRocmSummary {
+            status: String::new(),
+            paths: paths.iter().map(std::path::PathBuf::from).collect(),
+            detail: None,
+            version: version.map(str::to_owned),
+            distro_sdk: distro,
+        }
+    }
+
+    fn distro_sdk(version: Option<&str>) -> Option<rocm_core::DistroSdk> {
+        Some(rocm_core::DistroSdk {
+            package_manager: "dpkg".to_owned(),
+            package: "librocm-core1".to_owned(),
+            version: version.map(str::to_owned),
+        })
+    }
+
+    /// `rocm version` and `rocm examine` read one detection, so a host whose only
+    /// SDK is the distribution's package is not reported as having none.
+    #[test]
+    fn the_version_line_names_a_distribution_sdk() {
+        let line = super::sdk_version_line(None, || {
+            legacy_summary(&[], Some("7.1.0"), distro_sdk(Some("7.1.0")))
+        });
+        assert_eq!(line, "ROCm SDK: 7.1.0 (installed from the distribution)");
+
+        let line = super::sdk_version_line(None, || legacy_summary(&[], None, distro_sdk(None)));
+        assert_eq!(
+            line,
+            "ROCm SDK: installed from the distribution (version unknown)"
+        );
+    }
+
+    #[test]
+    fn the_version_line_keeps_the_other_sources() {
+        assert_eq!(
+            super::sdk_version_line(None, || legacy_summary(&[], None, None)),
+            "ROCm SDK: not detected"
+        );
+        assert_eq!(
+            super::sdk_version_line(None, || legacy_summary(
+                &["/opt/rocm-7.2.0"],
+                Some("7.2.0"),
+                None
+            )),
+            "ROCm SDK: 7.2.0 (unmanaged install at /opt/rocm-7.2.0)"
+        );
+        assert_eq!(
+            super::sdk_version_line(None, || legacy_summary(
+                &["/opt/rocm-7.2.0"],
+                Some("7.2.0"),
+                distro_sdk(Some("7.1.0"))
+            )),
+            "ROCm SDK: 7.2.0 (unmanaged install at /opt/rocm-7.2.0); 7.1.0 (installed from the distribution)"
+        );
+        // A path install whose version cannot be read is still reported, alone and
+        // beside a distribution package.
+        assert_eq!(
+            super::sdk_version_line(None, || legacy_summary(&["/opt/rocm"], None, None)),
+            "ROCm SDK: unmanaged install at /opt/rocm (version unknown)"
+        );
+        assert_eq!(
+            super::sdk_version_line(None, || legacy_summary(
+                &["/opt/rocm"],
+                None,
+                distro_sdk(Some("7.1.0"))
+            )),
+            "ROCm SDK: unmanaged install at /opt/rocm (version unknown); 7.1.0 (installed from the distribution)"
+        );
+        // A managed runtime wins and the host is not even probed.
+        assert_eq!(
+            super::sdk_version_line(Some("0.9 (/m)".to_owned()), || unreachable!()),
+            "ROCm SDK: 0.9 (/m)"
+        );
+    }
+
     use std::process::ExitCode;
 
     /// `Ok(())` must map to a clean exit so `rocm`'s successful commands don't
@@ -1283,7 +1328,7 @@ pub(crate) mod tests {
         assert_eq!(super::exit_code_for(Err(err)), ExitCode::from(2));
     }
 
-    /// `run()`'s mistyped-subcommand branch and `parse_cli()` both route a
+    /// `run()`'s mistyped-subcommand branch and its parse-error exit both route a
     /// real `clap::Error` through the production `clap_exit_code` helper
     /// (not a hand-built `ClapExitCode`), so this calls that same helper on a
     /// real parse failure to exercise the actual
@@ -1349,10 +1394,15 @@ pub(crate) mod tests {
             let err = super::cli_command()
                 .try_get_matches_from(argv)
                 .expect_err("a malformed command line must be a parse error");
+            assert_eq!(
+                err.exit_code(),
+                exit_code::USAGE,
+                "{argv:?}: the table's usage code is the one clap exits with"
+            );
             let rendered = err.render().to_string();
             assert!(
                 rendered.lines().any(|line| line.starts_with("error:"))
-                    && !rendered.contains(rocm_core::fix_exit::UNKNOWN_ID_PREFIX),
+                    && !rendered.contains(rocm_core::exit_code::UNKNOWN_ID_PREFIX),
                 "{argv:?}: the description promises `error:` and no unknown-id message:\n{rendered}"
             );
             let result: Result<()> = Err(super::clap_exit_code(err));
@@ -1428,7 +1478,7 @@ pub(crate) mod tests {
         let rendered = err.render().to_string();
         assert!(
             rendered.lines().any(|line| line.starts_with("error:"))
-                && !rendered.contains(rocm_core::fix_exit::UNKNOWN_ID_PREFIX),
+                && !rendered.contains(rocm_core::exit_code::UNKNOWN_ID_PREFIX),
             "`--device-index -1` must be refused as a usage error:\n{rendered}"
         );
         let result: Result<()> = Err(super::clap_exit_code(err));
@@ -1530,12 +1580,8 @@ pub(crate) mod tests {
 
     use super::*;
 
-    // From `cli_args`, its definition, rather than through `cli`'s re-export:
-    // the subcommand that names it now lives in `cli/subcommands.rs`, so `cli`
-    // itself no longer reaches the type.
-    use crate::cli_args::PermissionsModeArg;
     use clap::ValueEnum;
-    use rocm_core::{ManagedServiceRecord, PERMISSIONS_MODE_ASK, PERMISSIONS_MODE_FULL_ACCESS};
+    use rocm_core::ManagedServiceRecord;
 
     use crate::runtime_install_finalize::tests::finish_sdk_install_with;
     use crate::services_text::load_managed_service;
@@ -1667,17 +1713,14 @@ pub(crate) mod tests {
         use clap_complete::Shell;
         // The hidden, internal-only verbs that `--help` omits and that must
         // therefore never appear in any generated completion script. These are
-        // matched as substrings of the generated text, so the hidden `status`
-        // verb is intentionally excluded here: it would collide with the
-        // visible `comfyui status` / `setup status` subcommands. The hidden
-        // `status` verb is covered by name equality in
-        // `completion_command_excludes_hidden_subcommands` instead.
+        // matched as substrings of the generated text, so a hidden verb that
+        // shares its name with a visible subcommand (`status` once did, next
+        // to `comfyui status` / `setup status`) belongs only in the name
+        // equality check of `completion_command_excludes_hidden_subcommands`.
         let hidden = [
             "__engine-serve-http",
             "__engine-stdio",
             "mcp-call",
-            "sandbox-run",
-            "bridge-snapshot",
             "bootstrap",
         ];
         for &shell in Shell::value_variants() {
@@ -1720,10 +1763,7 @@ pub(crate) mod tests {
             "__engine-serve-http",
             "__engine-stdio",
             "mcp-call",
-            "sandbox-run",
-            "bridge-snapshot",
             "bootstrap",
-            "status",
         ] {
             assert!(
                 !names.iter().any(|n| n == hidden),
@@ -1930,30 +1970,6 @@ pub(crate) mod tests {
         // planner rather than exiting with clap's suggestion.
         assert!(command_invocation_error(&["is rocm installed?".to_owned()]).is_none());
         assert!(command_invocation_error(&["how do i setup comfyui".to_owned()]).is_none());
-    }
-
-    #[test]
-    fn config_set_permissions_sets_mode() {
-        // The SetPermissions handler logic: set permissions.mode, save, reload.
-        let (root, paths) = test_paths("config-permissions");
-        let mut config = RocmCliConfig::load(&paths).expect("load default config");
-        assert_eq!(config.permissions.mode_label(), PERMISSIONS_MODE_ASK);
-        // Mirror the SetPermissions handler mutation.
-        config.permissions.mode = PermissionsModeArg::FullAccess.as_str().to_owned();
-        config.save(&paths).expect("save config");
-        let reloaded = RocmCliConfig::load(&paths).expect("reload config");
-        assert_eq!(
-            reloaded.permissions.mode_label(),
-            PERMISSIONS_MODE_FULL_ACCESS
-        );
-        assert!(reloaded.permissions.full_access_enabled());
-        // And back to ask.
-        let mut config = reloaded;
-        config.permissions.mode = PermissionsModeArg::Ask.as_str().to_owned();
-        config.save(&paths).expect("save config");
-        let reloaded = RocmCliConfig::load(&paths).expect("reload config");
-        assert_eq!(reloaded.permissions.mode_label(), PERMISSIONS_MODE_ASK);
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2419,7 +2435,7 @@ pub(crate) mod tests {
         );
         assert!(
             error.contains("rocm services restart svc-a --yes")
-                || error.contains("rocm services restart <id> --yes"),
+                || error.contains("rocm services restart <service-id> --yes"),
             "the error must name the command that brings it back:\n{error}"
         );
     }
@@ -2719,25 +2735,6 @@ pub(crate) mod tests {
         crate::test_support::assert_each_call_gets_its_own_root(|| test_paths("same-label").0);
     }
 
-    // ---- Phase 9: reroute dispatch (bare `rocm` + interactive `rocm chat`) ----
-    //
-    // The interactive branches require a real TTY (`interactive_terminal()`),
-    // which is unavailable in CI, and the dash visuals are trust-prior. These
-    // tests instead PROVE the dispatch TARGET changed: the two interactive
-    // handlers now call `dash::run_chat` and no longer call `tui::run`. We read
-    // this source file at test time and assert on the handler bodies.
-    fn main_rs_source() -> String {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("src")
-            .join("main.rs");
-        fs::read_to_string(path).expect("read apps/rocm/src/main.rs")
-    }
-
-    /// Extract the body of `fn launch_default()` (brace-balanced).
-    fn launch_default_body(src: &str) -> String {
-        slice_braced_block(src, "fn launch_default() -> Result<()> {")
-    }
-
     /// Return the brace-balanced block that follows `opener` (which must end in
     /// `{`), including the contents but excluding the trailing brace's tail.
     pub(crate) fn slice_braced_block(src: &str, opener: &str) -> String {
@@ -2764,8 +2761,7 @@ pub(crate) mod tests {
         src[brace_start..end].to_string()
     }
 
-    /// Strip `//` line comments so assertions key on real code, not the prose
-    /// comments that still mention `tui::run` for documentation.
+    /// Strip `//` line comments so assertions key on real code, not prose.
     pub(crate) fn strip_line_comments(block: &str) -> String {
         block
             .lines()
@@ -2777,28 +2773,44 @@ pub(crate) mod tests {
             .join("\n")
     }
 
+    /// Bare `rocm` returns early from `run()` before `dispatch()`, and its
+    /// interactive branch needs a terminal CI lacks, so the routing target is
+    /// read off the source: the launcher front door, not the dashboard or chat.
     #[test]
-    fn dash_run_chat_is_the_bare_and_chat_dispatch_target() {
-        // Symbol exists with the expected signature (bare `rocm` / `rocm chat`
-        // interactive target). Coercing to the fn pointer fails to compile if
-        // the entrypoint is removed or its signature drifts; casting the pointer
-        // to an address gives the binding a real effect (no underscore-bind).
-        let target: fn(bool, ChatInferenceParams, bool) -> Result<()> = dash::run_chat;
-        assert_ne!(target as usize, 0);
-    }
-
-    #[test]
-    fn launch_default_routes_to_dash_run_chat_not_tui() {
-        let src = main_rs_source();
-        let body = strip_line_comments(&launch_default_body(&src));
+    fn bare_rocm_routes_to_the_launcher_front_door() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("main.rs");
+        let src = fs::read_to_string(path).expect("read apps/rocm/src/main.rs");
+        let body = strip_line_comments(&slice_braced_block(
+            &src,
+            "fn launch_default() -> Result<()> {",
+        ));
         assert!(
             body.contains("dash::run_launcher(false)"),
             "bare `rocm` interactive branch must route to the launcher; body:\n{body}"
         );
-        assert!(
-            !body.contains("tui::run"),
-            "launch_default must NOT call tui::run after the reroute; body:\n{body}"
-        );
+    }
+
+    /// `status`, `bridge-snapshot` and `sandbox-run` were hidden `rocm`
+    /// commands nothing called; `rocmd` keeps `status`, `bridge-snapshot` and
+    /// `sandbox-run`. They are not `rocm` commands any more: clap does not
+    /// parse them and `run()` does not treat them as structured verbs, so they
+    /// are handled like any other word that is not a command. Whether that ends
+    /// in clap's "did you mean" error or the natural-language planner depends on
+    /// clap's near-miss suggestion, which this test does not pin.
+    #[test]
+    fn retired_hidden_commands_are_not_rocm_commands() {
+        for retired in ["status", "bridge-snapshot", "sandbox-run"] {
+            assert!(
+                Cli::try_parse_from(["rocm", retired]).is_err(),
+                "`rocm {retired}` should not parse as a command"
+            );
+            assert!(
+                !is_structured_verb(retired),
+                "`rocm {retired}` should not be a structured verb"
+            );
+        }
     }
 
     /// Native-Windows vLLM is refused for both serve and install, and each

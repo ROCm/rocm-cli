@@ -170,6 +170,11 @@ impl InstallManagerState {
             // with, and the dashboard owns the terminal in raw mode, so a sudo
             // prompt reaching `/dev/tty` would stall behind the TUI.
             args.push("--approve-replacing-active-default".to_string());
+            // A finished install prints only a short summary unless asked for
+            // more, and this form shows the install's own output as it runs, so
+            // it asks for the details. The dry run already prints its whole
+            // plan. The approval card in `request_launch` shows this same argv.
+            args.push("--verbose".to_string());
         }
         Ok(args)
     }
@@ -495,6 +500,10 @@ mod tests {
         // terminal to answer a password prompt on.
         assert!(args.contains(&"--approve-replacing-active-default".to_string()));
         assert!(!args.contains(&"--yes".to_string()));
+        // The console shows the install's own output, which is a short summary
+        // unless the install is asked for its details. The dry run needs no
+        // flag: `build_args_dry_run_by_default` pins its exact argv.
+        assert!(args.contains(&"--verbose".to_string()));
     }
 
     #[test]

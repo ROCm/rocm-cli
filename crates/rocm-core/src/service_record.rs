@@ -7,13 +7,10 @@
 //! Identity, endpoint, process-identity (PID + start-ticks for safe stop /
 //! PID-reuse protection), and inference-readiness bookkeeping.
 //!
-//! Used by `apps/rocm` and `apps/rocmd`; `rocm-dash-daemon` also reads this
-//! on-disk format at runtime, through its own `ServiceRecord` mirror struct
-//! in `registry.rs` rather than this type, and the serde test guards that
-//! contract. `rocm-engine-protocol` mentions `ManagedServiceRecord` solely in
-//! a doc comment. `rocm-dash-core` does not depend on `rocm-core` at all;
-//! `rocm-dash-collectors` does since EAI-8457, but only for the shared bounded
-//! `/dev/kfd` probe, and it never reads this on-disk format either.
+//! `rocm-dash-daemon` has its own `ServiceRecord` mirror struct for this on-disk
+//! format in `registry.rs`; its test
+//! `managed_service_record_startup_phase_survives_cross_crate_serde` serializes
+//! this type and reads it back through the mirror.
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -53,6 +50,25 @@ pub const INFERENCE_PROBE_ATTEMPTED_STATE_KEY: &str = "inference_probe_attempted
 /// user, so the unthrottled cost lands exactly where it is most visible. The
 /// price of throttling is that readiness can be noticed up to this late.
 pub const INFERENCE_PROBE_RETRY_INTERVAL: Duration = Duration::from_secs(15);
+
+/// The keys a [`ManagedServiceRecord`] leaves out of its JSON while it has no
+/// value for them, where every other optional key is written as `null`.
+///
+/// `rocm services list --json` prints the records as they serialize, so these are
+/// the keys `rocm services list --help` names. The test
+/// `keys_omitted_when_unknown_are_exactly_the_ones_the_record_skips` holds this
+/// list equal to the record's `skip_serializing_if` fields, and
+/// `services_json_leaves_out_the_keys_the_help_names` in
+/// `apps/rocm/src/services_text.rs` holds the help's sentence listing them
+/// equal to this list.
+pub const SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN: [&str; 6] = [
+    "served_model_id",
+    "backend_rocm_version",
+    "settled_stop_unix_ms",
+    "relaunch_started_unix_ms",
+    "anthropic_endpoint_url",
+    "anthropic_endpoint_mode",
+];
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct ManagedServiceRecord {
@@ -236,13 +252,53 @@ impl std::fmt::Display for ManagedServiceNotFound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "No local server named `{}`. See `rocm services list --all`.",
-            self.service_id
+            "No local server named `{}`. See `{}`.",
+            self.service_id,
+            crate::service_hints::services_list_all_hint()
         )
     }
 }
 
 impl std::error::Error for ManagedServiceNotFound {}
+
+/// Starts a service's log over and opens it, in append mode, for the engine
+/// child to write its output through.
+///
+/// Append mode is what lets [`append_to_service_log`] share the file with a live
+/// child: a handle without `O_APPEND` keeps its own offset, so the child's next
+/// write lands on top of whatever was appended meanwhile. The vLLM adapter and
+/// `rocmd`'s supervisor (`supervise_service`) open their logs through this; the
+/// lemonade adapter (`open_service_log`) keeps code of its own, which also has an
+/// append mode that does not start the log over and creates a missing one.
+///
+/// The log's parent directory must already exist: nothing here creates it, and a
+/// caller that has not made it gets the plain `NotFound` of the failed create.
+pub fn start_service_log(log_path: &std::path::Path) -> std::io::Result<fs::File> {
+    fs::File::create(log_path)?;
+    fs::OpenOptions::new().append(true).open(log_path)
+}
+
+/// Appends `line` to a service's log, so a note about the service sits in the
+/// file its engine writes to, in order with the engine's own output.
+///
+/// In order only with an engine that writes through an append-mode handle, as
+/// [`start_service_log`] opens one: the engine's offset would otherwise move
+/// independently of the note.
+///
+/// Best-effort: a log that cannot be written to is skipped, because the stop or
+/// the exit being noted must not change on its own bookkeeping. A log that does
+/// not exist is not created: every service that ever ran has one, so its absence
+/// means the service never started, and a note must not make a log for it. The
+/// line and its newline are handed to `write_all` as one buffer, which for a
+/// line this short on a local file is a single `write` on an append-mode handle;
+/// `write_all` itself does not promise that.
+pub fn append_to_service_log(log_path: &std::path::Path, line: &str) {
+    use std::io::Write as _;
+
+    if let Ok(mut log) = fs::OpenOptions::new().append(true).open(log_path) {
+        let _ = log.write_all(format!("{line}\n").as_bytes());
+    }
+}
 
 impl ManagedServiceRecord {
     /// Read and parse the record for `service_id` exactly as it is on disk.
@@ -702,6 +758,39 @@ impl ManagedServiceRecord {
         self.is_live() && self.port == port
     }
 
+    /// Appends one line to the service's own log saying that a stop of it was
+    /// asked for, and by which program.
+    ///
+    /// The request is otherwise written only to the manifest
+    /// (`stop_requested_unix_ms`), which a service log alone never shows. An
+    /// engine that is gone shortly after it reported ready is then ambiguous:
+    /// it may have crashed, been killed, or been stopped on purpose, and a
+    /// reader holding only the log tail cannot tell the last from the others.
+    /// With this line the stop is in the same file as the engine's own output,
+    /// in order with it where the engine writes through an append-mode handle
+    /// (see [`start_service_log`]).
+    ///
+    /// `requester` names the program asking (`rocm`, `rocmd`). Nothing else
+    /// about the caller is written: its command line can carry values that do
+    /// not belong in a log.
+    ///
+    /// Does nothing when no stop request is recorded on `self`, so the line
+    /// cannot claim a request the manifest does not carry. Written through
+    /// [`append_to_service_log`], so a log that is not there is not created.
+    pub fn note_stop_requested_in_log(&self, requester: &str) {
+        let Some(requested_at) = self.stop_requested_unix_ms else {
+            return;
+        };
+        append_to_service_log(
+            &self.log_path,
+            &format!(
+                "rocm: stop of service {} requested by {requester} (pid {}) at unix_ms={requested_at}",
+                self.service_id,
+                std::process::id()
+            ),
+        );
+    }
+
     fn with_storage_paths(&self) -> Self {
         let mut record = self.clone();
         record.manifest_path = normalize_runtime_path_for_storage(&record.manifest_path);
@@ -737,6 +826,120 @@ mod tests {
     use super::*;
     use crate::foreign_temp_probe::assert_write_spares_foreign_temp_files;
     use crate::test_support::{probe_test_record, retired_temp_path, temp_app_paths};
+
+    /// The record with a value in every optional field. Built with a full struct
+    /// literal on purpose: a field added to the record does not compile here until
+    /// someone decides how this test should set it.
+    fn with_every_optional_field_set(base: &ManagedServiceRecord) -> ManagedServiceRecord {
+        let some_text = || Some("set".to_owned());
+        ManagedServiceRecord {
+            service_id: base.service_id.clone(),
+            engine: base.engine.clone(),
+            model_ref: base.model_ref.clone(),
+            canonical_model_id: base.canonical_model_id.clone(),
+            served_model_id: some_text(),
+            backend_rocm_version: some_text(),
+            host: base.host.clone(),
+            port: base.port,
+            endpoint_url: base.endpoint_url.clone(),
+            mode: base.mode.clone(),
+            status: base.status.clone(),
+            supervisor_pid: base.supervisor_pid,
+            engine_pid: Some(2),
+            supervisor_start_ticks: Some(3),
+            engine_start_ticks: Some(4),
+            requires_api_key: base.requires_api_key,
+            runtime_id: some_text(),
+            env_id: some_text(),
+            device_policy: some_text(),
+            gpu_indices: base.gpu_indices.clone(),
+            engine_recipe_json: some_text(),
+            restart_count: base.restart_count,
+            last_restart_unix_ms: Some(5),
+            stop_requested_unix_ms: Some(6),
+            settled_stop_unix_ms: Some(7),
+            relaunch_started_unix_ms: Some(8),
+            inference_probe_attempted_at_unix_ms: Some(9),
+            startup_phase: some_text(),
+            inference_verified_at_unix_ms: Some(10),
+            anthropic_endpoint_url: some_text(),
+            anthropic_endpoint_mode: some_text(),
+            manifest_path: base.manifest_path.clone(),
+            log_path: base.log_path.clone(),
+            engine_state_path: base.engine_state_path.clone(),
+            created_at_unix_ms: base.created_at_unix_ms,
+        }
+    }
+
+    /// `rocm services list --json` prints the records as they serialize, and
+    /// `rocm services list --help` names the keys a record leaves out while it
+    /// has no value for them. Those names are [`SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN`],
+    /// so the list has to be exactly the keys a record with nothing known lacks
+    /// compared with one with everything known: a skip rule added or dropped on
+    /// the record changes the output and has to change the list with it. The
+    /// other optional keys are written as `null`, which the second half pins for
+    /// a sample of them.
+    #[test]
+    fn keys_omitted_when_unknown_are_exactly_the_ones_the_record_skips() {
+        use std::collections::BTreeSet;
+
+        let (root, paths) = temp_app_paths("omitted-when-unknown");
+        let unknown = ManagedServiceRecord::new(
+            &paths,
+            "svc-omitted",
+            "vllm",
+            "model",
+            "Org/model",
+            "127.0.0.1",
+            11434,
+            "managed",
+            1,
+            None,
+            None,
+            None,
+        );
+        let known = with_every_optional_field_set(&unknown);
+        let json = |record: &ManagedServiceRecord| serde_json::to_value(record).expect("serialize");
+        let keys = |value: &serde_json::Value| -> BTreeSet<String> {
+            value
+                .as_object()
+                .expect("a record is a JSON object")
+                .keys()
+                .cloned()
+                .collect()
+        };
+        let (unknown_json, known_json) = (json(&unknown), json(&known));
+        let (unknown_keys, known_keys) = (keys(&unknown_json), keys(&known_json));
+
+        let left_out: BTreeSet<String> = known_keys.difference(&unknown_keys).cloned().collect();
+        let named: BTreeSet<String> = SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN
+            .iter()
+            .map(|key| (*key).to_owned())
+            .collect();
+        assert_eq!(
+            left_out, named,
+            "the keys a record with nothing known leaves out, against the named list"
+        );
+        assert!(
+            unknown_keys.is_subset(&known_keys),
+            "no key may appear only while its value is unknown"
+        );
+
+        for key in [
+            "device_policy",
+            "engine_pid",
+            "env_id",
+            "runtime_id",
+            "startup_phase",
+        ] {
+            assert_eq!(
+                unknown_json.get(key),
+                Some(&serde_json::Value::Null),
+                "`{key}` is written as null while unknown, not left out"
+            );
+        }
+        let _ = fs::remove_dir_all(root);
+    }
 
     /// An unknown id reads as one plain sentence pointing at the listing
     /// command, with no OS error chained under it.
@@ -1540,5 +1743,138 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    /// A record whose service log folder exists, so a note can land in it.
+    fn record_with_log_folder(name: &str) -> (crate::test_scratch::TestRoot, ManagedServiceRecord) {
+        let (root, paths) = temp_app_paths(name);
+        let record = ManagedServiceRecord::new(
+            &paths,
+            "svc-note",
+            "vllm",
+            "model",
+            "Org/model",
+            "127.0.0.1",
+            11435,
+            "managed",
+            1,
+            None,
+            None,
+            None,
+        );
+        fs::create_dir_all(record.log_path.parent().expect("log path has a parent"))
+            .expect("create the log folder");
+        (root, record)
+    }
+
+    #[test]
+    fn a_requested_stop_is_noted_in_the_service_log_after_the_engines_own_output() {
+        let (_root, mut record) = record_with_log_folder("stop-note-appends");
+        fs::write(&record.log_path, "engine output\n").expect("write the engine's output");
+        record.stop_requested_unix_ms = Some(1_700_000_000_123);
+
+        record.note_stop_requested_in_log("rocm");
+
+        let log = fs::read_to_string(&record.log_path).expect("read the log");
+        let mut lines = log.lines();
+        assert_eq!(lines.next(), Some("engine output"), "{log}");
+        let note = lines.next().expect("the note is a line of its own");
+        assert_eq!(lines.next(), None, "one note, one line: {log}");
+        assert!(note.contains("service svc-note"), "{note}");
+        assert!(note.contains("requested by rocm"), "{note}");
+        assert!(
+            note.contains(&format!("pid {}", std::process::id())),
+            "{note}"
+        );
+        assert!(note.ends_with("unix_ms=1700000000123"), "{note}");
+    }
+
+    #[test]
+    fn a_stop_note_does_not_create_a_log_for_a_service_that_never_wrote_one() {
+        let (_root, mut record) = record_with_log_folder("stop-note-creates-nothing");
+        assert!(!record.log_path.exists(), "premise: no log yet");
+        record.stop_requested_unix_ms = Some(1);
+
+        record.note_stop_requested_in_log("rocmd");
+
+        assert!(
+            !record.log_path.exists(),
+            "a service with no log never started, and a note must not make one"
+        );
+    }
+
+    #[test]
+    fn no_stop_note_is_written_for_a_record_that_carries_no_stop_request() {
+        let (_root, record) = record_with_log_folder("stop-note-needs-a-request");
+        assert_eq!(record.stop_requested_unix_ms, None, "premise");
+        // A log that exists, so only the missing request can keep the note out:
+        // a note for a log that is not there is skipped whatever the record says.
+        fs::write(&record.log_path, "").expect("plant an empty log");
+
+        record.note_stop_requested_in_log("rocm");
+
+        assert_eq!(
+            fs::read_to_string(&record.log_path).expect("read the log"),
+            "",
+            "a note would claim a request the manifest does not carry"
+        );
+    }
+
+    /// The engine's child writes through its own handle while the note is appended
+    /// through another, as in a stop of a live server. Opened by
+    /// [`start_service_log`], the child's next write lands after the note; opened
+    /// without `O_APPEND` it lands on top of it.
+    #[test]
+    fn a_note_appended_beside_a_live_engine_handle_survives_its_next_write() {
+        use std::io::Write as _;
+
+        let (_root, mut record) = record_with_log_folder("stop-note-beside-live-writer");
+        record.stop_requested_unix_ms = Some(1);
+        let mut engine = start_service_log(&record.log_path).expect("start the log");
+        writeln!(engine, "engine: serving").expect("engine writes");
+
+        record.note_stop_requested_in_log("rocm");
+        writeln!(engine, "engine: shutting down").expect("engine writes again");
+
+        let log = fs::read_to_string(&record.log_path).expect("read the log");
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 3, "{log}");
+        assert_eq!(lines[0], "engine: serving", "{log}");
+        assert!(
+            lines[1].contains("stop of service svc-note requested by rocm"),
+            "{log}"
+        );
+        assert_eq!(lines[2], "engine: shutting down", "{log}");
+    }
+
+    #[test]
+    fn starting_a_service_log_empties_what_an_earlier_run_left() {
+        let (_root, record) = record_with_log_folder("start-log-empties");
+        fs::write(&record.log_path, "an earlier run\n").expect("plant an old log");
+
+        let _engine = start_service_log(&record.log_path).expect("start the log");
+
+        assert_eq!(fs::read_to_string(&record.log_path).expect("read"), "");
+    }
+
+    #[test]
+    fn a_stop_note_that_cannot_be_written_is_skipped() {
+        let (_root, mut record) = record_with_log_folder("stop-note-unwritable");
+        record.stop_requested_unix_ms = Some(1);
+        // A directory where the log should be: opening it for append fails.
+        fs::create_dir(&record.log_path).expect("plant a directory at the log path");
+        record.note_stop_requested_in_log("rocm");
+        assert!(record.log_path.is_dir(), "left as it was");
+
+        // The same call on a log that can be written does write, so the skip
+        // above is a failed attempt and not a call that does nothing.
+        fs::remove_dir(&record.log_path).expect("remove the planted directory");
+        fs::write(&record.log_path, "").expect("plant a log");
+        record.note_stop_requested_in_log("rocm");
+        let text = fs::read_to_string(&record.log_path).expect("read log");
+        assert!(
+            text.starts_with("rocm: stop of service ") && text.ends_with('\n'),
+            "{text:?}"
+        );
     }
 }

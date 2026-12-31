@@ -2,17 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Services manager overlay.
+//! Services manager overlay: stop/restart run through the approval gate and the
+//! job-bridge, never inline.
 //!
-//! It lists the managed inference services the daemon surfaces (model · port ·
-//! status · live `gen_tps`, or the last request's rate) and runs stop/restart
-//! **through the approval gate and the job-bridge** — never inline. The serve wizard and the engine manager
-//! follow the same pattern.
-//!
-//! Mutating actions invoke the CLI (`rocm services stop|restart <id> --yes`) as
-//! a background job; the approval *decision* is the user's, captured by the
-//! render+event seam, and the CLI owns the actual mutation — the read-only chat
-//! invariant is untouched.
+//! The approval *decision* is the user's, captured by the render+event seam, and the CLI
+//! (`rocm services stop|restart <id> --yes`, run as a background job) owns the actual
+//! mutation.
 
 use std::collections::HashMap;
 
@@ -31,10 +26,11 @@ use rocm_dash_core::state::{SideEffect, State, StateEvent};
 use crate::ui::approval::{
     ApprovalChoice, ApprovalRequest, ApprovalVerdict, approval_key, draw_approval,
 };
-use crate::ui::exec::{exe_label, quote_display_arg, resolve_exe};
+use crate::ui::exec::{exe_label, resolve_exe};
 use crate::ui::format;
 use crate::ui::job_console::{ConsoleOutcome, on_console_key};
 use crate::ui::panel::{self, BoxRole};
+use crate::ui::service_hints;
 use crate::ui::theme::Theme;
 use crate::ui::widgets::shortcut_key;
 
@@ -209,17 +205,12 @@ fn request_lifecycle(sm: &mut ServicesManagerState, rows: &[ServiceRow], action:
     let request = ApprovalRequest::new(
         format!("{} service “{}”", action.verb(), row.id),
         vec![
-            format!(
-                "{} services {} {} --yes",
-                exe_label(&cmd),
-                action.verb(),
-                quote_display_arg(&row.id)
-            ),
+            service_hints::service_action_preview(exe_label(&cmd), action.verb(), &row.id),
             format!("model: {}   port: {}", row.model, port_str(row.port)),
             String::new(),
             format!(
-                "This runs the CLI `services {}` for this managed service.",
-                action.verb()
+                "This runs the CLI `{}` for this managed service.",
+                service_hints::service_action_words(action.verb())
             ),
         ],
     );
@@ -244,12 +235,7 @@ fn spawn_lifecycle(
     let fx = jobs.apply(StateEvent::StartJob {
         id: id.clone(),
         cmd: pending.cmd,
-        args: vec![
-            "services".into(),
-            pending.action.verb().into(),
-            pending.service_id,
-            "--yes".into(),
-        ],
+        args: service_hints::service_action_args(pending.action.verb(), &pending.service_id),
     });
     sm.active_job = Some(id);
     fx
@@ -287,7 +273,8 @@ fn visible_list_window(selected: usize, len: usize, max_height: usize) -> std::o
 fn past_attempts_note(past_attempts: usize) -> Option<String> {
     (past_attempts > 0).then(|| {
         format!(
-            "{past_attempts} local server record(s) are no longer running - see `rocm services list --all`"
+            "{past_attempts} local server record(s) are no longer running - see `{}`",
+            service_hints::services_list_all_hint()
         )
     })
 }

@@ -12,6 +12,7 @@
 //! new log bytes on every poll to stop waiting, and `apps/rocm` names the cause
 //! in the failure it prints afterwards.
 
+use crate::human_format::truncate_chars;
 use crate::{terminal, vllm_oom};
 
 /// Lead-in of the sentence the engine's readiness wait fails with when it stops
@@ -116,11 +117,7 @@ fn names_a_specific_marker(lower: &str) -> bool {
 }
 
 fn bounded(row: &str) -> String {
-    let row = row.trim();
-    match row.char_indices().nth(MAX_FATAL_LINE_CHARS) {
-        Some((end, _)) => format!("{}...", &row[..end]),
-        None => row.to_owned(),
-    }
+    truncate_chars(row.trim(), MAX_FATAL_LINE_CHARS)
 }
 
 /// The line of [`vllm_fatal_startup_finding`], for a caller that does not care

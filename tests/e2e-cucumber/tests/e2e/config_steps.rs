@@ -70,12 +70,6 @@ async fn set_telemetry_off(world: &mut E2eWorld) {
     record(world, stdout, stderr, rc);
 }
 
-#[when("the user selects a permissions mode")]
-async fn set_permissions(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) = crate::run_rocm(world, &["config", "set-permissions", "ask"]);
-    record(world, stdout, stderr, rc);
-}
-
 #[when("the user configures an engine without saying what to change")]
 async fn set_engine_no_target(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(world, &["config", "set-engine", "vllm"]);
@@ -161,11 +155,6 @@ async fn confirm_telemetry(world: &mut E2eWorld) {
     assert_output_contains(world, "policy:");
 }
 
-#[then("the CLI confirms the permissions mode")]
-async fn confirm_permissions(world: &mut E2eWorld) {
-    assert_ok_contains(world, "permissions mode set to ask");
-}
-
 #[then("the CLI refuses and explains a target is required")]
 async fn refuse_engine_no_target(world: &mut E2eWorld) {
     assert_failed(world);
@@ -249,7 +238,7 @@ async fn confirm_key_save_failed(world: &mut E2eWorld) {
 
 #[then("the key value never appears in the output")]
 async fn confirm_key_not_echoed(world: &mut E2eWorld) {
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert!(
         !combined.contains(FAKE_PROVIDER_KEY),
         "the provider key leaked into the CLI output:\n{combined}"
@@ -441,7 +430,7 @@ async fn refuses_unreadable_settings(world: &mut E2eWorld) {
         assert!(
             stderr.contains(needle),
             "expected stderr to contain {needle:?}, got:\n{}",
-            combined_output(world)
+            world.stdout_and_stderr()
         );
     }
     // The file to rename is the exact one the CLI read — here under the
@@ -464,7 +453,7 @@ async fn settings_unchanged(world: &mut E2eWorld) {
     );
 }
 
-/// Where config-11 keeps the file its settings link points at: outside the
+/// Where config-10 keeps the file its settings link points at: outside the
 /// config directory, as a dotfiles checkout would be.
 fn linked_settings_target(world: &E2eWorld) -> std::path::PathBuf {
     sandbox(world).join("dotfiles").join("rocm-config.json")
@@ -634,20 +623,20 @@ async fn refuses_to_change_setting(world: &mut E2eWorld) {
     assert!(
         stderr.contains("Repair that file") && stderr.contains(&rename),
         "expected the refusal to say {rename:?}, got:\n{}",
-        combined_output(world)
+        world.stdout_and_stderr()
     );
     // The user already set the folder the first refusal suggested, so being
     // told to set it again would be wrong.
     assert!(
         !stderr.contains("then also need the environment variable ROCM_CLI_DATA_DIR"),
         "the refusal repeated the ROCM_CLI_DATA_DIR advice the user already followed:\n{}",
-        combined_output(world)
+        world.stdout_and_stderr()
     );
 }
 
 // ── Settings changed at the same time ─────────────────────────────
 
-/// One of `config-12`'s writers: the two `rocm` commands it alternates
+/// One of `config-11`'s writers: the two `rocm` commands it alternates
 /// between, each with what the settings file then records at `pointer`
 /// (`None`: nothing there).
 struct SettingsWriter {
@@ -660,7 +649,7 @@ struct SettingsWriter {
 /// settings: a setter, a `clear-*`, and `set-engine` with each of its flags.
 /// `enable-provider` is left out: it also reads the secret store, which this
 /// lane cannot rely on, and goes through the same locked update as the rest.
-const SETTINGS_WRITERS: [SettingsWriter; 7] = [
+const SETTINGS_WRITERS: [SettingsWriter; 6] = [
     SettingsWriter {
         name: "default engine",
         changes: [
@@ -679,17 +668,6 @@ const SETTINGS_WRITERS: [SettingsWriter; 7] = [
             (&["config", "set-telemetry", "off"], Some("off")),
         ],
         pointer: "/telemetry/mode",
-    },
-    SettingsWriter {
-        name: "permissions",
-        changes: [
-            (&["config", "set-permissions", "ask"], Some("ask")),
-            (
-                &["config", "set-permissions", "full-access"],
-                Some("full_access"),
-            ),
-        ],
-        pointer: "/permissions/mode",
     },
     SettingsWriter {
         name: "planner provider",
@@ -748,7 +726,7 @@ const SETTINGS_WRITERS: [SettingsWriter; 7] = [
 /// minute on a desktop.
 const SETTINGS_WRITER_ROUNDS: usize = 50;
 
-/// What `config-12`'s writers found.
+/// What `config-11`'s writers found.
 #[derive(Debug, Default)]
 pub struct ConcurrentSettingsFindings {
     /// Commands that exited non-zero, and settings-file reads that failed.
@@ -811,7 +789,7 @@ fn run_settings_writer(
     findings
 }
 
-#[when("seven commands change different settings over and over at the same time")]
+#[when("six commands change different settings over and over at the same time")]
 async fn change_settings_concurrently(world: &mut E2eWorld) {
     let env = world.isolate_env();
     let scenario = world.current_scenario.clone();
@@ -883,16 +861,8 @@ fn record(world: &mut E2eWorld, stdout: String, stderr: String, rc: i32) {
     world.cli_rc = Some(rc);
 }
 
-fn combined_output(world: &E2eWorld) -> String {
-    format!(
-        "{}\n{}",
-        world.cli_output.as_deref().unwrap_or(""),
-        world.cli_stderr.as_deref().unwrap_or("")
-    )
-}
-
 fn assert_output_contains(world: &E2eWorld, needle: &str) {
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert!(
         combined.contains(needle),
         "expected output to contain {needle:?}, got:\n{combined}"
@@ -906,7 +876,7 @@ fn assert_ok_contains(world: &E2eWorld, needle: &str) {
         rc,
         0,
         "expected success, got rc={rc}:\n{}",
-        combined_output(world)
+        world.stdout_and_stderr()
     );
     assert_output_contains(world, needle);
 }
@@ -917,6 +887,6 @@ fn assert_failed(world: &E2eWorld) {
     assert!(
         rc != 0,
         "expected the command to fail, but it exited 0:\n{}",
-        combined_output(world)
+        world.stdout_and_stderr()
     );
 }

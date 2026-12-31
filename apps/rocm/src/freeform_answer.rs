@@ -2,20 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Answers a freeform request can get without running a command:
-//! `render_freeform_read_only_answer` answers a plan whose single action needs
-//! no approval and is a read-only `examine`, `comfyui status` or `comfyui logs`,
-//! and `render_freeform_examine_answer` renders the plain-language ROCm status
-//! (or install location) that the `examine` case prints.
-//!
-//! Mechanically relocated from `main.rs` with no behavior change; see
-//! `docs/architecture.md`. `run_freeform` in `main.rs` is the only caller of
-//! `render_freeform_read_only_answer`, which is therefore `pub(crate)` and
-//! re-imported there; `render_freeform_examine_answer` has no caller outside
-//! this module and stays private. It uses `chat::any_substring` and, besides
-//! `chat.rs`, depends on `comfyui.rs`, `runtimes_cmd.rs` and `therock.rs`;
-//! none of those calls back into this module. No unit test in this crate
-//! calls either function directly.
+//! Answers a freeform request can get without running a command.
 
 use std::fmt::Write as _;
 
@@ -136,13 +123,108 @@ fn render_freeform_examine_answer(
         }
     }
 
-    if examine.legacy_rocm.status == "not_detected" && active.is_some() {
-        let _ = writeln!(
-            output,
-            "Note: ROCm CLI is using its managed TheRock runtime, not a global ROCm install."
-        );
+    let runtime_ready = active.map(|manifest| runtime_usability_status(manifest) == "ready");
+    if let Some(note) = managed_runtime_note(&examine.legacy_rocm, runtime_ready) {
+        let _ = writeln!(output, "{note}");
     }
     let _ = writeln!(output);
     let _ = writeln!(output, "Nothing was changed.");
     Ok(output)
+}
+
+/// The note that says why the managed runtime is in use rather than another ROCm
+/// on the host. `runtime_ready` is `None` with no active runtime (no note), and
+/// otherwise whether that runtime is ready. A distribution SDK is only named
+/// beside a ready runtime and when no install was found by path, which a path
+/// install already accounts for.
+fn managed_runtime_note(
+    legacy: &rocm_core::LegacyRocmSummary,
+    runtime_ready: Option<bool>,
+) -> Option<&'static str> {
+    runtime_ready?;
+    if !legacy.found_by_path() && legacy.distro_sdk.is_none() {
+        Some("Note: ROCm CLI is using its managed TheRock runtime, not a global ROCm install.")
+    } else if runtime_ready == Some(true) && legacy.distro_sdk.is_some() && !legacy.found_by_path()
+    {
+        Some(
+            "Note: ROCm CLI is using its managed TheRock runtime, not the distribution-packaged ROCm SDK on this host.",
+        )
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn legacy(
+        status: &str,
+        paths: &[&str],
+        distro_sdk: Option<rocm_core::DistroSdk>,
+    ) -> rocm_core::LegacyRocmSummary {
+        rocm_core::LegacyRocmSummary {
+            status: status.to_owned(),
+            paths: paths.iter().map(PathBuf::from).collect(),
+            detail: None,
+            version: None,
+            distro_sdk,
+        }
+    }
+
+    fn distro_sdk() -> Option<rocm_core::DistroSdk> {
+        Some(rocm_core::DistroSdk {
+            package_manager: "dpkg".to_owned(),
+            package: "librocm-core1".to_owned(),
+            version: Some("7.1.0".to_owned()),
+        })
+    }
+
+    const DISTRO_NOTE: &str = "not the distribution-packaged ROCm SDK";
+
+    #[test]
+    fn a_distribution_only_sdk_beside_a_ready_runtime_is_named() {
+        let note = managed_runtime_note(&legacy("detected_distro", &[], distro_sdk()), Some(true));
+        assert!(
+            note.is_some_and(|note| note.contains(DISTRO_NOTE)),
+            "{note:?}"
+        );
+    }
+
+    #[test]
+    fn a_distribution_sdk_beside_a_path_install_is_not_named() {
+        let note = managed_runtime_note(
+            &legacy("detected_unmanaged", &["/opt/rocm"], distro_sdk()),
+            Some(true),
+        );
+        assert_eq!(note, None);
+    }
+
+    #[test]
+    fn a_distribution_sdk_is_not_named_while_the_runtime_is_not_ready() {
+        let note = managed_runtime_note(&legacy("detected_distro", &[], distro_sdk()), Some(false));
+        assert_eq!(note, None);
+    }
+
+    #[test]
+    fn no_active_runtime_gets_no_note() {
+        assert_eq!(
+            managed_runtime_note(&legacy("detected_distro", &[], distro_sdk()), None),
+            None
+        );
+        assert_eq!(
+            managed_runtime_note(&legacy("not_detected", &[], None), None),
+            None
+        );
+    }
+
+    #[test]
+    fn no_sdk_at_all_keeps_the_global_install_note() {
+        let note = managed_runtime_note(&legacy("not_detected", &[], None), Some(true));
+        assert!(
+            note.is_some_and(|note| note.contains("not a global ROCm install")),
+            "{note:?}"
+        );
+    }
 }

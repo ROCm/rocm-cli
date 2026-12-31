@@ -2,16 +2,14 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Probing an installed runtime through its own interpreter: what `rocm_sdk`
-//! reports (`probe_rocm_sdk_runtime`), what its torch can open
-//! (`probe_runtime_devices`), and which torch is installed against which an
-//! engine pins (`probe_torch_alignment`), with the Python scripts each one runs
-//! and the torch-pin helpers (`split_local_version`, `requirement_pinned_version`,
-//! `install_pinned_package`) the engine install uses to put the SDK's torch back.
-//!
-//! Builds on `process` and `python`; nothing in those depends on this module.
+//! Probing an installed runtime through its own interpreter, plus the torch-pin
+//! helpers the engine install uses to put the SDK's torch back. Builds on
+//! `process` and `python`.
 
-use super::process::{capture_python_stdout_with_env, run_command_with_env};
+use super::process::{
+    PYTHON_METADATA_PROBE_TIMEOUT, RUNTIME_DEVICE_PROBE_TIMEOUT, capture_python_stdout_with_env,
+    run_command_with_env,
+};
 use super::python::split_runtime_path;
 use crate::runtime_registry::RocmSdkPythonProbe;
 use anyhow::{Context, Result};
@@ -41,6 +39,7 @@ pub(super) fn probe_rocm_sdk_runtime_for_target(
         ROCM_SDK_PROBE_SCRIPT,
         &env,
         "launch rocm_sdk probe",
+        PYTHON_METADATA_PROBE_TIMEOUT,
     )
     .with_context(|| {
         format!(
@@ -123,6 +122,7 @@ pub(crate) fn probe_runtime_devices(
         RUNTIME_DEVICE_PROBE_SCRIPT,
         &env,
         "launch runtime device probe",
+        RUNTIME_DEVICE_PROBE_TIMEOUT,
     )
     .with_context(|| {
         format!(
@@ -204,6 +204,7 @@ pub(crate) fn probe_torch_alignment(
         TORCH_ALIGNMENT_PROBE_SCRIPT,
         &env,
         "launch torch alignment probe",
+        PYTHON_METADATA_PROBE_TIMEOUT,
     )?;
     serde_json::from_str(text.trim()).context("failed to parse torch alignment probe output")
 }

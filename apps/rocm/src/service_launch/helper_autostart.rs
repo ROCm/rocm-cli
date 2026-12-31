@@ -86,7 +86,7 @@ fn ensure_background_helper_running_with(
         on_lock_busy();
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
-    if background_helper_already_running(paths)? {
+    if background_helper_already_running(paths) {
         return Ok(());
     }
 

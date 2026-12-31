@@ -9,7 +9,6 @@ use rocm_engine_protocol::{
     LaunchResponse, ResolveModelRequest, ResolveModelResponse, StopRequest, StopResponse,
 };
 use serde_json::json;
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
@@ -238,19 +237,95 @@ pub(crate) fn serve_http(mut request: ServeHttpRequest) -> Result<()> {
         return Err(e);
     }
 
+    let status =
+        wait_for_ready_server_to_end(&mut child, &request.state_path, request.log_path.as_deref())?;
+    if status.success() {
+        Ok(())
+    } else {
+        std::process::exit(status.code().unwrap_or(rocm_core::exit_code::INTERNAL));
+    }
+}
+
+/// Sends the server's output to the service log, starting the log over and
+/// through an append-mode handle (`rocm_core::start_service_log`).
+///
+/// The handle the server writes through has to append: the CLI and the daemon
+/// append a line to this log when they stop the service, while the server is
+/// still writing, and a handle with its own offset would write over that line.
+fn attach_service_log(command: &mut ProcessCommand, log_path: &Path) -> Result<()> {
+    let log = rocm_core::start_service_log(log_path)
+        .with_context(|| format!("failed to start {}", log_path.display()))?;
+    command.stdout(Stdio::from(
+        log.try_clone().context("failed to clone log handle")?,
+    ));
+    command.stderr(Stdio::from(log));
+    Ok(())
+}
+
+/// What `serve_http` does once the server has reported ready: wait for it to
+/// end, write how it ended to the service log ([`note_ready_server_exit`]), and
+/// record the terminal state, `stopped` for a clean exit and `failed` otherwise.
+fn wait_for_ready_server_to_end(
+    child: &mut std::process::Child,
+    state_path: &Path,
+    log_path: Option<&Path>,
+) -> Result<std::process::ExitStatus> {
+    let ready_at = Instant::now();
+    let server_pid = child.id();
     let status = child.wait().context("failed waiting for vLLM server")?;
+    note_ready_server_exit(log_path, server_pid, ready_at.elapsed(), status);
     crate::state::write_terminal_state(
-        &request.state_path,
+        state_path,
         if status.success() {
             "stopped"
         } else {
             "failed"
         },
     )?;
-    if status.success() {
-        Ok(())
-    } else {
-        std::process::exit(status.code().unwrap_or(1));
+    Ok(status)
+}
+
+/// The line the service log gets when the server this process spawned ends
+/// after it reported ready: its PID, how long after ready it ended, and how,
+/// as the platform words it (`signal: 9 (SIGKILL)`, `exit status: 1`).
+///
+/// The service state records only `stopped` or `failed`, and the log held only
+/// what vLLM itself printed before it went. A server killed from outside (the
+/// out-of-memory killer sends `SIGKILL`) prints nothing, so without this line
+/// it cannot be told from one that crashed or was stopped.
+fn ready_server_exit_note(
+    pid: u32,
+    after_ready: Duration,
+    status: std::process::ExitStatus,
+) -> String {
+    format!(
+        "rocm: vLLM server (pid {pid}) ended {}s after it reported ready: {status}",
+        after_ready.as_secs()
+    )
+}
+
+/// Appends [`ready_server_exit_note`] to the service log, when there is one.
+///
+/// Written through the log path, not to this process's stderr: the stderr
+/// attach is what `record_engine_serve_http_failure` in `apps/rocm`'s
+/// `engine_ipc.rs` calls "exactly what can be missing". There is a log path only
+/// for a launch that passes `--log-path`, as `rocm serve` and `rocm services
+/// restart` do; a server `rocmd` supervises has none, and writes no note. The
+/// note is also written by the process that supervises the server, so a
+/// supervisor that is itself killed writes nothing. Best-effort, through
+/// [`rocm_core::append_to_service_log`]: a log that cannot be written to must not
+/// change how the server's exit is recorded.
+fn note_ready_server_exit(
+    log_path: Option<&Path>,
+    pid: u32,
+    after_ready: Duration,
+    status: std::process::ExitStatus,
+) {
+    if let Some(log_path) = log_path {
+        rocm_core::append_to_service_log(
+            log_path,
+            &ready_server_exit_note(pid, after_ready, status),
+        );
     }
 }
 
@@ -345,12 +420,7 @@ the ROCm SDK's bundled numa uses renamed symbol versions and cannot satisfy it, 
         vllm_enforce_eager_enabled(),
     )?;
     if let Some(log_path) = log_path {
-        let log = fs::File::create(log_path)
-            .with_context(|| format!("failed to create {}", log_path.display()))?;
-        command.stdout(Stdio::from(
-            log.try_clone().context("failed to clone log handle")?,
-        ));
-        command.stderr(Stdio::from(log));
+        attach_service_log(&mut command, log_path)?;
     }
 
     command.spawn().map_err(|error| {
@@ -561,32 +631,22 @@ fn apply_therock_env_using(
     let Some(root) = runtime.sdk_root.as_ref() else {
         return Ok(());
     };
-    let bin = runtime.sdk_bin.as_ref();
     command
         .env("ROCM_SDK_ROOT", root)
         .env("ROCM_PATH", root)
         .env("ROCM_HOME", root)
         .env("HIP_PATH", root)
         .env("ROCM_CLI_THEROCK_RUNTIME_ID", &runtime.runtime_id);
-    if let Some(bin) = bin {
-        command.env("ROCM_CLI_THEROCK_SDK_BIN", bin).env(
-            "PATH",
-            prepend_path_entries(&runtime_bin_paths(runtime), std::env::var_os("PATH"))?,
-        );
-    } else if !runtime.sdk_bin_paths.is_empty() {
-        command.env(
-            "PATH",
-            prepend_path_entries(&runtime_bin_paths(runtime), std::env::var_os("PATH"))?,
-        );
+    if let Some(bin) = runtime.sdk_bin.as_ref() {
+        command.env("ROCM_CLI_THEROCK_SDK_BIN", bin);
     }
-    if !cfg!(windows) {
-        command.env(
-            "LD_LIBRARY_PATH",
-            prepend_path_entries(
-                &library_path_entries(runtime),
-                std::env::var_os("LD_LIBRARY_PATH"),
-            )?,
-        );
+    for (name, value) in rocm_core::runtime_search_path_vars(
+        &runtime_bin_paths(runtime),
+        &library_path_entries(runtime),
+        std::env::var_os("PATH"),
+        std::env::var_os("LD_LIBRARY_PATH"),
+    )? {
+        command.env(name, value);
     }
     Ok(())
 }
@@ -781,15 +841,13 @@ fn apply_vllm_rocm10_discover_env(
 ) -> Result<()> {
     let venv = vllm_venv_root(runtime)?;
     let site_packages = venv_site_packages_dir(&venv)?;
+    let amd_smi = site_packages
+        .join("_rocm_sdk_core")
+        .join("share")
+        .join("amd_smi");
     command.env(
         "PYTHONPATH",
-        prepend_path_entries(
-            &[site_packages
-                .join("_rocm_sdk_core")
-                .join("share")
-                .join("amd_smi")],
-            std::env::var_os("PYTHONPATH"),
-        )?,
+        rocm_core::prepend_runtime_path(&amd_smi, std::env::var_os("PYTHONPATH").as_deref())?,
     );
     command.env("FLASH_ATTENTION_TRITON_AMD_ENABLE", "TRUE");
     Ok(())
@@ -871,25 +929,6 @@ fn resolve_vllm_ready_timeout(override_value: Option<String>) -> Duration {
         .map_or(DEFAULT_VLLM_READY_TIMEOUT, Duration::from_secs)
 }
 
-pub(crate) fn prepend_path_entries(
-    entries: &[PathBuf],
-    current: Option<OsString>,
-) -> Result<OsString> {
-    let mut parts = Vec::new();
-    for entry in entries {
-        if !entry.as_os_str().is_empty() && !parts.iter().any(|part: &PathBuf| part == entry) {
-            parts.push(entry.clone());
-        }
-    }
-    if let Some(current) = current {
-        for entry in std::env::split_paths(&current) {
-            if !entry.as_os_str().is_empty() && !parts.iter().any(|part| part == &entry) {
-                parts.push(entry);
-            }
-        }
-    }
-    std::env::join_paths(parts).context("failed to compose runtime path")
-}
 /// Polls the vLLM endpoint until it reports the model is loaded, or times out.
 /// Uses a monotonic clock (`Instant`) so wall-clock adjustments cannot corrupt the
 /// timeout, and surfaces an early process exit immediately instead of waiting out
@@ -1328,9 +1367,9 @@ mod tests {
             .join("amd_smi");
         // The runtime's own value: its entry ahead of whatever PYTHONPATH this
         // process inherited.
-        let expected: Vec<PathBuf> = std::env::split_paths(&prepend_path_entries(
-            &[amd_smi],
-            std::env::var_os("PYTHONPATH"),
+        let expected: Vec<PathBuf> = std::env::split_paths(&rocm_core::prepend_runtime_path(
+            &amd_smi,
+            std::env::var_os("PYTHONPATH").as_deref(),
         )?)
         .collect();
         assert_eq!(
@@ -1962,6 +2001,8 @@ mod tests {
         let bin = env.join("bin");
         fs::create_dir_all(&bin)?;
         let sdk = env.join("sdk");
+        // A real SDK has its `lib`; the loader path leaves out a directory that is not there.
+        fs::create_dir_all(sdk.join("lib"))?;
         let compat_dir = env.join("rocm-cli-lib-compat");
         fs::create_dir_all(&compat_dir)?;
         let stale_shim = compat_dir.join("libnuma.so.1");
@@ -2004,7 +2045,7 @@ mod tests {
     }
     #[test]
     fn the_server_environment_points_at_the_managed_sdk_and_names_its_runtime() -> Result<()> {
-        // These variables are what the nightly `serve-88` scenario reads back from
+        // These variables are what the nightly `serve-90` scenario reads back from
         // the running server process (`vllm_server_env::check_managed_env`).
         let root = PathBuf::from("/managed/sdk/_rocm_sdk_core");
         let bin = root.join("bin");
@@ -2106,6 +2147,44 @@ mod tests {
             "ensure_therock_compat_shims's answer must reach LD_LIBRARY_PATH: \
              {ld_library_path:?} should contain {compat_dir:?}"
         );
+        Ok(())
+    }
+    /// The runtime's folders reach the server through the platform's own
+    /// variables, as `rocm_core::runtime_search_path_vars` decides for every
+    /// engine (its tests pin the rule for each platform on any host): `bin` on
+    /// `PATH` everywhere, the libraries on `LD_LIBRARY_PATH` on Linux and on
+    /// `PATH` on Windows.
+    #[test]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn the_server_environment_puts_the_runtimes_folders_where_the_platform_looks() -> Result<()> {
+        let env = tempfile::tempdir()?;
+        let sdk = env.path().join("sdk");
+        let bin = sdk.join("bin");
+        let lib = sdk.join("lib");
+        fs::create_dir_all(&bin)?;
+        fs::create_dir_all(&lib)?;
+        let runtime = VllmRuntime {
+            sdk_root: Some(sdk),
+            sdk_bin: Some(bin.clone()),
+            ..VllmRuntime::for_test()
+        };
+        let mut command = ProcessCommand::new("vllm");
+        apply_therock_env_read_only(&mut command, &runtime)?;
+        let entries = |name: &str| {
+            crate::endpoint_auth::env_of(&command, name)
+                .map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
+        };
+
+        let path = entries("PATH").expect("PATH is set");
+        assert_eq!(path.first(), Some(&bin), "{path:?}");
+        if cfg!(windows) {
+            assert!(path.contains(&lib), "{path:?} should hold {lib:?}");
+            assert_eq!(entries("LD_LIBRARY_PATH"), None);
+        } else {
+            assert!(!path.contains(&lib), "{path:?} should not hold {lib:?}");
+            let loader = entries("LD_LIBRARY_PATH").expect("LD_LIBRARY_PATH is set");
+            assert!(loader.contains(&lib), "{loader:?} should hold {lib:?}");
+        }
         Ok(())
     }
     #[test]
@@ -2377,6 +2456,198 @@ mod tests {
             .expect("try_wait")
             .expect("the teardown reaps the server");
         (status, worker_gone, elapsed)
+    }
+
+    /// The server's output reaches the log through [`attach_service_log`], and a
+    /// line appended meanwhile, as a stop does, is still there after the
+    /// server's next write: its handle appends rather than keeping its own
+    /// offset.
+    #[cfg(unix)]
+    #[test]
+    fn a_line_appended_beside_the_servers_log_handle_survives_its_next_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("svc.log");
+        let go = dir.path().join("go");
+        fs::write(&log, "an earlier run\n").expect("plant an old log");
+        let mut command = ProcessCommand::new("sh");
+        command
+            .args([
+                "-c",
+                r#"echo serving; while [ ! -e "$1" ]; do sleep 0.05; done; echo shutting down"#,
+                "sh",
+            ])
+            .arg(&go);
+        attach_service_log(&mut command, &log).expect("attach the log");
+        let mut child = command.spawn().expect("spawn sh");
+        // Wait until the server has written its first line.
+        let started = Instant::now();
+        while fs::read_to_string(&log).expect("read log").is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(10), "no output");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        rocm_core::append_to_service_log(&log, "rocm: a stop was requested");
+        fs::write(&go, "").expect("let the server go on");
+        child.wait().expect("wait");
+
+        assert_eq!(
+            fs::read_to_string(&log).expect("read log"),
+            "serving\nrocm: a stop was requested\nshutting down\n",
+            "the log starts over for the run, and the note survives"
+        );
+    }
+
+    /// `serve_http`'s part after readiness, with a real server that is killed
+    /// from outside: the log ends with how it ended and the state reads `failed`.
+    #[cfg(unix)]
+    #[test]
+    fn a_ready_server_killed_from_outside_is_noted_in_the_log_and_recorded_failed() {
+        use std::os::unix::process::ExitStatusExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (log, state) = (dir.path().join("svc.log"), dir.path().join("state.json"));
+        let mut command = ProcessCommand::new("sh");
+        command.args(["-c", "echo serving; kill -KILL $$"]);
+        attach_service_log(&mut command, &log).expect("attach the log");
+        let mut child = command.spawn().expect("spawn sh");
+
+        let status =
+            wait_for_ready_server_to_end(&mut child, &state, Some(&log)).expect("wait for it");
+
+        assert_eq!(status.signal(), Some(9), "{status}");
+        let text = fs::read_to_string(&log).expect("read log");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.first(), Some(&"serving"), "{text}");
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(
+            lines[1].starts_with("rocm: vLLM server (pid ")
+                && lines[1].ends_with("signal: 9 (SIGKILL)"),
+            "{text}"
+        );
+        let state = crate::state::read_service_state(&state).expect("state");
+        assert_eq!(state["status"], "failed");
+    }
+
+    /// A clean exit is recorded `stopped`, and a server without a log path still
+    /// has its end recorded: the note is bookkeeping and never the record.
+    #[cfg(unix)]
+    #[test]
+    fn a_ready_server_that_exits_cleanly_is_recorded_stopped_with_or_without_a_log() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state.json");
+        let mut child = ProcessCommand::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn sh");
+
+        let status = wait_for_ready_server_to_end(&mut child, &state, None).expect("wait");
+
+        assert!(status.success(), "{status}");
+        let recorded = crate::state::read_service_state(&state).expect("state");
+        assert_eq!(recorded["status"], "stopped");
+
+        let log = dir.path().join("svc.log");
+        let mut command = ProcessCommand::new("sh");
+        command.args(["-c", "echo serving; exit 0"]);
+        attach_service_log(&mut command, &log).expect("attach the log");
+        let mut child = command.spawn().expect("spawn sh");
+
+        let status = wait_for_ready_server_to_end(&mut child, &state, Some(&log)).expect("wait");
+
+        assert!(status.success(), "{status}");
+        let text = fs::read_to_string(&log).expect("read log");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.first(), Some(&"serving"), "{text}");
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(
+            lines[1].starts_with("rocm: vLLM server (pid ") && lines[1].ends_with("exit status: 0"),
+            "{text}"
+        );
+        let recorded = crate::state::read_service_state(&state).expect("state");
+        assert_eq!(recorded["status"], "stopped");
+    }
+
+    /// The exit status of a real process that runs `script` under `sh`.
+    #[cfg(unix)]
+    fn exit_status_of(script: &str) -> std::process::ExitStatus {
+        ProcessCommand::new("sh")
+            .args(["-c", script])
+            .status()
+            .expect("run sh")
+    }
+
+    /// A server killed from outside, as the out-of-memory killer does, is named
+    /// by its signal; one that exits on its own is named by its code. The two
+    /// are what the service log could not tell apart before.
+    #[cfg(unix)]
+    #[test]
+    fn the_exit_note_names_the_signal_of_a_killed_server_and_the_code_of_one_that_exited() {
+        let killed = ready_server_exit_note(
+            4242,
+            Duration::from_millis(12_900),
+            exit_status_of("kill -KILL $$"),
+        );
+        assert_eq!(
+            killed,
+            "rocm: vLLM server (pid 4242) ended 12s after it reported ready: signal: 9 (SIGKILL)"
+        );
+
+        let exited = ready_server_exit_note(7, Duration::ZERO, exit_status_of("exit 3"));
+        assert_eq!(
+            exited,
+            "rocm: vLLM server (pid 7) ended 0s after it reported ready: exit status: 3"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_exit_note_is_appended_after_what_the_server_printed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("svc.log");
+        fs::write(&log, "INFO Application startup complete.\n").expect("write log");
+
+        note_ready_server_exit(
+            Some(&log),
+            4242,
+            Duration::from_secs(5),
+            exit_status_of("kill -TERM $$"),
+        );
+
+        let text = fs::read_to_string(&log).expect("read log");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.first(), Some(&"INFO Application startup complete."));
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[1].ends_with("signal: 15 (SIGTERM)"), "{text}");
+    }
+
+    /// A service without a log, or whose log cannot be opened, ends the same way
+    /// it always did: the note is bookkeeping and never an error.
+    #[cfg(unix)]
+    #[test]
+    fn the_exit_note_is_skipped_without_a_writable_log() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        note_ready_server_exit(None, 1, Duration::ZERO, exit_status_of("exit 0"));
+        // A directory where the log should be: opening it for append fails.
+        note_ready_server_exit(
+            Some(dir.path()),
+            1,
+            Duration::ZERO,
+            exit_status_of("exit 0"),
+        );
+        assert!(
+            fs::read_dir(dir.path()).expect("read dir").next().is_none(),
+            "nothing was written"
+        );
+
+        // The same call on a log that can be written does write, so the skip
+        // above is a failed attempt and not a call that does nothing.
+        let log = dir.path().join("svc.log");
+        fs::write(&log, "").expect("plant a log");
+        note_ready_server_exit(Some(&log), 1, Duration::ZERO, exit_status_of("exit 0"));
+        let text = fs::read_to_string(&log).expect("read log");
+        assert!(
+            text.starts_with("rocm: vLLM server (pid 1) ended 0s") && text.ends_with('\n'),
+            "{text:?}"
+        );
     }
 
     /// The readiness-failure teardown with a real stop and a short grace: a

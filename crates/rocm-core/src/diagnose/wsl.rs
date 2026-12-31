@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The checks that apply on WSL2 only.
+//! The checks that apply on WSL only.
 
 use super::scoring::{KEYWORDS_WSL_LOADER, KEYWORDS_WSL_NO_DEVICE, finalize, keyword_score, zero};
 use super::{Diagnosis, Fix};

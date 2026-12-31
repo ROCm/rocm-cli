@@ -2,32 +2,13 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! `rocm diagnose` and `rocm fix`: the command handlers (`diagnose`, `fix`) and
-//! the report step behind `rocm diagnose --report` — `show_prepared_report`
-//! prints what a report would carry (built by `prepare_cli_report`, which names
-//! this build's leading version) and offers it through `perform_delivery`,
-//! which acts on a delivery decision with an injected `Opener`, and
-//! `established_entry` picks the catalog entry a report names.
+//! `rocm diagnose` and `rocm fix`: the command handlers, and the report step behind
+//! `rocm diagnose --report`.
 //!
-//! Relocated from `main.rs` with no behavior change; see
-//! `docs/architecture.md`. Since then `--model` has gained the GGUF estimate's
-//! flags, `--report` ignores a model question and says so on stderr, and
-//! `--python` points the examination at a project's own interpreter
-//! (`project_environment_interpreter`); an activated `VIRTUAL_ENV` only prints
-//! a hint to pass it.
-//! `diagnose` and `fix` are `pub(crate)`: `dispatch()` calls them through the
-//! re-import `use crate::diagnose_cmd::{diagnose, fix};`. The other functions
-//! have no caller outside this module and stay private. `diagnose` gets its `--model` verdict from
-//! `model_fit.rs`'s `assess_model_on_this_host`, and `fix` reports a failing
-//! exit code to `main()` through `FixExitCode`, which stays in `main.rs` with
-//! the rest of the exit-code plumbing and is reached as `crate::FixExitCode`.
-//!
-//! The report and delivery regression tests live in this module's own `mod
-//! tests`. The `exit_code_for_*` tests and
-//! `dispatch_carries_fixs_exit_code_through_to_exit_code_for`, whose subject is
-//! that exit-code plumbing, stay in `main.rs`, as does
-//! `the_dashboard_approval_and_the_cli_give_the_same_sender_notice`, which
-//! compares two constants and calls nothing from this module.
+//! `diagnose` gets its `--model` verdict from `model_fit.rs`'s
+//! `assess_model_on_this_host`. `fix` reports a failing exit code to `main()`
+//! through `FixExitCode`, which stays in `main.rs` with the rest of the exit-code
+//! plumbing.
 
 use anyhow::{Result, bail};
 use rocm_core::browser::Opener;
@@ -37,7 +18,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::FixExitCode;
-use crate::cli_report::{JsonOrText, print_json_or_text};
+use crate::cli_report::{JsonOrText, print_json, print_json_or_text, write_json};
 use crate::diagnose_model;
 use crate::model_fit::assess_model_on_this_host;
 
@@ -192,7 +173,7 @@ pub(crate) fn diagnose(
         ));
     }
     if report_requested {
-        return show_prepared_report(&examination, &report, json, send);
+        return show_prepared_report(&mut std::io::stdout(), &examination, &report, json, send);
     }
     print_json_or_text(
         json,
@@ -547,7 +528,10 @@ fn shared_report(
 }
 
 /// Print the report this machine would contribute, and send nothing.
+///
+/// Writes to `out` so a test can read the bytes; the command passes stdout.
 fn show_prepared_report(
+    out: &mut impl std::io::Write,
     examination: &rocm_core::Examination,
     report: &rocm_core::DiagnoseReport,
     json: bool,
@@ -561,12 +545,12 @@ fn show_prepared_report(
     match shared_report(examination, report) {
         Ok(prepared) => {
             if json {
-                println!("{}", serde_json::to_string_pretty(&prepared)?);
+                write_json(out, &prepared)?;
             } else {
-                println!("This is the whole of what a report would carry:");
-                println!();
-                println!("{}", serde_json::to_string_pretty(&prepared)?);
-                println!();
+                writeln!(out, "This is the whole of what a report would carry:")?;
+                writeln!(out)?;
+                write_json(out, &prepared)?;
+                writeln!(out)?;
                 // The content is printed above before this decides anything,
                 // so a report is always read before its form is offered. That
                 // ordering is the promise `--send` makes, and `--send`
@@ -574,10 +558,11 @@ fn show_prepared_report(
                 let delivery = rocm_core::report_delivery::deliver(&prepared, send, &|key| {
                     std::env::var(key).ok()
                 });
-                println!(
+                writeln!(
+                    out,
                     "{}",
                     perform_delivery(&delivery, &rocm_core::browser::SystemOpener)
-                );
+                )?;
             }
             Ok(())
         }
@@ -605,15 +590,9 @@ fn show_prepared_report(
                 }
             };
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&rocm_core::refusal_envelope(
-                        refusal,
-                        explanation
-                    ))?
-                );
+                write_json(out, &rocm_core::refusal_envelope(refusal, explanation))?;
             } else {
-                println!("{explanation}");
+                writeln!(out, "{explanation}")?;
             }
             Ok(())
         }
@@ -629,7 +608,7 @@ pub(crate) fn fix(
 ) -> Result<()> {
     let Some(fix_id) = fix_id else {
         if json {
-            print!("{}", rocm_core::catalog_manifest_json()?);
+            print_json(&rocm_core::catalog_manifest())?;
         } else {
             print!("{}", rocm_core::list_fix_recipes());
         }
@@ -749,6 +728,110 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn released_gpu_examination() -> rocm_core::Examination {
+        rocm_core::Examination {
+            os_family: "linux".to_owned(),
+            distro_id: "ubuntu".to_owned(),
+            distro_version: "22.04".to_owned(),
+            has_amd_gpu: true,
+            gpus: vec![rocm_core::examine::Gpu {
+                name: "test".to_owned(),
+                gfx_target: "gfx1100".to_owned(),
+                pci_id: String::new(),
+                is_apu: Some(false),
+                is_amd: true,
+            }],
+            ..rocm_core::Examination::default()
+        }
+    }
+
+    /// What `rocm diagnose --report` writes to stdout.
+    fn shown_report(examination: &rocm_core::Examination, json: bool) -> String {
+        let report = rocm_core::run_diagnose_with_engine(examination, "", None);
+        let mut out = Vec::new();
+        show_prepared_report(&mut out, examination, &report, json, false)
+            .expect("writing to a Vec succeeds");
+        String::from_utf8(out).expect("the report is UTF-8")
+    }
+
+    /// `rocm diagnose --report --json` prints the prepared report as pretty
+    /// JSON in the report's field order, ends it with one newline, and prints
+    /// nothing else. The expected bytes are what the command printed before it
+    /// went through the shared printer: `println!` of `to_string_pretty`.
+    #[test]
+    fn report_json_is_the_prepared_report_pretty_printed_and_nothing_else() {
+        let examination = released_gpu_examination();
+        let report = rocm_core::run_diagnose_with_engine(&examination, "", None);
+        let prepared = shared_report(&examination, &report).expect("a released GPU is reported");
+        let expected = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&prepared).expect("a report serializes")
+        );
+
+        let shown = shown_report(&examination, true);
+        assert_eq!(shown, expected);
+        assert!(
+            shown.starts_with("{\n  \"") && shown.ends_with("\n}\n") && !shown.ends_with("\n\n"),
+            "not an indented document ending in one newline:\n{shown}"
+        );
+    }
+
+    /// The text form carries the same pretty document between its heading and
+    /// the delivery notice, one blank line each side.
+    #[test]
+    fn report_text_wraps_the_pretty_report_between_its_heading_and_the_delivery() {
+        let examination = released_gpu_examination();
+        let report = rocm_core::run_diagnose_with_engine(&examination, "", None);
+        let prepared = shared_report(&examination, &report).expect("a released GPU is reported");
+        let delivery = rocm_core::report_delivery::deliver(&prepared, false, &|_| None);
+        let expected = format!(
+            "This is the whole of what a report would carry:\n\n{}\n\n{}\n",
+            serde_json::to_string_pretty(&prepared).expect("a report serializes"),
+            perform_delivery(&delivery, &RecordingOpener::working()),
+        );
+
+        assert_eq!(shown_report(&examination, false), expected);
+    }
+
+    /// A refusal is printed in the same layout: pretty JSON, one trailing
+    /// newline, keys in alphabetical order (the envelope is a `serde_json::Value`,
+    /// whose object keys sort, not the order `refusal_envelope` writes them in);
+    /// the text form is the explanation alone on its line.
+    #[test]
+    fn a_refusal_prints_as_pretty_json_or_as_its_explanation() {
+        // No AMD GPU read: the refusal that needs no hardware to reproduce.
+        let examination = rocm_core::Examination {
+            os_family: "linux".to_owned(),
+            ..rocm_core::Examination::default()
+        };
+        let report = rocm_core::run_diagnose_with_engine(&examination, "", None);
+        let refusal =
+            shared_report(&examination, &report).expect_err("no GPU is read, so no report");
+        assert_eq!(refusal, rocm_core::ReportRefusal::ArchitectureUnreadable);
+
+        let json = shown_report(&examination, true);
+        let lines: Vec<&str> = json.lines().collect();
+        assert!(
+            json.ends_with("}\n")
+                && !json.ends_with("\n\n")
+                && lines.len() == 6
+                && lines[0] == "{"
+                && lines[1].starts_with("  \"architecture_matrix\": \"")
+                && lines[2].starts_with("  \"explanation\": \"")
+                && lines[3] == "  \"refused\": \"architecture-unreadable\","
+                && lines[4].starts_with("  \"schema\": ")
+                && lines[5] == "}",
+            "not the refusal envelope as pretty JSON:\n{json}"
+        );
+        let text = shown_report(&examination, false);
+        assert!(
+            text.starts_with("No AMD GPU architecture could be read here")
+                && text.ends_with("No report was prepared.\n")
+                && text.lines().count() == 1,
+            "not the explanation alone on one line:\n{text}"
+        );
     }
 
     /// An opener that records rather than opens, and can be told to fail.

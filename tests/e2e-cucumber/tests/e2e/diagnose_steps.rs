@@ -2,6 +2,14 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Steps for `diagnose.feature`: `rocm diagnose` matches (a pasted symptom, `--model`,
+//! `--distro`) and `rocm fix` listings, previews, printed verify commands and failing fixes.
+//!
+//! Most steps run the CLI piped. The one that must reach the `[y/N]` prompt of
+//! `rocm fix` runs under a pseudo-terminal, since piped stdin is never a terminal.
+//! Hardware and distro scenarios plant a simulated host under `host-root` in the
+//! isolated directory and point the CLI at it with `ROCM_CLI_TEST_HOST_ROOT`.
+
 use cucumber::{given, then, when};
 
 use crate::E2eWorld;
@@ -184,6 +192,11 @@ const CATALOG_FIX_IDS: &[&str] = &[
     "fix-24-vllm-gpu-memory-fault",
     "fix-25-apu-unified-memory",
     "fix-26-mixed-vendor-gpus",
+    // No checker produces this one: the Lemonade engine's backend test run
+    // raises it, with the binary and the exit code in hand. `rocm fix` still
+    // has to resolve it, because the engine prints `apply with: rocm fix
+    // fix-27-llamacpp-backend-crash` for it (ROCMAI-545).
+    "fix-27-llamacpp-backend-crash",
 ];
 
 /// The fixes the CLI carries out itself **on the host running the suite**.
@@ -1184,6 +1197,28 @@ async fn user_applies_fix_without_agreeing(world: &mut E2eWorld) {
     world.cli_rc = Some(rc);
 }
 
+// Not compiled off Unix: the scenario is `@requires-os:linux`, so the lane that
+// runs it has this step. The harness pseudo-terminal helper is Unix-only.
+#[cfg(unix)]
+#[when(
+    "the user asks the CLI to apply it from a terminal with its output piped, without agreeing to the change"
+)]
+async fn user_applies_fix_from_terminal_with_piped_output(world: &mut E2eWorld) {
+    let fix_id = world.model_name.clone().expect("no fix id set");
+    let home = fix_home(world).display().to_string();
+    // Same command as `user_applies_fix_without_agreeing`, but its stdin is a
+    // terminal: the only thing that differs from diagnose-08 is the one the
+    // refusal used to ignore.
+    let (stdout, stderr, rc) = crate::run_rocm_with_terminal_stdin(
+        world,
+        &["fix", &fix_id, "--device-index", "1"],
+        &[("HOME", home.as_str()), ("SHELL", "/bin/bash")],
+    );
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
 #[when("the user asks the CLI to apply the approved fix")]
 async fn user_applies_approved_fix(world: &mut E2eWorld) {
     let fix_id = world.model_name.clone().expect("no fix id set");
@@ -1215,9 +1250,10 @@ async fn user_previews_fix_for_second_gpu(world: &mut E2eWorld) {
 async fn user_declines_fix_interactively(world: &mut E2eWorld) {
     let fix_id = world.model_name.clone().expect("no fix id set");
     let home = fix_home(world).display().to_string();
-    // `run_rocm`'s piped stdin can never reach `confirm()`'s interactive
-    // branch: `is_terminal()` is always false there. A real pseudo-terminal is
-    // the only way to reach it, so this step (unlike every other one in this
+    // `run_rocm`'s piped streams can never reach `confirm()`'s interactive
+    // branch: `interactive_terminal()` needs stdin and stdout both to be a
+    // terminal and neither is there. A real pseudo-terminal is the only way to
+    // reach it, so this step (unlike every other one in this
     // file) drives the CLI through `TuiSession` instead of `run_rocm`.
     //
     // `TuiSession`'s own isolation (`pty_env`) sets HOME to a PTY-only sandbox
@@ -1493,7 +1529,7 @@ async fn assert_unknown_engine_refused(world: &mut E2eWorld) {
     // clap's usage-error exit code.
     assert_eq!(
         world.cli_rc,
-        Some(2),
+        Some(rocm_core::exit_code::USAGE),
         "an unknown engine is a usage error:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(
@@ -2176,7 +2212,7 @@ async fn assert_inapplicable_fix_declined(world: &mut E2eWorld) {
     // reports a broken machine when the truth is "wrong operating system".
     assert_eq!(
         world.cli_rc,
-        Some(3),
+        Some(rocm_core::exit_code::NOT_APPLICABLE),
         "a fix that does not apply here should exit 3, distinct from 2/4/5"
     );
     let stderr = world.cli_stderr.as_deref().unwrap_or("");
@@ -2396,7 +2432,7 @@ async fn assert_unknown_fix_refused(world: &mut E2eWorld) {
     // Unknown fix-id is a usage error, not a query: it must exit non-zero (2).
     assert_eq!(
         world.cli_rc,
-        Some(2),
+        Some(rocm_core::exit_code::UNKNOWN_ID),
         "unknown fix-id should exit 2 (unknown id)"
     );
     let stderr = world.cli_stderr.as_deref().unwrap_or("");
@@ -2412,7 +2448,7 @@ async fn assert_position_argument_corrected(world: &mut E2eWorld) {
     // refusal, not a new outcome a script could come to depend on.
     assert_eq!(
         world.cli_rc,
-        Some(2),
+        Some(rocm_core::exit_code::UNKNOWN_ID),
         "a position argument should exit 2 like any unknown id"
     );
     let stderr = world.cli_stderr.as_deref().unwrap_or("");
@@ -2449,7 +2485,7 @@ async fn assert_refuses_without_agreement(world: &mut E2eWorld) {
     // not agree" apart from "no such fix".
     assert_eq!(
         world.cli_rc,
-        Some(5),
+        Some(rocm_core::exit_code::DECLINED),
         "declining to apply is its own outcome, not an error:\n{stderr}"
     );
 }
@@ -2460,7 +2496,7 @@ async fn assert_interactive_decline_reported(world: &mut E2eWorld) {
     // its own outcome, not an error.
     assert_eq!(
         world.cli_rc,
-        Some(5),
+        Some(rocm_core::exit_code::DECLINED),
         "declining an interactive prompt is its own outcome, not an error"
     );
     let screen = world.cli_output.as_deref().unwrap_or("");
@@ -2468,6 +2504,16 @@ async fn assert_interactive_decline_reported(world: &mut E2eWorld) {
         screen.contains("Not confirmed; refusing to apply."),
         "the terminal must show the same decline message the non-interactive \
          path reports, on screen:\n{screen}"
+    );
+}
+
+#[then("the CLI did not ask for confirmation")]
+async fn assert_no_confirmation_was_asked(world: &mut E2eWorld) {
+    // The question is written to stdout, which in a piped run is what is captured.
+    let stdout = world.cli_output.as_deref().unwrap_or("");
+    assert!(
+        !stdout.contains("[y/N]"),
+        "a run whose output is piped must not print a question nobody can see:\n{stdout}"
     );
 }
 
@@ -2498,7 +2544,7 @@ async fn assert_command_failure_reported_on_stderr(world: &mut E2eWorld) {
     // (does not apply here) and 5 (user declined).
     assert_eq!(
         world.cli_rc,
-        Some(4),
+        Some(rocm_core::exit_code::FAILED),
         "a fix whose helper command fails should exit 4"
     );
     let stderr = world.cli_stderr.as_deref().unwrap_or("");
@@ -2528,7 +2574,7 @@ async fn assert_command_timeout_reported_on_stderr(world: &mut E2eWorld) {
     let stderr = world.cli_stderr.as_deref().unwrap_or("");
     assert_eq!(
         world.cli_rc,
-        Some(4),
+        Some(rocm_core::exit_code::FAILED),
         "a helper stopped at the deadline is a failed attempt, exit 4:\n{stdout}\n{stderr}"
     );
     // Not run as root (see `plant_render_group_helpers`), so the command is
@@ -2721,7 +2767,7 @@ fn assert_read_failure_stops_the_fix(world: &E2eWorld, var: &str, after: &[&str]
     let stderr = world.cli_stderr.as_deref().unwrap_or("");
     assert_eq!(
         world.cli_rc,
-        Some(4),
+        Some(rocm_core::exit_code::FAILED),
         "a read that did not complete must stop the fix with exit 4:\n{stdout}\n{stderr}"
     );
     // How PowerShell failed to start is the host's to say (not found, or a
@@ -3621,7 +3667,7 @@ async fn assert_send_without_report_refused(world: &mut E2eWorld) {
     let out = world.cli_output.clone().expect("no CLI output");
     assert_eq!(
         world.cli_rc,
-        Some(2),
+        Some(rocm_core::exit_code::USAGE),
         "asking for a way to send a report without asking to see it first is an argument \
          mistake, caught before anything is examined, so it exits the way any other bad \
          argument combination does:\n{out}"
@@ -4321,10 +4367,10 @@ async fn user_diagnoses_simulated_machine_json(world: &mut E2eWorld) {
     // Each run consumes the scenario's environment, and both have to see the
     // simulated machine: the inspection is what the Then step checks the
     // premise against.
-    let env = world.command_env.clone();
+    let env = world.save_scenario_env();
     let (stdout, stderr, rc) =
         crate::run_rocm_with_scenario_env(world, &["diagnose", "--json", "--top", "20"]);
-    world.command_env = env;
+    world.restore_scenario_env(env);
     let (examined, _, _) = crate::run_rocm_with_scenario_env(world, &["examine", "--json"]);
     world.cli_output = Some(stdout);
     world.cli_outputs = Some(vec![examined]);
@@ -4336,9 +4382,9 @@ async fn user_diagnoses_simulated_machine_json(world: &mut E2eWorld) {
 async fn user_compares_diagnosis_with_fix_preview(world: &mut E2eWorld) {
     // Each run consumes the scenario's environment; both are about the
     // simulated machine.
-    let env = world.command_env.clone();
+    let env = world.save_scenario_env();
     let (diagnosis, _, _) = crate::run_rocm_with_scenario_env(world, &["diagnose", "--top", "20"]);
-    world.command_env = env;
+    world.restore_scenario_env(env);
     let (preview, stderr, rc) =
         crate::run_rocm_with_scenario_env(world, &["fix", COMMAND_FAILURE_FIX_ID, "--dry-run"]);
     world.cli_outputs = Some(vec![diagnosis, preview]);
@@ -4619,7 +4665,7 @@ async fn rocm_install_in_a_non_ascii_folder(world: &mut E2eWorld) {
 
 #[when("the user diagnoses that machine with a rocminfo not found symptom, as text and as JSON")]
 async fn user_diagnoses_rocminfo_not_found_text_and_json(world: &mut E2eWorld) {
-    let env = world.command_env.clone();
+    let env = world.save_scenario_env();
     let args = [
         "diagnose",
         "--symptom",
@@ -4632,7 +4678,7 @@ async fn user_diagnoses_rocminfo_not_found_text_and_json(world: &mut E2eWorld) {
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
     // The same command with `--json`, as the report's note says to run.
-    world.command_env = env;
+    world.restore_scenario_env(env);
     let mut json_args = args.to_vec();
     json_args.push("--json");
     let (json, json_stderr, json_rc) = crate::run_rocm_with_scenario_env(world, &json_args);
@@ -5416,13 +5462,13 @@ const HUB_MODEL_REF: &str = "e2e-owner/e2e-repo:Q4_K_M";
 
 async fn run_hub_model_question(world: &mut E2eWorld, report: bool) {
     // The environment the Given recorded is consumed by one run; keep it for the next.
-    let env = world.command_env.clone();
+    let env = world.save_scenario_env();
     let mut args = vec!["diagnose", "--model", HUB_MODEL_REF, "--json"];
     if report {
         args.insert(1, "--report");
     }
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &args);
-    world.command_env = env;
+    world.restore_scenario_env(env);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -6766,9 +6812,9 @@ fn run_diagnose(world: &mut E2eWorld, paste: Option<&str>, json: bool) {
     // The planted host holds for the whole scenario, and diagnose-64 asks
     // twice, but running a command consumes the scenario environment. Put it
     // back so the second run examines the same host as the first.
-    let host_env = world.command_env.clone();
+    let host_env = world.save_scenario_env();
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &args);
-    world.command_env = host_env;
+    world.restore_scenario_env(host_env);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -7029,9 +7075,10 @@ const GFX1100_TARGET_VERSION: u32 = 110_000;
 /// A 4.5 GiB BIOS carve-out, in bytes: what every adapter query reports as an
 /// APU's memory, and what a fit check must NOT be reached against.
 ///
-/// Deliberately **not** a whole number of GiB. `format_gib` renders a whole
-/// figure with no decimal at all (`format_gib_renders_a_whole_number_with_no_decimal`
-/// pins `format_gib(8.0) == "8 GiB"`), so a 4 GiB carve-out reaches the report
+/// Deliberately **not** a whole number of GiB. `rocm_core::human_format::format_gib`
+/// renders a whole figure with no decimal at all (its test
+/// `a_whole_number_of_gib_drops_its_decimal_only_where_asked` pins
+/// `format_gib(8.0, ..) == "8 GiB"`), so a 4 GiB carve-out reaches the report
 /// as the bare string `"4 GiB"` -- which any recipe minimum of 4 GiB produces
 /// too. An assertion that the carve-out is absent could then not tell the two
 /// apart. `"4.5 GiB"` can only have come from this fixture. See
@@ -7165,22 +7212,15 @@ fn gib(bytes: u64) -> f64 {
 
 /// A planted byte count exactly as an evidence line would spell it.
 ///
-/// Mirrors both branches of `rocm_core::model_readiness::format_gib`, which is
-/// `pub(crate)` and so cannot be called from the E2E binary -- including the
-/// one that renders a whole number with no decimal at all
-/// (`format_gib_renders_a_whole_number_with_no_decimal` pins
-/// `format_gib(8.0) == "8 GiB"`). Deriving the string from the fixture is the
-/// point: the guard in [`assert_unreadable_shared_pool_claims_no_figure`] used
-/// to carry a hand-typed `"offers 4.0 GiB"`, a form `format_gib` never produces
-/// for a whole-GiB figure, so it matched nothing and could not fail however
-/// wrong the report got.
+/// The report floors a measured figure and leaves the decimal off a whole
+/// number, which is `rocm_core::human_format::format_gib` with
+/// `GibRounding::Floor`. Deriving the string from the fixture is the point: the
+/// guard in [`assert_unreadable_shared_pool_claims_no_figure`] used to carry a
+/// hand-typed `"offers 4.0 GiB"`, a form `format_gib` never produces for a
+/// whole-GiB figure, so it matched nothing and could not fail however wrong the
+/// report got.
 fn as_rendered(bytes: u64) -> String {
-    let value = gib(bytes);
-    if value.fract().abs() < f64::EPSILON {
-        format!("{value:.0} GiB")
-    } else {
-        format!("{:.1} GiB", (value * 10.0).floor() / 10.0)
-    }
+    rocm_core::human_format::format_gib(gib(bytes), rocm_core::human_format::GibRounding::Floor)
 }
 
 /// The carve-out as the report would spell it.
@@ -7693,9 +7733,9 @@ fn ask_again_on_the_same_planted_machine(
     world: &mut E2eWorld,
     args: &[&str],
 ) -> (String, String, i32) {
-    let planted = world.command_env.clone();
+    let planted = world.save_scenario_env();
     let result = crate::run_rocm_with_scenario_env(world, args);
-    world.command_env = planted;
+    world.restore_scenario_env(planted);
     result
 }
 
@@ -9423,7 +9463,7 @@ async fn user_names_python_env_with(world: &mut E2eWorld, other: String) {
 async fn assert_python_env_refused_with(world: &mut E2eWorld, other: String) {
     let stderr = world.cli_stderr.as_ref().expect("no diagnose stderr");
     // clap's usage-error exit code, not a refusal from reading the path.
-    assert_eq!(world.cli_rc, Some(2), "{stderr}");
+    assert_eq!(world.cli_rc, Some(rocm_core::exit_code::USAGE), "{stderr}");
     assert!(
         stderr.contains("cannot be used with")
             && stderr.contains("--python")
@@ -9557,4 +9597,166 @@ fn assert_wheel_cause_names(world: &E2eWorld, evidence: &str) {
     );
     // Established on the examination alone: no symptom was given.
     assert!(!block[0].contains("WEAK"), "{text}");
+}
+
+// ── A ROCm Core SDK installed from the distribution's packages ─────
+
+#[then("the report says a ROCm release is installed without naming it, rather than none")]
+async fn assert_report_says_sdk_present_but_unknown(world: &mut E2eWorld) {
+    let out = world.cli_output.clone().expect("no CLI output");
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    assert_eq!(world.cli_rc, Some(0), "{out}\n{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|err| {
+        panic!("the planted GPU did not produce a JSON report ({err}):\n{out}\n{stderr}")
+    });
+    assert_eq!(
+        report["rocm"].as_str(),
+        Some("unknown"),
+        "an installed SDK of unreadable version is `unknown`, not `none`:\n{report:#}"
+    );
+}
+
+#[then("the report names the distribution's ROCm release and does not say none")]
+async fn assert_report_names_the_distribution_sdk_release(world: &mut E2eWorld) {
+    let out = world.cli_output.clone().expect("no CLI output");
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    assert_eq!(world.cli_rc, Some(0), "{out}\n{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|err| {
+        panic!("the planted GPU did not produce a JSON report ({err}):\n{out}\n{stderr}")
+    });
+    let version = world
+        .in_box_sdk_version
+        .as_deref()
+        .expect("no distribution SDK was planted");
+    // The report carries the release as major.minor.
+    let release = version.split('.').take(2).collect::<Vec<_>>().join(".");
+    assert_eq!(
+        report["rocm"].as_str(),
+        Some(release.as_str()),
+        "the report must name the installed SDK's release, not `none`:\n{report:#}"
+    );
+}
+
+// ── `--distro` with a `rocminfo` that never finishes ───────────────
+
+/// The name the planted distribution is listed under and asked for by.
+const PLANTED_DISTRO: &str = "Ubuntu";
+
+/// `"Ubuntu\r\n"` in UTF-16LE, as `wsl.exe -l -q` prints it, as octal escapes for
+/// `printf`.
+const PLANTED_DISTRO_LISTING: &str =
+    r"\125\000\142\000\165\000\156\000\164\000\165\000\015\000\012\000";
+
+#[given("a WSL distribution below the supported release whose rocminfo never finishes")]
+async fn wsl_distribution_below_the_floor_whose_rocminfo_never_finishes(world: &mut E2eWorld) {
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .to_owned();
+    // The distribution's filesystem, as far as the probe script reads it: the
+    // WSL plumbing present, and a release below the floor, which the script reads
+    // after it has run `rocminfo`.
+    let distro = root.join("distro-root");
+    for dir in ["dev", "usr/lib/wsl/lib", "opt/rocm/lib", "etc"] {
+        std::fs::create_dir_all(distro.join(dir)).expect("failed to create the distribution root");
+    }
+    for file in [
+        "dev/dxg",
+        "usr/lib/wsl/lib/libdxcore.so",
+        "opt/rocm/lib/librocdxg.so",
+    ] {
+        std::fs::write(distro.join(file), "").expect("failed to plant a distribution file");
+    }
+    std::fs::write(
+        distro.join("etc/os-release"),
+        "ID=ubuntu\nVERSION_ID=\"22.04\"\n",
+    )
+    .expect("failed to plant the release file");
+    // `exec` makes the sleep the process that is waited for, so killing it leaves
+    // nothing behind holding the script's output open; it is named by path for the
+    // reason `examine-122`'s stand-in is.
+    let distro_bin = root.join("distro-bin");
+    std::fs::create_dir_all(&distro_bin).expect("failed to create the distribution's bin");
+    rocm_core::fake_executable::write_fake_executable(
+        &distro_bin.join("rocminfo"),
+        "#!/bin/sh\nexec /bin/sleep 120\n",
+    )
+    .expect("failed to plant the hanging rocminfo");
+    // `wsl.exe -l -q` lists the distribution; `wsl.exe -d NAME --exec /bin/sh -c
+    // SCRIPT` runs SCRIPT for real, with the absolute paths it reads moved under the
+    // distribution root and the planted `rocminfo` first on the PATH it sees.
+    let wsl_bin = root.join("wsl-bin");
+    std::fs::create_dir_all(&wsl_bin).expect("failed to create the wsl.exe directory");
+    let wsl = format!(
+        "#!/bin/sh\ncase \"$1\" in\n-l) printf '{PLANTED_DISTRO_LISTING}' ;;\n-d)\n  script=$(printf '%s' \"$6\" | sed -E 's#(^|[ \"=])/(dev|usr|opt|etc)/#\\1{root}/\\2/#g')\n  PATH='{bin}':\"$PATH\" exec /bin/sh -c \"$script\" ;;\nesac\n",
+        root = distro.display(),
+        bin = distro_bin.display(),
+    );
+    rocm_core::fake_executable::write_fake_executable(&wsl_bin.join("wsl.exe"), wsl)
+        .expect("failed to plant wsl.exe");
+    // The planted `wsl.exe` first, then the runner's own PATH untouched: the
+    // script's `timeout`, `uname` and `grep` are the runner's.
+    let path = std::env::join_paths(std::iter::once(wsl_bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .expect("PATH entries cannot hold a separator");
+    world.command_env.retain(|(key, _)| *key != "PATH");
+    world.command_env.push(("PATH", path));
+}
+
+#[when("the user diagnoses that distribution in machine-readable form")]
+async fn user_diagnoses_the_planted_distribution_json(world: &mut E2eWorld) {
+    // Off the executor: the run waits out the script's own limit for `rocminfo`,
+    // and a wait on the thread the whole suite is polled on would stall the
+    // scenarios running beside it.
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(
+        world,
+        &["diagnose", "--distro", PLANTED_DISTRO, "--json"],
+    )
+    .await;
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the diagnosis completes and does not refuse the inspection")]
+async fn assert_the_planted_distribution_was_diagnosed(world: &mut E2eWorld) {
+    let out = world.cli_output.clone().expect("no CLI output");
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "the diagnosis of a distribution whose rocminfo never finishes must complete:\n{out}\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("could not inspect") && !out.contains("could not inspect"),
+        "the inspection was refused instead of cutting off only rocminfo:\n{out}\n{stderr}"
+    );
+    serde_json::from_str::<serde_json::Value>(&out).unwrap_or_else(|err| {
+        panic!("the diagnosis is not a JSON report ({err}):\n{out}\n{stderr}")
+    });
+}
+
+#[then("the diagnosis reports the distribution's release as below the supported floor")]
+async fn assert_the_planted_distribution_release_was_read(world: &mut E2eWorld) {
+    let out = world.cli_output.clone().expect("no CLI output");
+    let report: serde_json::Value = serde_json::from_str(&out)
+        .unwrap_or_else(|err| panic!("the diagnosis is not a JSON report ({err}):\n{out}"));
+    // The release is a line the script prints after it has run `rocminfo`, so
+    // reading it shows the rest of the script was kept, not only that a report
+    // came back.
+    let kept = report["matched"]
+        .as_array()
+        .expect("the report has no `matched` list")
+        .iter()
+        .filter(|finding| finding["id"] == "fix-wsl-5-distro-too-old")
+        .flat_map(|finding| finding["evidence"].as_array().into_iter().flatten())
+        .filter_map(serde_json::Value::as_str)
+        .any(|line| line.contains("ubuntu 22.04"));
+    assert!(
+        kept,
+        "the distribution's release, read after the hung rocminfo, must reach the diagnosis:\n{report:#}"
+    );
 }

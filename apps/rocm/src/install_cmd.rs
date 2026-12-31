@@ -2,28 +2,15 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! `rocm install`: the command handler (`install`, which handles the `sdk` and
-//! `driver` targets), the `--version`/`--build-date` selector parsing and
-//! display it uses (`therock_install_version_selector`,
-//! `therock_install_version_selector_display`), and `sdk_install_request`,
-//! which maps the parsed `install sdk` arguments onto a
-//! `therock::SdkInstallRequest`.
+//! `rocm install`: the command handler.
 //!
-//! Mechanically relocated from `main.rs` (and, for `sdk_install_request`, from
-//! `chat.rs`) with no behavior change; see `docs/architecture.md`.
-//! `InstallTarget` and `InstallFormat`, the clap types `install` matches on,
-//! live in `cli.rs` with the rest of the `Command`/`Cli` definition.
-//! `dispatch()` calls `install` through the re-import `use
-//! crate::install_cmd::{...};`. `therock_install_version_selector` is also
-//! `pub(crate)`: `chat/mcp_bridge.rs`'s `render_install_sdk_dry_run_for_args`
-//! calls it as `crate::therock_install_version_selector` through that re-import, which is
-//! why `sdk_install_request` moved here rather than staying in `chat.rs` —
-//! this module does not depend on `chat.rs`. `sdk_install_request` keeps the
-//! `pub(crate)` it had in `chat.rs`, although only `install` and this module's
-//! tests call it now; `therock_install_version_selector_display` is private.
+//! For `install sdk` it also decides what a finished install prints: the whole
+//! report with `--verbose`, otherwise only the report's notices, and then the
+//! short summary that `finish_sdk_install` prints last. When there is no
+//! summary to follow, it prints the whole report.
 //!
-//! The two `sdk_install_request` regression tests moved with it out of
-//! `chat.rs`'s `mod tests`.
+//! `sdk_install_request` lives here rather than in `chat.rs` so this module does
+//! not depend on `chat.rs`.
 
 use std::path::PathBuf;
 
@@ -104,6 +91,7 @@ pub(crate) fn install(target: InstallTarget) -> Result<()> {
             family,
             python_version,
             dry_run,
+            verbose,
             yes,
             approve_replacing_active_default,
         } => {
@@ -136,17 +124,20 @@ pub(crate) fn install(target: InstallTarget) -> Result<()> {
                 ),
             ) {
                 Ok(result) => {
-                    let therock::SdkInstallResult {
-                        output,
-                        mutated,
-                        would_refuse,
-                    } = result;
-                    let finalized = if mutated {
+                    let finalized = if result.mutated {
                         finalize_successful_sdk_install(&paths)?
                     } else {
                         None
                     };
-                    print!("{output}");
+                    print!(
+                        "{}",
+                        result.report_after_finalizing(verbose, finalized.is_some())
+                    );
+                    let therock::SdkInstallResult {
+                        mutated,
+                        would_refuse,
+                        ..
+                    } = result;
                     // A preview the real install would refuse prints its plan and
                     // then fails, so a script cannot take it for an installable plan.
                     if let Some(reason) = would_refuse {
@@ -162,8 +153,7 @@ pub(crate) fn install(target: InstallTarget) -> Result<()> {
                         );
                         bail!("dry-run: a real install would fail: {reason}");
                     }
-                    if let Some(finalized) = &finalized {
-                        print_sdk_install_success(finalized);
+                    if finalized.is_some() {
                         // The SDK runtime wheel bundles PyTorch, whose ROCm build
                         // links against libatomic.so.1 and the system numactl
                         // runtime (libnuma.so.1 / libnuma_1.2). Ensure both are
@@ -201,6 +191,10 @@ pub(crate) fn install(target: InstallTarget) -> Result<()> {
                                 consents.system_packages,
                             )
                         },
+                        // Run by `finish_sdk_install` after the engine step, so the
+                        // summary is the last thing a successful install prints and
+                        // an install that fails prints no success.
+                        print_sdk_install_success,
                     )?;
                 }
                 Err(error) => {

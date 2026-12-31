@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! How `rocmd` talks to an engine and threads a service's endpoint key into its children.
+
 use crate::daemon_host::DaemonHost;
 use anyhow::Result;
 use rocm_core::AppPaths;

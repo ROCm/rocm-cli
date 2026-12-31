@@ -5,6 +5,9 @@
 //! The Windows install scenarios must refuse a Linux/WSL host before any CLI
 //! call, even when an explicit cucumber filter bypasses the platform tags.
 //! Check the actual step wiring without ever invoking a driver installer.
+//!
+//! Plain `#[test]`s inside the `e2e` target never run (it has `harness = false`), so
+//! these checks live in this separate target.
 
 #[path = "e2e/host_guard.rs"]
 mod host_guard;

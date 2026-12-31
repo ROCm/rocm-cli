@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The local webhook source of automation events: a loopback-only HTTP server.
+
 use anyhow::{Context, Result, bail};
 use axum::extract::State;
 use axum::http::StatusCode;

@@ -5,10 +5,9 @@
 //! The `AgentClient` backend implementations: Rig (OpenAI-compatible), ChatGPT
 //! (OAuth device-code), Anthropic (Claude), and the in-memory `MockAgentClient`.
 //!
-//! Split out of `agent.rs` to keep the `AgentClient` seam focused. The shared
-//! seam types (`StateSnapshot`, `AgentError`, `AgentClient`, `InferenceParams`,
-//! `request_timeout`) stay in `agent/mod.rs`; the rig `Tool` registration these
-//! backends call into lives in `agent::tools`.
+//! The shared seam types (`StateSnapshot`, `AgentError`, `AgentClient`,
+//! `InferenceParams`, `request_timeout`) live in `agent/mod.rs`; the rig `Tool`
+//! registration these backends call into lives in `agent::tools`.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -542,7 +541,7 @@ impl ChatGptAgentClient<reqwest::Client> {
     /// `HOME`/`USERPROFILE` swap on a host where only one of the two is ever
     /// set (every Linux CI runner). See
     /// `chatgpt_new_with_env_derives_token_dir_from_distinct_home_and_userprofile`.
-    pub(crate) fn new_with_env<F, L>(
+    fn new_with_env<F, L>(
         lookup: L,
         model: Option<String>,
         params: InferenceParams,

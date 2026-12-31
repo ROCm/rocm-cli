@@ -2,6 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The embeddable Lemonade runtime: download, extraction and manifest persistence.
+//!
+//! `LemonadeRuntime` and `resolve_runtime` are defined here, not in `backend_alignment`, so a
+//! module that needs the persisted manifest can import this one without importing
+//! `backend_alignment`.
+
 use anyhow::{Context, Result, bail};
 use rocm_core::step_progress::{ProgressConfig, StepProgress};
 use rocm_core::{
@@ -37,19 +43,18 @@ const MAX_EMBEDDABLE_SEARCH_DEPTH: usize = 4;
 /// What the `lemond` in the pinned Linux archive needs from the host, read with
 /// `objdump -T lemond` (the newest `GLIBC_*` and `OPENSSL_*` versions listed).
 /// A host older than either is refused before download and before `lemond`
-/// starts; see [`crate::host_libraries`]. These belong to one release: re-read
-/// them on every bump and record that archive's digest here, which a unit test
-/// holds equal to [`rocm_deps::LEMONADE_LINUX_X64_SHA256`] (the digest
-/// `runtimes/mise.lock` locks for Linux). A release can raise them: the
-/// `lemond` of Lemonade 2026.45.3 and 2026.46.2 needs glibc 2.43 and OpenSSL
-/// 3.2.0, which Ubuntu 24.04 does not have
-/// (<https://github.com/lemonade-sdk/lemonade/issues/4123>), so neither was
-/// pinned; a release whose `lemond` needs more than this host has stays
-/// unpinned until one meets Ubuntu 24.04's versions again.
+/// starts; see [`crate::host_libraries`]. These belong to one release:
+/// `cargo xtask bump-pins propose` re-reads them on every bump and records that
+/// archive's digest here, which a unit test holds equal to
+/// [`rocm_deps::LEMONADE_LINUX_X64_SHA256`], the digest `runtimes/mise.lock`
+/// locks. A release can raise them: the `lemond` of Lemonade 2026.45.3 and
+/// 2026.46.2 needs glibc 2.43 and OpenSSL 3.2.0, which Ubuntu 24.04 does not
+/// have (<https://github.com/lemonade-sdk/lemonade/issues/4123>), so neither
+/// was pinned.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) const LINUX_LEMOND_NEEDS: crate::host_libraries::LemondHostNeeds =
     crate::host_libraries::LemondHostNeeds {
-        archive_sha256: "bdfd3c3e5d6eda5101c8a32f36e6dd9236ceb9ab2eb66734c32628e6e86e18ac",
+        archive_sha256: "ce6e044b8fa81040a9b0a7fdd8b41054629bdba905cb8a864fe04b0c9aa289a1",
         glibc: "2.38",
         openssl: "3.0.0",
     };
@@ -158,7 +163,7 @@ const EXTRACTION_LABEL: &str = "Extracting the Lemonade engine";
 /// caller: `start_extraction_progress` runs when an extraction begins and the value
 /// it returns is dropped when the extraction ends, as [`StepProgress`] is, so a test
 /// sees when the report starts and stops without waiting for a real heartbeat.
-pub(crate) fn prepare_embeddable_with_progress<F, P, G>(
+fn prepare_embeddable_with_progress<F, P, G>(
     paths: &AppPaths,
     env_root: Option<&Path>,
     reinstall: bool,
@@ -819,8 +824,6 @@ mod tests {
     use rocm_core::crypto::sha256_hex;
     use rocm_core::foreign_temp_probe::assert_write_spares_foreign_temp_files;
     use std::io::Write;
-    #[cfg(windows)]
-    use std::process::{Command as ProcessCommand, Stdio};
 
     /// The e2e harness reads this manifest back to describe a failed serve
     /// (`tests/e2e-cucumber/src/lemonade_diagnostics.rs`), by the same path
@@ -1045,16 +1048,8 @@ mod tests {
         fs::write(outside.join("secret.txt"), b"secret").unwrap();
 
         let junction = package.join("linked-directory");
-        let status = ProcessCommand::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&junction)
-            .arg(&outside)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success(), "mklink /J failed");
+        rocm_core::directory_link::plant_directory_junction(&outside, &junction)
+            .unwrap_or_else(|error| panic!("mklink /J failed: {error}"));
         assert!(
             fs::symlink_metadata(&junction)
                 .unwrap()

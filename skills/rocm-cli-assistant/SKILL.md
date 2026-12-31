@@ -24,6 +24,7 @@ Use this skill when answering ROCm CLI local assistant questions.
 ## Setup And Install
 
 - `active_runtime_status=ready` means ROCm CLI has an active managed ROCm/TheRock runtime even if legacy system ROCm is not detected.
+- `legacy_rocm_status=detected_distro` means the only other ROCm on the host is an SDK the Linux distribution installed from its own packages (see the `distro_rocm` line). It is not a managed runtime and ROCm CLI leaves it alone; do not call it a global install under `/opt`.
 - If the user asks to install ROCm/TheRock, require an explicit install folder or use the guided folder picker. Preserve the exact path with `--prefix`.
 - ROCm CLI refuses a value you choose for a tool that shows the user a command (install, engine install, serve, service stop, automations, `rocm_command`, a plan you request) if it holds a character a Windows shell reads as syntax, such as `'`, `&` or `%`; `path_exists` is not affected. A model or option value you give `serve` may use only letters, digits and `. _ - / : @ + \`, must not start with `-`, and only options `rocm serve` has. If the user's folder or model needs anything else, do not rewrite it; tell the user to run the `rocm` command themselves with that value.
 - After a non-TUI SDK install succeeds, tell the user it installed successfully and to run `rocm help`.

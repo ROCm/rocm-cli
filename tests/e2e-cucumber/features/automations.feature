@@ -2,14 +2,17 @@ Feature: Automation watchers
 
   # `rocm automations enable/disable <watcher> --mode <mode>` toggles a built-in
   # automation watcher in the CLI config and prints a confirmation; bare `rocm
-  # automations` lists the most recent review requests (any status — only the
-  # per-entry approve/reject controls are gated on "pending"). This feature
+  # automations` lists the most recent review requests (any status) and prints
+  # no approve/reject controls; reviewing is done from the dashboard or `rocm
+  # mcp-call proposal_action`. This feature
   # pins the enable/disable/mode-confirmation slice, the proposal-history
-  # listing's unit formatting, the bare listing's tolerance of a torn
+  # listing's unit formatting, that the listing prints no approve/reject
+  # controls for a pending proposal, the bare listing's tolerance of a torn
   # audit-log tail, how the next write repairs one, and how the audit log
   # and proposal history are kept
   # bounded, and that a repeated GPU thermal alert does not queue a second stop
-  # request; the rest of the watcher/daemon trigger behaviour is covered
+  # request, and that `rocm daemon --help` states which watchers the daemon
+  # runs and how; the rest of the watcher/daemon trigger behaviour is covered
   # elsewhere. No GPU and no network (the one daemon-driven scenario takes its
   # alerts from the daemon's loopback webhook), so it runs on the mock lane
   # every PR.
@@ -97,9 +100,10 @@ Feature: Automation watchers
   @id:automations-audit-log-rotates-at-cap
   Scenario: automations-07 - A full audit log is set aside and its recent history stays visible
     Given an audit log that has reached its size cap
-    When the user selects a permissions mode
+    And a pending proposal awaiting review
+    When the user approves the newest pending proposal
     Then the full audit log is kept aside as its first rotated generation
-    And the permissions change starts a fresh audit log
+    And the approval starts a fresh audit log
     When the user lists automations
     Then the recent background activity still includes entries from before the rotation
 
@@ -127,7 +131,8 @@ Feature: Automation watchers
   @id:automations-rotation-chain-shifts-and-drops-oldest
   Scenario: automations-09 - A further rotation shifts the whole chain and drops the oldest generation
     Given an audit log already holding a full chain of four rotated generations
-    When the user selects a permissions mode
+    And a pending proposal awaiting review
+    When the user approves the newest pending proposal
     Then each rotated generation holds what the previous one held
     And the oldest previous generation is gone
 
@@ -139,7 +144,7 @@ Feature: Automation watchers
   # write the audit event on every command that records one, and the event was
   # lost. The repair now falls back to cutting the debris in place. A directory
   # that takes no new files is the same failure without filling a disk, so this
-  # drives it through `rocm config set-permissions`, a command the CLI audits.
+  # drives it through approving a proposal with `rocm mcp-call proposal_action`, a command the CLI audits.
   # The fault is a directory permission, which does not bind root (the
   # self-hosted WSL2 guest runs the suite as root), so `@requires-dir-permissions`
   # skips it there rather than let it pass without testing anything. The unit
@@ -148,11 +153,12 @@ Feature: Automation watchers
   @id:automations-torn-audit-tail-repaired-when-log-cannot-be-replaced @requires-os:linux @requires-dir-permissions
   Scenario: automations-10 - A command still records its audit event when the torn audit log cannot be replaced
     Given the audit event log ends in a torn, unterminated line
+    And a pending proposal awaiting review
     And the audit log's directory takes no new files
-    When the user selects a permissions mode
-    Then the CLI confirms the permissions mode
+    When the user approves the newest pending proposal
+    Then the CLI confirms the approval
     And the CLI prints no warning about the audit log
-    And the audit log keeps its earlier record, drops the torn line and records the permissions change
+    And the audit log keeps its earlier record, drops the torn line and records the approval
 
   # The background helper's lifecycle (ROCMAI-827). Enabling a watcher starts a
   # detached `rocm daemon`; it used to run forever after that, so a helper
@@ -197,3 +203,31 @@ Feature: Automation watchers
     And a GPU thermal alert for the server reaches the daemon again
     Then the daemon records that a stop request is already waiting for the server
     And only one stop request for the server is waiting for review
+
+  # No `/automations approve|reject` command exists, so the listing must not
+  # print one as the way to review a pending proposal. Reviewing is done from
+  # the dashboard or `rocm mcp-call proposal_action`.
+  @id:automations-listing-prints-no-nonexistent-controls
+  Scenario: automations-13 - A pending proposal is listed without approve or reject controls
+    Given a pending artifact-download proposal approved for a size just under 1 MiB
+    When the user lists automations
+    Then the CLI shows no approve or reject controls for the proposal
+
+  # `rocm daemon --help` is the only place the CLI tells a user what the
+  # background supervisor does and does not run, and it is command output a
+  # reader acts on: the update-check cadence and its lack of a sandbox, which
+  # `server-recover` mode restarts a server (only `contained` does), and that
+  # `driver-upgrade` and `cache-warm` never fire under `rocm daemon` because it
+  # opens no webhook listener. A unit test on `render_long_help()` cannot prove
+  # the text reaches a real user (Scenario runtime-10 sets the precedent for
+  # pinning help text), so this runs the compiled binary. The behavior behind
+  # each claim is proven in `rocmd`'s unit tests, named on
+  # `daemon_help_scopes_each_watcher_to_what_the_daemon_runs`, which stays as the
+  # secondary wording pin. No daemon is started and no state is needed, so this
+  # runs on the mock lane.
+  @id:automations-daemon-help-scopes-each-watcher
+  Scenario: automations-14 - Stating in --help which watchers the daemon runs and how
+    When the user asks for daemon help
+    Then the help says the update check runs every 6h in contained mode as an ordinary child process with no sandbox
+    And the help says server recovery restarts only in contained mode
+    And the help says driver-upgrade and cache-warm do not run under the daemon

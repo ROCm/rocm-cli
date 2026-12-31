@@ -3,33 +3,11 @@
 // SPDX-License-Identifier: MIT
 
 //! Deterministic summaries of the read-only tool output the chat assistant
-//! reads back: `examine`, the model recipes, ComfyUI status, the managed
-//! services, a port check and the engine inventory. Each
-//! `deterministic_*_tool_summary` function recognises one tool's text, reads
-//! the values it needs out of it and returns a short plain-language summary,
-//! or `None` when the text is not that tool's. `deterministic_chat_tool_summary`
-//! is the entry point the turn loop calls; when it returns a summary the chat
-//! shows it instead of asking the local model to restate the output.
+//! reads back. `deterministic_chat_tool_summary` is the entry point; a summary it
+//! returns is meant to replace asking the local model to restate the output.
 //!
-//! The model summary is the exception to "reads the values it needs out of
-//! it": it recognises the `rocm model` listing from the text
-//! (`model_catalog_text::text_is_model_catalog_listing`) but takes every value
-//! it prints from `load_model_recipe_registry` and
-//! `model_catalog_text::model_recipe_engine_availability`. It used to parse the
-//! `--verbose` listing's `aliases=[…] min_gpu_mem=…` rows instead, so pointing
-//! the chat tool at the curated listing in #1041 silently removed the summary.
-//!
-//! The parsers that turn tool text back into rows (`DeterministicServiceRow`,
-//! `DeterministicEngineRow`) and `managed_service_running_state`, the mapping
-//! from a managed service's status to `running`, `starting`, `not_running` or
-//! `unknown`, live here too. The services tool text itself is rendered by
-//! `chat/mcp_bridge.rs` (`render_services_tool_result_text`), which reads
-//! `managed_service_running_state` from this module.
-//!
-//! A leaf of the `chat` module: nothing here calls back into `chat.rs`. The
-//! only edges out are `providers` (the assistant model ids),
-//! `managed_service_status::friendly_engine_label` and the two model-catalog
-//! helpers above.
+//! The services tool text itself is rendered by `chat/mcp_bridge.rs`
+//! (`render_services_tool_result_text`).
 
 use crate::managed_service_status::friendly_engine_label;
 use crate::model_catalog_text::{
@@ -219,13 +197,18 @@ pub(super) fn deterministic_rocm_tool_summary(tool_text: &str) -> Option<String>
         }
     }
 
-    if chat_tool_value(tool_text, "legacy_rocm_status").as_deref() == Some("not_detected")
-        && active_status.as_deref() == Some("ready")
-    {
-        lines.push(
-            "  Note: no global legacy ROCm install was found; ROCm CLI is using its managed TheRock runtime."
-                .to_owned(),
-        );
+    if active_status.as_deref() == Some("ready") {
+        match chat_tool_value(tool_text, "legacy_rocm_status").as_deref() {
+            Some("not_detected") => lines.push(
+                "  Note: no global legacy ROCm install was found; ROCm CLI is using its managed TheRock runtime."
+                    .to_owned(),
+            ),
+            Some("detected_distro") => lines.push(
+                "  Note: only a distribution-packaged ROCm SDK was found; ROCm CLI is using its managed TheRock runtime."
+                    .to_owned(),
+            ),
+            _ => {}
+        }
     }
 
     (!lines.is_empty()).then(|| lines.join("\n"))
@@ -691,6 +674,24 @@ runtime_state:
         assert!(summary.contains(r"Install folder: D:\ROCm\therock_venvs"));
         assert!(summary.contains(r"Downloads/cache: D:\ROCm\therock_venvs\pip-cache"));
         assert!(summary.contains("no global legacy ROCm install was found"));
+    }
+
+    #[test]
+    fn deterministic_rocm_tool_summary_names_a_distribution_only_sdk() {
+        let summary = deterministic_rocm_tool_summary(
+            "\
+examine:
+  driver_detail: AMD Radeon RX 9070 XT driver 32.0.23033.1002
+  legacy_rocm_status: detected_distro
+runtime_state:
+  active_runtime_status: ready
+  active_runtime_family: gfx120X-all
+",
+        )
+        .expect("examine output should summarize");
+
+        assert!(summary.contains("only a distribution-packaged ROCm SDK was found"));
+        assert!(!summary.contains("no global legacy ROCm install was found"));
     }
 
     /// Both `rocm model` renderers are run for real and their output fed to the

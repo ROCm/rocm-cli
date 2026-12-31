@@ -14,27 +14,9 @@
 //! `--managed` is what makes a stall this opaque: `rocm serve` returns as soon as
 //! the supervisor is launched, so an engine that dies afterwards leaves a **zero**
 //! exit code and no CLI-side error at all. Nothing about the failure is visible
-//! from the exit status, which is why this module collects the evidence from
-//! elsewhere — the CLI's own output, the engine's log, and the device state.
-//!
-//! Two things come out of here, and a failing serve step wants both:
-//!
-//! - [`service_log_tail`] — the last lines, quoted straight into the panic so the
-//!   job log explains itself without downloading anything;
-//! - [`archive_service_log`] — the whole file, copied into the results directory
-//!   CI uploads, because the tail cannot show the engine's STARTUP banner (which
-//!   backend and device it chose), and the temp directory holding the original is
-//!   deleted with the scenario.
-//!
-//! The file also holds the loopback-port probing the harness uses when a fixed
-//! port is not usable: [`port_is_bindable`] (does a bind succeed),
-//! [`wait_for_port_usable`] (poll until it does, or report who holds it),
-//! [`kill_listeners_on_port_async`] (the bounded kill that wait retries with) and
-//! [`port_holders`] / [`port_holders_async`] / [`probe_text`] (the holder listing
-//! a failure quotes). The serve steps call all but the listing; `http_server.rs`
-//! calls only [`port_holders_async`], from the bind-failure path of its in-process
-//! test servers, which is not a serve step.
+//! from the exit status, so the evidence has to come from elsewhere.
 
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -442,10 +424,14 @@ const HOLDER_PROBE_DRAIN_GRACE: Duration = Duration::from_secs(1);
 ///
 /// Runs `ss` (every socket state, so a bound-but-not-listening or lingering
 /// socket shows too) and `fuser -v`, and reports each tool's output or why it
-/// could not run. Best-effort and Linux-only; elsewhere it says so. Each tool
-/// is killed after `HOLDER_PROBE_TIMEOUT` (5 s), so this returns within a few
-/// seconds, but it still blocks its thread for that long: async callers use
-/// [`port_holders_async`].
+/// could not run, then the same sockets read from `/proc` with the process that
+/// holds each ([`crate::host_state::port_listing`]), which needs neither tool.
+/// Best-effort and Linux-only; elsewhere it says so. Each tool is killed after
+/// `HOLDER_PROBE_TIMEOUT` (5 s) and then gets `HOLDER_PROBE_DRAIN_GRACE` (1 s) to
+/// close its pipes, and the two run one after the other; the `/proc` read gives
+/// up after the owner scan's own budget (2 s, [`crate::host_state::port_listing`]).
+/// So this returns within about fourteen seconds at worst (6 + 6 + 2), but it
+/// still blocks its thread for that long: async callers use [`port_holders_async`].
 pub fn port_holders(port: u16) -> String {
     #[cfg(target_os = "linux")]
     {
@@ -461,7 +447,13 @@ pub fn port_holders(port: u16) -> String {
             HOLDER_PROBE_TIMEOUT,
             HOLDER_PROBE_DRAIN_GRACE,
         );
-        format!("ss -tanp 'sport = :{port}':\n{ss}\nfuser -v {port}/tcp:\n{fuser}")
+        // Read from /proc by the host-state reader, because neither tool above is
+        // installed on every lane (the MI325X queue lane has neither).
+        let proc_view = crate::host_state::port_listing(port);
+        format!(
+            "ss -tanp 'sport = :{port}':\n{ss}\nfuser -v {port}/tcp:\n{fuser}\n/proc view of \
+             port {port} (every socket state, with the owning process):\n{proc_view}"
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -682,8 +674,80 @@ where
 /// must not hang the report as well.
 const HEALTH_PROBE_BUDGET: Duration = Duration::from_secs(5);
 
-/// How much of the `/health` reply to quote.
+/// How much of a reply body a failure report quotes: the `/health` reply and the
+/// body of a refused request.
 const MAX_HEALTH_BYTES: usize = 2048;
+
+/// `body` clipped to [`MAX_HEALTH_BYTES`] characters, so a runaway reply cannot
+/// inflate a failure message, with a note when it was clipped so a reader does
+/// not take the quote for the whole body.
+fn clip_body(body: &str) -> String {
+    let mut clipped: String = body.chars().take(MAX_HEALTH_BYTES).collect();
+    if body.chars().nth(MAX_HEALTH_BYTES).is_some() {
+        let _ = write!(clipped, " … (clipped at {MAX_HEALTH_BYTES} characters)");
+    }
+    clipped
+}
+
+/// The JSON reply to a non-streaming Anthropic request, or one failure line.
+///
+/// `success` is whether `status` is a success status. A non-success status is a
+/// failure whatever its body looks like, so a gateway's `{}` or an HTML page is
+/// not taken for a reply; a success status whose body is not JSON is one too. A
+/// success status with an error envelope is returned as the reply, for
+/// [`anthropic_error_reply`] to report.
+///
+/// # Errors
+/// The failure line: the status and the start of the body, or why the body is
+/// not JSON.
+pub fn anthropic_reply(
+    success: bool,
+    status: impl std::fmt::Display,
+    body: &str,
+) -> Result<serde_json::Value, String> {
+    if !success {
+        return Err(http_status_failure("request", status, body));
+    }
+    serde_json::from_str(body)
+        .map_err(|error| format!("the reply was not JSON ({error}): {}", clip_body(body)))
+}
+
+/// `reply` as one failure line when it is an Anthropic error envelope (`{"type":
+/// "error", "error": {"type": ..., "message": ...}}`), and `None` for any other
+/// reply.
+///
+/// The Anthropic endpoint answers with an envelope when the engine behind it is
+/// gone or refused the request, and the steps that sent the request used to
+/// record it and fail a later assertion with the reply alone. Recognising it
+/// where the reply arrives lets the step fail with the service's own evidence
+/// beside it.
+#[must_use]
+pub fn anthropic_error_reply(reply: &serde_json::Value) -> Option<String> {
+    if reply["type"] != "error" {
+        return None;
+    }
+    let kind = reply["error"]["type"].as_str().unwrap_or("unknown");
+    let message = reply["error"]["message"].as_str().unwrap_or("<no message>");
+    Some(format!(
+        "the Anthropic endpoint answered an error ({kind}): {}",
+        clip_body(message)
+    ))
+}
+
+/// One failure line for a request that `what` names and the server answered
+/// with a non-success `status`, quoting the start of its `body`.
+///
+/// A step that only checked the status dropped the body, which is where an
+/// engine says why it refused.
+#[must_use]
+pub fn http_status_failure(what: &str, status: impl std::fmt::Display, body: &str) -> String {
+    let body = if body.trim().is_empty() {
+        "<empty body>".to_owned()
+    } else {
+        clip_body(body)
+    };
+    format!("{what} answered HTTP {status}: {body}")
+}
 
 /// The log of the managed service whose record names `endpoint`, if there is
 /// exactly one.
@@ -751,7 +815,7 @@ async fn health_report(endpoint: &str) -> String {
                 .text()
                 .await
                 .unwrap_or_else(|error| format!("<unreadable body: {error}>"));
-            let body: String = body.chars().take(MAX_HEALTH_BYTES).collect();
+            let body = clip_body(&body);
             format!("GET {url}: {status} {body}")
         }
         Err(error) => format!(
@@ -800,11 +864,12 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        MAX_ARCHIVED_LOG_BYTES, SERVE_CLI_MARGIN_SECS, ServeAttempt, archive_service_log,
-        chat_failure_evidence, engine_from_serve_args, health_report, parse_log_path,
-        port_is_bindable, probe_text, read_clamped, read_clamped_file, reported_endpoint,
-        reported_engine, serve_attempt_report, serve_cli_budget, service_log_for_endpoint,
-        service_log_tail, slugify, tail_lines, wait_for_port_usable,
+        MAX_ARCHIVED_LOG_BYTES, SERVE_CLI_MARGIN_SECS, ServeAttempt, anthropic_error_reply,
+        anthropic_reply, archive_service_log, chat_failure_evidence, engine_from_serve_args,
+        health_report, http_status_failure, parse_log_path, port_is_bindable, probe_text,
+        read_clamped, read_clamped_file, reported_endpoint, reported_engine, serve_attempt_report,
+        serve_cli_budget, service_log_for_endpoint, service_log_tail, slugify, tail_lines,
+        wait_for_port_usable,
     };
     use super::{
         kill_bounded, kill_bounded_async, kill_listeners_command, port_holders, port_holders_async,
@@ -1259,6 +1324,29 @@ managed service launched
         assert!(ss_section.contains(&format!("127.0.0.1:{port}")), "{text}");
     }
 
+    /// Whatever the two tools say or fail to say, the listing ends with the same
+    /// port read from `/proc` and names this process as the holder: that is the
+    /// part that works on a lane without `ss` and `fuser`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn port_holders_ends_with_the_proc_view_naming_the_holder() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let text = port_holders(port);
+        let proc_view = text
+            .split_once("/proc view of port")
+            .unwrap_or_else(|| panic!("no /proc view in the listing:\n{text}"))
+            .1;
+        assert!(
+            proc_view.contains(&format!("LISTEN 127.0.0.1:{port} ")),
+            "{text}"
+        );
+        assert!(
+            proc_view.contains(&format!("owner=pid {} (", std::process::id())),
+            "{text}"
+        );
+    }
+
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn wait_for_port_usable_waits_out_a_bound_but_refused_port() {
         let polls = std::cell::Cell::new(0u32);
@@ -1642,5 +1730,96 @@ managed service launched
         assert!(request.starts_with("GET /v1/health "), "{request}");
         assert!(report.contains("200 OK"), "{report}");
         assert!(report.contains(r#""is_busy":true"#), "{report}");
+    }
+
+    /// The error envelope the Anthropic endpoint answers with when the engine
+    /// behind it is gone is a failure, named with its type and message; a Message
+    /// is not, and neither is a value that is not an object.
+    #[test]
+    fn an_anthropic_error_envelope_is_a_failure_and_a_message_is_not() {
+        let envelope = serde_json::json!({
+            "type": "error",
+            "error": {"type": "api_error", "message": "cannot schedule new futures after shutdown"},
+        });
+        assert_eq!(
+            anthropic_error_reply(&envelope).as_deref(),
+            Some(
+                "the Anthropic endpoint answered an error (api_error): cannot schedule new \
+                 futures after shutdown"
+            )
+        );
+        let message = serde_json::json!({"type": "message", "role": "assistant", "content": []});
+        assert_eq!(anthropic_error_reply(&message), None);
+        assert_eq!(anthropic_error_reply(&serde_json::Value::Null), None);
+    }
+
+    /// An envelope with no detail is still a failure, and says what it lacked
+    /// instead of quoting an empty string.
+    #[test]
+    fn an_anthropic_error_envelope_without_detail_still_fails_and_says_so() {
+        let reply = serde_json::json!({"type": "error"});
+        assert_eq!(
+            anthropic_error_reply(&reply).as_deref(),
+            Some("the Anthropic endpoint answered an error (unknown): <no message>")
+        );
+    }
+
+    /// A refused request quotes the start of the body the server sent, marks an
+    /// empty one, and never quotes more than the bound however long the body is.
+    #[test]
+    fn a_refused_request_quotes_a_bounded_body_and_marks_an_empty_one() {
+        assert_eq!(
+            http_status_failure("streaming request", 500, "engine core is gone"),
+            "streaming request answered HTTP 500: engine core is gone"
+        );
+        assert_eq!(
+            http_status_failure("streaming request", 502, "  \n"),
+            "streaming request answered HTTP 502: <empty body>"
+        );
+        let long = "x".repeat(10_000);
+        let line = http_status_failure("streaming request", 500, &long);
+        let prefix = "streaming request answered HTTP 500: ";
+        assert_eq!(
+            line,
+            format!(
+                "{prefix}{} … (clipped at {} characters)",
+                "x".repeat(super::MAX_HEALTH_BYTES),
+                super::MAX_HEALTH_BYTES
+            )
+        );
+        let exact = "y".repeat(super::MAX_HEALTH_BYTES);
+        assert_eq!(
+            http_status_failure("streaming request", 500, &exact),
+            format!("{prefix}{exact}"),
+            "a body that fits is quoted whole, with no note"
+        );
+    }
+
+    /// A non-success status is a failure whatever the body looks like, so a
+    /// gateway's `{}` or an HTML page is not taken for a reply; a success status
+    /// returns the JSON, an error envelope included, and a success status with a
+    /// body that is not JSON is a failure that quotes it.
+    #[test]
+    fn a_non_success_status_is_never_taken_for_an_anthropic_reply() {
+        assert_eq!(
+            anthropic_reply(false, 502, "{}"),
+            Err("request answered HTTP 502: {}".to_owned())
+        );
+        assert_eq!(
+            anthropic_reply(false, 503, "<html>bad gateway</html>"),
+            Err("request answered HTTP 503: <html>bad gateway</html>".to_owned())
+        );
+        assert_eq!(
+            anthropic_reply(true, 200, r#"{"type":"message"}"#),
+            Ok(serde_json::json!({"type": "message"}))
+        );
+        let envelope = r#"{"type":"error","error":{"type":"api_error","message":"gone"}}"#;
+        let reply = anthropic_reply(true, 200, envelope).expect("an envelope is returned");
+        assert!(anthropic_error_reply(&reply).is_some(), "{reply}");
+        let failure = anthropic_reply(true, 200, "not json").expect_err("not JSON");
+        assert!(
+            failure.starts_with("the reply was not JSON (") && failure.ends_with("): not json"),
+            "{failure}"
+        );
     }
 }

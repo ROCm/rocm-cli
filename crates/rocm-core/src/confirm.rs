@@ -4,57 +4,22 @@
 
 //! The shared `[y/N]` confirmation prompt.
 //!
-//! Before this module existed, `fix.rs`, `apps/rocm/src/uninstall_plan.rs` and
-//! `apps/rocm/src/therock/consent.rs` each hand-rolled the same print-prompt /
-//! flush stdout / read a line / normalize / match `"y"`/`"yes"` sequence. This
-//! is that sequence, split into the two fallible steps callers compose.
+//! [`ask_yes_no`] is the one place a command prints a question and reads the
+//! answer, and [`interactive_terminal`] the one test of whether anybody can answer
+//! it. Every confirmation (`fix`, `uninstall`, `runtimes uninstall`,
+//! `storage remove-*`, `services stop` and `restart`, the SDK-replace prompt of
+//! `install sdk`) asks through the first and is refused or let through by the
+//! second: directly for `install sdk`, whose two consents are not interchangeable,
+//! and through [`require_yes_or_interactive_with`] for the rest.
 //!
-//! [`print_prompt`] and [`read_answer`] stay two calls rather than one bundled
-//! "ask and read" function because `fix/consent.rs`'s `confirm()` attempts the read
-//! even when the prompt couldn't be written — its behavior before this module
-//! existed — while `uninstall_plan.rs` and `therock/consent.rs` treat a failed
-//! write as fatal, each with their own phase-specific message. A single
-//! `Result`-returning function can't express "ignore this step's error and
-//! keep going"; only a caller holding a separate `Result` per step can.
-//!
-//! Both take the stream to use (`&mut impl Write` / `&mut impl BufRead`)
-//! rather than reaching for `stdin()`/`stdout()` themselves, so the sequence
-//! — including a write failure and an EOF read — is unit-testable here
-//! without a controlled terminal. Real callers pass `std::io::stdout()` and
-//! `std::io::stdin().lock()`.
-//!
-//! [`read_answer`] also tells the user when their answer was not understood, and
-//! ends the prompt line when the input ended without a newline. Both go to the
-//! `out` stream the caller passes, so every caller gets them and none can forget.
-//! `y`/`yes` approve; `n`/`no`/an empty line decline silently (an empty line is
-//! the documented default); anything else declines with a line saying so, rather
-//! than being mistaken for a deliberate "no".
-//!
-//! [`interactive_terminal`] answers the question callers ask before prompting at
-//! all: whether this process has a terminal on both streams.
-//! [`require_yes_or_interactive`] is the guard built on it for a mutating
-//! command that confirms with a `[y/N]` prompt: `--yes` approves, a terminal
-//! gets asked, and anything else is refused with one shared message.
+//! [`ask_yes_no_with`] takes the streams to use (`&mut impl BufRead` /
+//! `&mut impl Write`) rather than reaching for `stdin()`/`stdout()` itself, so the
+//! sequence — including a write failure and an EOF read — is unit-testable here
+//! without a controlled terminal.
 
-use anyhow::{Result, bail};
+use crate::human_format::{ELLIPSIS, truncate_chars_with};
+use anyhow::{Context, Result, bail};
 use std::io::{BufRead, IsTerminal, Write, stdin, stdout};
-
-/// The exit status of a command that asked a `[y/N]` question and was told no.
-///
-/// A script can tell "the user declined, nothing the question guarded changed"
-/// from success (0) and from a failure (1). It is `rocm fix`'s published
-/// `declined` code ([`crate::fix_exit::DECLINED`]), taken from there so the two
-/// cannot differ; `the_declined_exit_code_is_five_and_is_fixs_declined_code` below
-/// pins the number to a literal.
-///
-/// Today `rocm fix`, `rocm uninstall`, `rocm runtimes uninstall` and
-/// `rocm storage remove-downloads` / `remove-old-installs` end a typed no with
-/// it. The SDK-overwrite prompt of `rocm install sdk` does not yet: its decline
-/// returns a plan result, so that command still ends successfully. Outside a
-/// terminal, `rocm fix` ends a refusal with this code too (its `declined` covers
-/// both), while the other commands keep exit 1 for that refusal, which they
-/// document.
-pub const DECLINED_EXIT_CODE: i32 = crate::fix_exit::DECLINED;
 
 /// How a typed response to a `[y/N]` prompt reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +50,7 @@ pub fn parse_answer(line: &str) -> Answer {
 /// it fits in stdout's line buffer; a fallible write only matters once a
 /// prompt is long enough to overflow that buffer, but costs nothing to have
 /// either way.
-pub fn print_prompt(out: &mut impl Write, prompt: &str) -> std::io::Result<()> {
+fn print_prompt(out: &mut impl Write, prompt: &str) -> std::io::Result<()> {
     write!(out, "{prompt}")?;
     out.flush()
 }
@@ -106,8 +71,8 @@ pub fn print_prompt(out: &mut impl Write, prompt: &str) -> std::io::Result<()> {
 ///   the screen.
 ///
 /// Both writes are best effort: a failure to explain a decline must not turn
-/// into an error that replaces the decline, which `fix`'s `confirm()` relies on.
-pub fn read_answer(input: &mut impl BufRead, out: &mut impl Write) -> std::io::Result<bool> {
+/// into an error that replaces the decline.
+fn read_answer(input: &mut impl BufRead, out: &mut impl Write) -> std::io::Result<bool> {
     let mut line = String::new();
     input.read_line(&mut line)?;
     if !line.ends_with('\n') {
@@ -124,6 +89,38 @@ pub fn read_answer(input: &mut impl BufRead, out: &mut impl Write) -> std::io::R
     Ok(answer == Answer::Yes)
 }
 
+/// `question` as the prompt line: the question, a space and `[y/N]: `, the form
+/// every confirmation is asked in. `question` carries no `[y/N]` of its own.
+pub fn yes_no_prompt(question: &str) -> String {
+    format!("{question} [y/N]: ")
+}
+
+/// Ask `question` on the terminal and return whether the answer was yes.
+///
+/// The one confirmation prompt: prints [`yes_no_prompt`] to stdout, flushes it, and
+/// reads one line from stdin. Only errors when the prompt cannot be written or the
+/// line cannot be read; a no, an unrecognized answer and an empty read at EOF are
+/// all `Ok(false)` (see [`read_answer`] for what is said on the way).
+///
+/// This does not decide whether to ask. A caller that has a `--yes` first calls
+/// [`require_yes_or_interactive_with`], so a command run with nobody to answer is
+/// refused before it gets here; `rocm install sdk`, whose two consents are not
+/// interchangeable, takes the decision from [`interactive_terminal`] itself.
+pub fn ask_yes_no(question: &str) -> Result<bool> {
+    ask_yes_no_with(&mut stdin().lock(), &mut stdout(), question)
+}
+
+/// [`ask_yes_no`] on the given streams.
+pub fn ask_yes_no_with(
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+    question: &str,
+) -> Result<bool> {
+    print_prompt(out, &yes_no_prompt(question))
+        .context("failed to write the confirmation prompt")?;
+    read_answer(input, out).context("failed to read the confirmation")
+}
+
 /// The most characters of a typed answer that the "not understood" line shows.
 const MAX_ECHOED_ANSWER_CHARS: usize = 40;
 
@@ -131,9 +128,13 @@ const MAX_ECHOED_ANSWER_CHARS: usize = 40;
 /// cut to [`MAX_ECHOED_ANSWER_CHARS`] characters (never in the middle of one), with
 /// `...` after the closing quote when there was more.
 fn echoed_answer(answer: &str) -> String {
-    let mut chars = answer.chars();
-    let shown: String = chars.by_ref().take(MAX_ECHOED_ANSWER_CHARS).collect();
-    let more = if chars.next().is_some() { "..." } else { "" };
+    // The marker goes outside the quotes so it cannot be read as typed text.
+    let shown = truncate_chars_with(answer, MAX_ECHOED_ANSWER_CHARS, "");
+    let more = if shown.len() < answer.len() {
+        ELLIPSIS
+    } else {
+        ""
+    };
     format!("{shown:?}{more}")
 }
 
@@ -159,9 +160,13 @@ pub fn interactive_terminal() -> bool {
 /// `"{action} requires --yes outside an interactive terminal"`; `action` is the
 /// command as the user typed it (`"uninstall"`, `"runtimes uninstall"`).
 ///
-/// `--yes` is checked first, so it never touches the terminal probe. Commands
-/// whose refusal deliberately differs (a different exit code, or two consents
-/// that are not interchangeable) do not use this.
+/// `--yes` is checked first, so it never touches the terminal probe. A command
+/// whose refusal reads differently (`rocm fix`) still takes the decision from
+/// here and words the refusal itself; one with two consents that are not
+/// interchangeable (`rocm install sdk`) does not use this.
+///
+/// A new `--yes`-gated command that confirms with the `[y/N]` prompt calls this
+/// instead of re-deriving the `yes` / [`interactive_terminal`] / `bail!` sequence.
 pub fn require_yes_or_interactive(yes: bool, action: &str) -> Result<bool> {
     require_yes_or_interactive_with(yes, action, interactive_terminal)
 }
@@ -171,6 +176,10 @@ pub fn require_yes_or_interactive(yes: bool, action: &str) -> Result<bool> {
 /// The refusal is then testable without depending on how the test runner's
 /// streams are wired, here and in a caller that adds to the refusal. The probe
 /// is only called when `yes` is false.
+///
+/// A command whose refusal needs a `Try:` footer calls this and passes the
+/// refusal through [`advise`](crate::recovery_hint::advise), as `uninstall.rs`
+/// and `services_cmd.rs` in `apps/rocm` do.
 pub fn require_yes_or_interactive_with(
     yes: bool,
     action: &str,
@@ -439,7 +448,7 @@ mod tests {
     #[test]
     fn read_answer_keeps_the_verdict_when_the_feedback_cannot_be_written() {
         // The explanation is best effort: a closed stdout must not turn a
-        // decline into an error, which `fix`'s `confirm()` relies on.
+        // decline into an error.
         let mut input: &[u8] = b"maybe\n";
         let mut out = FailingWriter;
         let verdict = read_answer(&mut input, &mut out)
@@ -473,6 +482,55 @@ mod tests {
     }
 
     #[test]
+    fn ask_yes_no_writes_the_question_then_the_bracketed_suffix_and_reads_the_answer() {
+        let mut input: &[u8] = b"y\n";
+        let mut out = Vec::new();
+        let verdict = ask_yes_no_with(&mut input, &mut out, "Proceed with uninstall?")
+            .expect("a byte slice and a Vec cannot fail");
+        assert!(verdict);
+        assert_eq!(out, b"Proceed with uninstall? [y/N]: ");
+    }
+
+    #[test]
+    fn ask_yes_no_declines_a_no_and_an_empty_read_without_an_error() {
+        for typed in [&b"n\n"[..], b"\n", b""] {
+            let mut input = typed;
+            let mut out = Vec::new();
+            let verdict = ask_yes_no_with(&mut input, &mut out, "Stop it?")
+                .expect("a decline is not an error");
+            assert!(!verdict, "{typed:?} must decline");
+        }
+    }
+
+    #[test]
+    fn ask_yes_no_reports_a_prompt_that_cannot_be_written_before_reading() {
+        let mut input: &[u8] = b"y\n";
+        let error = ask_yes_no_with(&mut input, &mut FailingWriter, "Proceed?")
+            .expect_err("an unwritable prompt is an error, not an approval");
+        assert_eq!(error.to_string(), "failed to write the confirmation prompt");
+        assert_eq!(
+            input, b"y\n",
+            "nothing is read when the question was not shown"
+        );
+    }
+
+    #[test]
+    fn ask_yes_no_reports_an_unreadable_answer() {
+        let mut out = Vec::new();
+        let error = ask_yes_no_with(&mut FailingReader, &mut out, "Proceed?")
+            .expect_err("an unreadable answer is an error");
+        assert_eq!(error.to_string(), "failed to read the confirmation");
+    }
+
+    #[test]
+    fn yes_no_prompt_is_the_question_a_space_and_the_default_marked_suffix() {
+        assert_eq!(
+            yes_no_prompt("Update User PATH?"),
+            "Update User PATH? [y/N]: "
+        );
+    }
+
+    #[test]
     fn guard_approves_on_yes_without_probing_the_terminal() {
         let approved = require_yes_or_interactive_with(true, "uninstall", || {
             panic!("--yes must short-circuit before the terminal probe")
@@ -496,13 +554,5 @@ mod tests {
             error.to_string(),
             "runtimes uninstall requires --yes outside an interactive terminal"
         );
-    }
-
-    /// The number is the contract scripts read, so it is pinned here as a
-    /// literal. It is `rocm fix`'s published `declined` code by construction (the
-    /// constant is defined from it), so the pin also holds `rocm fix`'s.
-    #[test]
-    fn the_declined_exit_code_is_five_and_is_fixs_declined_code() {
-        assert_eq!(DECLINED_EXIT_CODE, 5);
     }
 }

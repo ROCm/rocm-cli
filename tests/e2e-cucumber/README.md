@@ -32,7 +32,7 @@ tests/e2e-cucumber/
 ├── README.md
 ├── expectations.toml             # per-scenario known-bug (xfail) matrix, keyed by @id
 │
-├── features/                     # .feature files — one per feature area
+├── features/                     # .feature files — one per feature area; a subfolder is read too
 │   ├── chat.feature
 │   ├── examine.feature
 │   ├── model_serving.feature
@@ -112,7 +112,7 @@ $env:E2E_ALSO_RUN_IDS = "comfyui-uv-install-failure-names-log,comfyui-uv-install
 cargo xtask e2e
 ```
 
-A green run does not show that every scenario ran: a scenario that resolves to skip, such as an opt-in set whose variable is not set or a capability the host lacks, leaves the run green. The run writes `results/platform.json` (`PlatformManifest` in [`src/expectation.rs`](src/expectation.rs)) with the probed host capability and every scenario's resolution, so a skipped scenario and its reason can be read there. A `-n`/`--tags` filter bypasses that resolution, as described under "Lane verdict" below, and a run with `ROCM_CLI_BINARY` set tests that prebuilt binary instead of building the change.
+A green run does not show that every scenario ran: a scenario that resolves to skip, such as an opt-in set whose variable is not set or a capability the host lacks, leaves the run green. The run writes `results/platform.json` (`PlatformManifest` in [`src/expectation.rs`](src/expectation.rs)) with the probed host capability and every scenario's resolution, so a skipped scenario and its reason can be read there, and the leaf commands of the `rocm` under test (`command_surface`, read from its help by [`src/command_surface.rs`](src/command_surface.rs)), which the consolidated report counts its command coverage against. A `-n`/`--tags` filter bypasses that resolution, as described under "Lane verdict" below, and a run with `ROCM_CLI_BINARY` set tests that prebuilt binary instead of building the change.
 
 ## Environment variables
 
@@ -277,13 +277,6 @@ matches a condition is expected to fail (xfail); if it then passes, that is an
 bug. See `src/expectation.rs` for the resolver and `expectations.toml`'s header
 for the condition grammar.
 
-A scenario whose comment block says **"Expected to FAIL"** keeps that comment
-directly above its `@id:` tag line, with no blank line between them. Two unit
-tests in [`src/expectation.rs`](src/expectation.rs) hold the prose and the file to each other: a row
-must name a scenario that exists, and such a comment must have a row. A blank
-line breaks the binding, and the test then fails naming the comment's own file
-and line. Delete the comment together with the row when the bug is fixed.
-
 On a GPU host, a `serve` precondition that never publishes its model is
 relaunched once — but only for a scenario expected to pass; a known bug keeps its
 shortened `serve_timeout_secs` and fails on the first attempt. The stalled
@@ -316,8 +309,8 @@ report names that cell for the GPU the queue recorded) and is the only Instinct 
 from this repository, since the self-hosted MI300X runners are retired. It
 dispatches the queue's own run and publishes that run's release report, so it is
 non-blocking like the lanes above, and `name_filter` and `include_nightly` do not
-reach it (the comment above the job and
-[nightly-on-the-queue.md](../../docs/nightly-on-the-queue.md) cover its triggers).
+reach it (the comment above the job in
+[e2e-selfhosted.yml](../../.github/workflows/e2e-selfhosted.yml) covers its triggers).
 
 The blocking mock job passes when every applicable scenario is pass-or-xfail with
 no XPASS or unexpected failure; the GPU jobs are non-blocking. Each workflow

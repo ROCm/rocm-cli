@@ -9,24 +9,23 @@
 //! the nightly channel on each Instinct arch (the targets whose default engine is
 //! vLLM) and reports a finding when the ROCm SDK version the plan selects has
 //! neither a discovery row nor a static pin in the vLLM engine's tables. Without a
-//! route, `rocm engines install vllm` refuses the runtime, and every vLLM-default
-//! GPU lane runs no scenarios on it (the nightly queue lanes did exactly that on
-//! the 10.3.0a nightly SDKs).
+//! route, `rocm engines install vllm` refuses the runtime.
 //!
 //! The tables are read from the engine's own source, so this cannot drift from
 //! them, and the row matching is the engine's: a discovery row matches on
 //! `major.minor`, a static pin on `major.minor.patch`, both ignoring any
-//! `aYYYYMMDD` suffix. It is stricter than the engine in one place on purpose: a
-//! version with no row whose major has no discovery row makes the engine fall
-//! back to the default static pin (a ROCm 7.2.3 vLLM wheel) rather than refuse,
-//! and this reports that too, because that wheel is not built for the SDK.
-//! Nothing is installed and no GPU is needed.
+//! `aYYYYMMDD` suffix. Only the text above each file's first `#[cfg(test)]` is
+//! read, so a test fixture cannot count as a route. It is stricter than the
+//! engine in one place on purpose: a version with no row whose major has no
+//! discovery row makes the engine fall back to the default static pin rather
+//! than refuse, and this reports that too, because that wheel is not built for
+//! the SDK. Nothing is installed and no GPU is needed.
 //!
 //! It resolves the live indexes, so it can report a gap with no change in the pull
 //! request: an index that moved on to an SDK the vLLM engine has no install route
 //! for. A finding exits 1 and the workflow that runs it
 //! (`.github/workflows/vllm-route-check.yml`) turns that into a warning, for that
-//! reason. Add the missing row, or wait for wheels to add it for. A check that
+//! reason. A check that
 //! could not run (a dry run that times out, fails or prints no usable version, an
 //! unreadable table, a missing `rocm`) exits 2, which fails the job. Findings are
 //! printed as GitHub annotations on standard output.

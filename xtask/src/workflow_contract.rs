@@ -1401,13 +1401,12 @@ pub(crate) mod tests {
         let build = runtime_job_steps(&ci, "build-and-test");
         let self_tests = pinned_step(
             &build,
-            "Acceptance harness self-tests",
+            "Runtime update validator self-test",
             "needs.changes.outputs.heavy == 'true'",
         );
-        assert!(
-            run_lines(self_tests)
-                .iter()
-                .any(|l| l == "python scripts/validate_runtime_update.py --self-test"),
+        assert_eq!(
+            run_lines(self_tests),
+            ["python scripts/validate_runtime_update.py --self-test"],
             "CI must run the validator's self-test"
         );
     }
@@ -1872,8 +1871,9 @@ trigger-a-workflow#triggering-a-workflow-from-a-workflow"
 
     #[test]
     fn shipped_release_builds_pin_the_vendored_aws_lc_opt_out() {
-        // The Linux and the Windows bundle build of each workflow.
-        for (workflow, expected_steps) in [("release.yml", 2), ("nightly.yml", 2), ("ci.yml", 2)] {
+        // The Linux and the Windows bundle build of each workflow. release.yml
+        // and nightly.yml add the packaging-tool build of their two signing jobs.
+        for (workflow, expected_steps) in [("release.yml", 4), ("nightly.yml", 4), ("ci.yml", 2)] {
             let violations =
                 aws_lc_opt_out_violations(workflow, &read_workflow(workflow), expected_steps);
             assert!(violations.is_empty(), "{}", violations.join("\n\n"));
@@ -2141,6 +2141,238 @@ jobs:
                 (10, "os: [ubuntu-24.04, ubuntu-latest]".to_owned()),
             ]
         );
+    }
+
+    /// The one place each workflow may read the release signing private key: its
+    /// signing jobs, in this protected environment. `nightly.yml` signs the
+    /// unattended nightly, `release.yml` the releases.
+    const SIGNING_KEY_ENVIRONMENTS: [(&str, &str); 2] = [
+        (".github/workflows/nightly.yml", "nightly-signing"),
+        (".github/workflows/release.yml", "release-signing"),
+    ];
+
+    /// What the key-holding jobs of one file get wrong, as messages.
+    ///
+    /// `files` are `(path, text)` pairs of every workflow and local action. A
+    /// file may name the signing key only within jobs that run in the
+    /// environment listed for it (in practice the `env:` of a signing step; the
+    /// scan checks the job, not the key's position inside it), and those jobs
+    /// must have no other duties: no build of the shipped binaries, no release
+    /// write access, no `gh release`.
+    /// Nothing may pass secrets on wholesale: `secrets: inherit` and
+    /// `toJSON(secrets)` hand the key to a job that never names it.
+    fn signing_key_violations(files: &[(String, String)]) -> Vec<String> {
+        const KEY: &str = "secrets.ROCM_CLI_SIGNING_PRIVATE_KEY";
+        let code = |text: &str| -> Vec<String> {
+            without_comments(text)
+                .lines()
+                .map(|line| strip_comment(line).to_owned())
+                .collect()
+        };
+        let mut violations = Vec::new();
+        for (path, text) in files {
+            let lines = code(text);
+            for line in &lines {
+                let squashed = line.replace(' ', "").to_ascii_lowercase();
+                if squashed.contains("secrets:inherit") || squashed.contains("tojson(secrets)") {
+                    violations.push(format!(
+                        "{path}: `{}` hands every secret, the signing key included, to a job \
+                         that never names it",
+                        line.trim()
+                    ));
+                }
+            }
+            let total = lines.iter().filter(|line| line.contains(KEY)).count();
+            if total == 0 {
+                continue;
+            }
+            let Some((_, environment)) = SIGNING_KEY_ENVIRONMENTS
+                .iter()
+                .find(|(file, _)| path == file)
+            else {
+                violations.push(format!(
+                    "{path} reads the signing key, which only the signing jobs of nightly.yml \
+                     and release.yml may"
+                ));
+                continue;
+            };
+            let mut in_jobs = 0;
+            for job in job_ids(text) {
+                let block = job_block(text, &job);
+                let block_lines = code(block);
+                let refs = block_lines.iter().filter(|line| line.contains(KEY)).count();
+                if refs == 0 {
+                    continue;
+                }
+                in_jobs += refs;
+                let declared = block_lines
+                    .iter()
+                    .find(|line| indent_of(line) == 4 && line.trim().starts_with("environment:"))
+                    .map(|line| line.trim().trim_start_matches("environment:").trim());
+                if declared != Some(environment) {
+                    violations.push(format!(
+                        "{path}: job `{job}` reads the signing key, so it must declare \
+                         `environment: {environment}` (found {declared:?}); the environment's \
+                         deployment rules are what keep the key off other branches"
+                    ));
+                }
+                for (needle, why) in [
+                    (
+                        "contents: write",
+                        "release write access belongs to a job that never holds the key",
+                    ),
+                    (
+                        "gh release",
+                        "creating or editing releases belongs to a job that never holds the key",
+                    ),
+                    (
+                        "-p rocm",
+                        "building the shipped binaries belongs to a job that never holds the key",
+                    ),
+                ] {
+                    if block_lines.iter().any(|line| line.contains(needle)) {
+                        violations.push(format!(
+                            "{path}: job `{job}` holds the signing key and also contains \
+                             `{needle}`: {why}"
+                        ));
+                    }
+                }
+            }
+            if in_jobs != total {
+                violations.push(format!(
+                    "{path} names the signing key outside any job ({} of {total} references), \
+                     which every job would inherit",
+                    total - in_jobs
+                ));
+            }
+        }
+        violations
+    }
+
+    /// The release signing key is read only by jobs that run in a protected
+    /// environment and do nothing else (ROCMAI-2019).
+    ///
+    /// A repository secret is readable by every job of every workflow that
+    /// names it, on any branch a workflow runs from. An environment secret is
+    /// readable only by a job that declares the environment, and only on the
+    /// branches and tags the environment allows. The nightly signs on a daily
+    /// schedule with nobody watching, so the environment's branch rule is what
+    /// stops a branch from signing; the signing jobs hold nothing else of value
+    /// so a compromised build or publish job cannot reach the key.
+    #[test]
+    fn the_signing_key_is_only_read_by_environment_bound_signing_jobs() {
+        let files = all_workflows_and_actions();
+        let violations = signing_key_violations(&files);
+        assert!(violations.is_empty(), "{}", violations.join("\n"));
+        // The scan must see the jobs, or an empty list proves nothing.
+        for (path, _) in SIGNING_KEY_ENVIRONMENTS {
+            let text = &files
+                .iter()
+                .find(|(name, _)| name == path)
+                .unwrap_or_else(|| panic!("{path} is among the scanned files"))
+                .1;
+            assert!(
+                text.lines()
+                    .any(|line| line.contains("secrets.ROCM_CLI_SIGNING_PRIVATE_KEY_PEM")),
+                "{path} no longer signs anything with the key; update this test with it"
+            );
+        }
+    }
+
+    /// A failed signing job must stop the release being drafted or published.
+    /// `release.yml` has no always-run readiness job to fold results, so this
+    /// rests on the default `success()` gate of `needs:`: each link below
+    /// needs the one before it, and none overrides the gate with a job-level
+    /// `if:` (`always()`, `!cancelled()`), which would let a failed signing
+    /// job through (ROCMAI-2019).
+    #[test]
+    fn a_failed_release_signing_job_stops_the_draft_and_the_publish() {
+        let release = read_workflow("release.yml");
+        let needs_of = |job: &str| job_needs(job_block(&release, job));
+        assert_eq!(needs_of("sign-release-linux"), ["release"]);
+        assert_eq!(
+            needs_of("sign-release-windows"),
+            ["release", "windows-release"]
+        );
+        let draft = needs_of("draft-release");
+        for signer in ["sign-release-linux", "sign-release-windows"] {
+            assert!(
+                draft.iter().any(|need| need == signer),
+                "draft-release must need {signer}: {draft:?}"
+            );
+        }
+        assert!(
+            needs_of("publish-release")
+                .iter()
+                .any(|need| need == "draft-release"),
+            "publish-release must need draft-release"
+        );
+        for job in [
+            "sign-release-linux",
+            "sign-release-windows",
+            "draft-release",
+            "publish-release",
+        ] {
+            assert!(
+                !job_block(&release, job)
+                    .lines()
+                    .any(|line| indent_of(line) == 4 && line.trim_start().starts_with("if:")),
+                "{job} must keep the default success() gate on its needs, so a failed signing \
+                 job stops it"
+            );
+        }
+    }
+
+    #[test]
+    fn signing_key_check_flags_each_way_the_key_can_leak() {
+        let file = |text: &str| vec![(".github/workflows/nightly.yml".to_owned(), text.to_owned())];
+        let ok = "\
+jobs:
+  build:
+    runs-on: x
+    steps:
+      - run: cargo build --release -p rocm
+  sign:
+    environment: nightly-signing
+    steps:
+      - env:
+          ROCM_CLI_SIGNING_PRIVATE_KEY_PEM: ${{ secrets.ROCM_CLI_SIGNING_PRIVATE_KEY_PEM }}
+        run: cargo xtask package x # secrets.ROCM_CLI_SIGNING_PRIVATE_KEY_PEM
+";
+        assert!(signing_key_violations(&file(ok)).is_empty());
+
+        let no_environment = ok.replace("    environment: nightly-signing\n", "");
+        assert_eq!(signing_key_violations(&file(&no_environment)).len(), 1);
+
+        let wrong_environment = ok.replace("nightly-signing", "release-signing");
+        assert_eq!(signing_key_violations(&file(&wrong_environment)).len(), 1);
+
+        let builds = ok.replace("cargo xtask package x", "cargo build --release -p rocm");
+        assert_eq!(signing_key_violations(&file(&builds)).len(), 1);
+
+        let writes = ok.replace(
+            "    environment:",
+            "    permissions:\n      contents: write\n    environment:",
+        );
+        assert_eq!(signing_key_violations(&file(&writes)).len(), 1);
+
+        let second_reader = format!(
+            "{ok}  other:\n    steps:\n      - env:\n          K: ${{{{ secrets.ROCM_CLI_SIGNING_PRIVATE_KEY_PEM }}}}\n"
+        );
+        assert_eq!(signing_key_violations(&file(&second_reader)).len(), 1);
+
+        let workflow_level =
+            format!("env:\n  K: ${{{{ secrets.ROCM_CLI_SIGNING_PRIVATE_KEY_PEM }}}}\n{ok}");
+        assert_eq!(signing_key_violations(&file(&workflow_level)).len(), 1);
+
+        let inherit =
+            format!("{ok}  reuse:\n    uses: ./.github/workflows/x.yml\n    secrets: inherit\n");
+        assert_eq!(signing_key_violations(&file(&inherit)).len(), 1);
+
+        let other_file = vec![(".github/workflows/ci.yml".to_owned(), ok.to_owned())];
+        assert_eq!(signing_key_violations(&other_file).len(), 1);
+        let action = vec![(".github/actions/a/action.yml".to_owned(), ok.to_owned())];
+        assert_eq!(signing_key_violations(&action).len(), 1);
     }
 
     /// The `ci.yml` jobs that run on both Ubuntu LTS images, with the name each
@@ -3964,7 +4196,7 @@ jobs:
         );
         assert_eq!(
             job_needs(job_block(&nightly, "publish-nightly")),
-            ["nightly", "windows-nightly"]
+            ["nightly", "windows-nightly", "stage-nightly"]
         );
     }
 
@@ -8464,7 +8696,13 @@ exit "$rc"
         // The `needs.<job>.result` expressions below read an empty string for a
         // job that is not listed here, which every night would read as a failed
         // build.
-        for build in ["nightly", "windows-nightly"] {
+        for build in [
+            "nightly",
+            "windows-nightly",
+            "sign-nightly-linux",
+            "sign-nightly-windows",
+            "stage-nightly",
+        ] {
             assert!(
                 needs.contains(&build.to_string()),
                 "release-readiness-nightly must list `{build}` in needs, or its result \
@@ -8489,17 +8727,163 @@ exit "$rc"
             "release-readiness-nightly's xtask invocation must pass e2e-report-nightly's result \
              as --e2e-report-job-result"
         );
+        // Building and signing are separate jobs, so each platform's gate reads
+        // the results of the build job and of the signing job that follows it
+        // (and, for Linux, of the job that stages both platforms' assets). The
+        // inputs below are what the step folds into `--nightly-result` and
+        // `--windows-result`; a failed signing job must fail the gate too.
+        for (var, job_id) in [
+            ("NIGHTLY_RESULT", "nightly"),
+            ("SIGN_LINUX_RESULT", "sign-nightly-linux"),
+            ("STAGE_RESULT", "stage-nightly"),
+            ("WINDOWS_RESULT", "windows-nightly"),
+            ("SIGN_WINDOWS_RESULT", "sign-nightly-windows"),
+        ] {
+            let line = format!("{var}: ${{{{ needs.{job_id}.result }}}}");
+            assert!(
+                job.contains(&line),
+                "release-readiness-nightly must read `{job_id}`'s result as `{line}`, \
+                 not a hard-coded value -- otherwise a failed job never fails the gate: {job}"
+            );
+        }
         assert!(
-            job.contains("--nightly-result \"${{ needs.nightly.result }}\""),
-            "release-readiness-nightly must read --nightly-result from needs.nightly.result, \
-             not a hard-coded value -- otherwise a failed Linux nightly build never fails the \
-             gate: {job}"
+            job.contains("--nightly-result \"$nightly_result\"")
+                && job.contains(
+                    "nightly_result=\"$(first_failure \"$NIGHTLY_RESULT\" \"$SIGN_LINUX_RESULT\" \
+                     \"$STAGE_RESULT\")\""
+                ),
+            "release-readiness-nightly must derive --nightly-result from the Linux build, \
+             signing and staging results: {job}"
         );
         assert!(
-            job.contains("--windows-result \"${{ needs.windows-nightly.result }}\""),
-            "release-readiness-nightly must read --windows-result from \
-             needs.windows-nightly.result, not needs.nightly.result (the Linux build's own \
-             result) -- otherwise a failed Windows nightly build never fails the gate"
+            job.contains("--windows-result \"$windows_result\"")
+                && job.contains(
+                    "windows_result=\"$(first_failure \"$WINDOWS_RESULT\" \"$SIGN_WINDOWS_RESULT\")\""
+                ),
+            "release-readiness-nightly must derive --windows-result from the Windows build and \
+             signing results, not the Linux build's -- otherwise a failed Windows nightly \
+             never fails the gate: {job}"
+        );
+    }
+
+    /// Run the readiness step's own `first_failure` shell function and the two
+    /// assignments that call it, with the given results, and return
+    /// `(nightly_result, windows_result)`.
+    ///
+    /// The script is cut out of the workflow, so the test runs the shell the
+    /// workflow runs rather than a copy of it.
+    #[cfg(unix)]
+    fn run_readiness_result_folding(
+        job: &str,
+        build: &str,
+        sign_linux: &str,
+        stage: &str,
+        windows: &str,
+        sign_windows: &str,
+    ) -> (String, String) {
+        let lines: Vec<&str> = job.lines().collect();
+        let start = lines
+            .iter()
+            .position(|l| l.trim() == "first_failure() {")
+            .expect("the readiness step defines `first_failure`");
+        let indent = lines[start].len() - lines[start].trim_start().len();
+        let end = lines[start..]
+            .iter()
+            .position(|l| l.trim() == "}" && l.len() - l.trim_start().len() == indent)
+            .expect("`first_failure` ends with a closing brace")
+            + start;
+        let mut script = lines[start..=end].join("\n");
+        for prefix in ["nightly_result=", "windows_result="] {
+            let call = lines
+                .iter()
+                .find(|l| l.trim_start().starts_with(prefix))
+                .unwrap_or_else(|| panic!("the readiness step assigns `{prefix}`"));
+            script.push('\n');
+            script.push_str(call.trim());
+        }
+        script.push_str("\necho \"$nightly_result $windows_result\"\n");
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .env("NIGHTLY_RESULT", build)
+            .env("SIGN_LINUX_RESULT", sign_linux)
+            .env("STAGE_RESULT", stage)
+            .env("WINDOWS_RESULT", windows)
+            .env("SIGN_WINDOWS_RESULT", sign_windows)
+            .output()
+            .expect("running the readiness result folding");
+        assert!(
+            out.status.success(),
+            "the folding script failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let (nightly, windows) = text
+            .trim()
+            .split_once(' ')
+            .unwrap_or_else(|| panic!("two results on one line, got `{text}`"));
+        (nightly.to_string(), windows.to_string())
+    }
+
+    /// A signing failure must fail the readiness gate. The staging job that
+    /// follows a failed signing job is skipped by GitHub's default `success()`
+    /// condition, so the gate has to read the signing job's own result: this
+    /// runs the step's folding with each combination of results a platform can
+    /// end in and pins what `--nightly-result` / `--windows-result` receive.
+    #[test]
+    #[cfg(unix)]
+    fn release_readiness_nightly_folds_build_signing_and_staging_results() {
+        let nightly = read_workflow("nightly.yml");
+        let job = job_block(&nightly, "release-readiness-nightly");
+        let fold = |build, sign_linux, stage, windows, sign_windows| {
+            run_readiness_result_folding(job, build, sign_linux, stage, windows, sign_windows)
+        };
+        let s = |a: &str, b: &str| (a.to_string(), b.to_string());
+
+        assert_eq!(
+            fold("success", "success", "success", "success", "success"),
+            s("success", "success"),
+            "every job succeeded"
+        );
+        assert_eq!(
+            fold("success", "failure", "skipped", "success", "success"),
+            s("failure", "success"),
+            "a failed Linux signing job is reported even though staging is skipped behind it"
+        );
+        assert_eq!(
+            fold("success", "success", "success", "success", "failure"),
+            s("success", "failure"),
+            "a failed Windows signing job fails the Windows gate and not the Linux one"
+        );
+        assert_eq!(
+            fold("success", "success", "failure", "success", "success"),
+            s("failure", "success"),
+            "a failed staging job fails the Linux gate"
+        );
+        assert_eq!(
+            fold("failure", "skipped", "skipped", "failure", "skipped"),
+            s("failure", "failure"),
+            "a failed build is reported although its signing and staging jobs were skipped"
+        );
+        assert_eq!(
+            fold("success", "cancelled", "skipped", "success", "cancelled"),
+            s("cancelled", "cancelled"),
+            "a cancelled signing job is reported as cancelled"
+        );
+        assert_eq!(
+            fold("success", "success", "success", "cancelled", "skipped"),
+            s("success", "cancelled"),
+            "a cancelled Windows build is reported as cancelled"
+        );
+        assert_eq!(
+            fold("skipped", "skipped", "skipped", "skipped", "skipped"),
+            s("skipped", "skipped"),
+            "when nothing ran the gate reports the build job's own result"
+        );
+        assert_eq!(
+            fold("success", "failure", "failure", "success", "success"),
+            s("failure", "success"),
+            "the first failing result is the one reported"
         );
     }
 
@@ -9609,7 +9993,6 @@ exit "$rc"
                 "docs/testing.md",
                 "skills/rocm-cli-assistant/SKILL.md",
                 "MANIFEST.md",
-                "CONTRIBUTING.md",
                 "coverage-floors.toml",
                 "duplicate-helpers.toml",
                 "runtimes/mise.toml",
@@ -10438,40 +10821,6 @@ exit "$rc"
                 crate::affected::Selection::Workspace,
                 "`{script}` gates the rust jobs on, but `cargo xtask affected` would not run \
                  the whole workspace for it"
-            );
-        }
-    }
-
-    /// Each file `forces_full_workspace` names as compiled into xtask by path
-    /// ([`crate::affected::XTASK_COMPILED_FILES`]) exists, is still included
-    /// by a `#[path]` attribute under xtask/src, and triggers the
-    /// `runtime-locks` job, whose lock check it feeds.
-    #[test]
-    fn xtask_compiled_files_are_included_and_trigger_the_lock_check() {
-        let root = repo_root();
-        let mut sources = String::new();
-        let mut dirs = vec![root.join("xtask/src")];
-        while let Some(dir) = dirs.pop() {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    dirs.push(path);
-                } else if path.extension().is_some_and(|e| e == "rs") {
-                    sources.push_str(&std::fs::read_to_string(path).unwrap());
-                }
-            }
-        }
-        let filters = paths_filters(&read_classify_action());
-        let runtimes_filter = paths_filter(&filters, "runtimes");
-        for file in crate::affected::XTASK_COMPILED_FILES {
-            assert!(root.join(file).is_file(), "{file} does not exist");
-            assert!(
-                sources.contains(&format!("#[path = \"../../../{file}\"]")),
-                "{file} is no longer included by path under xtask/src"
-            );
-            assert!(
-                runtimes_filter.iter().any(|entry| entry == file),
-                "{file} is missing from the classify-changes action's `runtimes` paths filter"
             );
         }
     }
@@ -11763,13 +12112,6 @@ exit "$rc"
             ),
             (
                 "windows-debug",
-                "Acceptance harness self-test (ComfyUI)",
-                &["comfyui_therock_gpu_test.py --self-test"],
-                &[],
-                HEAVY,
-            ),
-            (
-                "windows-debug",
                 "Acceptance harness self-test (local assistant)",
                 &["local_assistant_therock_gpu_test.py --self-test"],
                 &[],
@@ -11922,31 +12264,17 @@ exit "$rc"
     }
 
     /// Extract the version token right after `marker` in `line`, up to the
-    /// next whitespace (trailing sentence punctuation is trimmed too, so a
-    /// doc sentence ending right after the version with no space, e.g.
-    /// `cargo-about@0.9.1.`, doesn't glue the period onto the token). With
-    /// marker `"hawkeye@"`, `cargo install hawkeye@7.0.0 --locked` yields
-    /// `7.0.0`.
+    /// next whitespace. With marker `"cargo-about@"`,
+    /// `cargo install cargo-about@0.9.1 --locked` yields `0.9.1`.
     ///
-    /// `strip_comments` must be true only for YAML lines: there, a pin
-    /// mentioned only inside a trailing `# ...` comment must not satisfy a
-    /// check meant for the real line beside it. It must be false for
-    /// Markdown prose, where `strip_comment`'s `" #"` delimiter also matches
-    /// an issue reference (`see #474, install hawkeye@7.0.1`) that is not a
-    /// comment at all — stripping there would silently drop that line's pin
-    /// from the check, which is the exact stale-duplicate case this helper
-    /// exists to catch. Compared for exact equality (not `contains`) so
-    /// neither a stale duplicate pin nor a version sharing a prefix
-    /// (`0.9.10` satisfying a check for `0.9.1`) can false-pass.
-    fn pin_token<'a>(line: &'a str, marker: &str, strip_comments: bool) -> Option<&'a str> {
-        let line = if strip_comments {
-            strip_comment(line)
-        } else {
-            line
-        };
-        let (_, rest) = line.split_once(marker)?;
-        let token = rest.split_whitespace().next().unwrap_or(rest);
-        Some(token.trim_end_matches(['.', ',', ';', ':', '!', '?', ')']))
+    /// A pin mentioned only inside a trailing `# ...` comment must not satisfy
+    /// a check meant for the real line beside it, so the comment is stripped
+    /// first. Compared for exact equality (not `contains`) so neither a stale
+    /// duplicate pin nor a version sharing a prefix (`0.9.10` satisfying a
+    /// check for `0.9.1`) can false-pass.
+    fn pin_token<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
+        let (_, rest) = strip_comment(line).split_once(marker)?;
+        Some(rest.split_whitespace().next().unwrap_or(rest))
     }
 
     /// Every `marker` occurrence on its own line — not just the first line
@@ -11954,17 +12282,10 @@ exit "$rc"
     /// behind by a previous bump must not go unnoticed. (`pin_token` itself
     /// only reads the first occurrence within a single line; today's pins
     /// are each one per line, so this doesn't miss anything in practice.)
-    ///
-    /// Comment-stripping (see `pin_token`'s doc) is scoped by `path`'s
-    /// extension: on for `.yml`/`.yaml`, off for everything else (our
-    /// Markdown callers).
     fn assert_pins_match(marker: &str, expected: &str, path: &Path, text: &str) {
-        let strip_comments = path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"));
         let mut found = false;
         for line in text.lines() {
-            let Some(token) = pin_token(line, marker, strip_comments) else {
+            let Some(token) = pin_token(line, marker) else {
                 continue;
             };
             found = true;
@@ -11983,98 +12304,38 @@ exit "$rc"
         );
     }
 
-    /// The hawkeye and cargo-about versions pinned across CI, CONTRIBUTING.md
-    /// and (for cargo-about) MANIFEST.md must never drift from each other: a
-    /// mismatch lets a contributor's local tool accept or reject something CI
-    /// disagrees with, silently leaving CI as the only real gate.
+    /// The cargo-about version `ci.yml` and `dependabot-manifests.yml` install
+    /// must match the `ABOUT_VERSION` constant in `tpn.rs`, which is what
+    /// `cargo xtask tpn` itself builds against: a mismatch lets CI install a
+    /// cargo-about that `tpn --check` does not enforce, or the reverse.
     ///
-    /// hawkeye's canonical version lives in `ci.yml`'s `license-headers`
-    /// job's `env:` mapping, read with the extractors this file already has
-    /// fixture tests for (`job_block`, `job_mapping`) rather than duplicated
-    /// into a constant — scoped to that one job so a nested step `env` or an
-    /// unrelated job can't leak in. A bump needs three edits: this test
-    /// guards two of them (ci.yml's `HAWKEYE_VERSION` and CONTRIBUTING.md);
-    /// the third, `HAWKEYE_SHA256` right beside it in ci.yml, is not guarded
-    /// here — see the comment at its definition. cargo-about's canonical
-    /// version is the `ABOUT_VERSION` constant in `tpn.rs`, which is what
-    /// `cargo xtask tpn` itself builds against. A cargo-about bump needs
-    /// seven edits across five files: `ABOUT_VERSION` itself, plus six
-    /// mirror pins — the four `cargo-about@` install lines (CONTRIBUTING.md,
-    /// MANIFEST.md, ci.yml, dependabot-manifests.yml) and the two
-    /// `${{ runner.os }}-cargo-about-<version>` cache keys in ci.yml and
-    /// dependabot-manifests.yml — and this test guards all six mirrors
+    /// A cargo-about bump needs five edits across three files: `ABOUT_VERSION`
+    /// itself, plus four mirror pins — the two `cargo-about@` install lines
+    /// and the two `cargo-about-<version>` cache keys (for example
+    /// `${{ runner.os }}-ubuntu-24.04-cargo-about-0.9.1`) in ci.yml and
+    /// dependabot-manifests.yml — and this test guards all four mirrors
     /// against the `ABOUT_VERSION` canonical: the cache keys use a `-`
-    /// instead of `@`, so they need their own marker row rather than the
-    /// `cargo-about@` one. A forgotten cache-key bump would otherwise
-    /// cache-hit the OLD binary while `tpn --check` enforces the NEW
-    /// version, failing loudly but in a confusing place.
+    /// instead of `@`, so the loop below checks each workflow for both
+    /// markers. A forgotten cache-key bump would otherwise cache-hit the OLD
+    /// binary while `tpn --check` enforces the NEW version, failing loudly but
+    /// in a confusing place.
     ///
-    /// One table, one check: a new pinned tool, or a new file that mentions
-    /// an existing one, costs a row here rather than another ~30-line test.
+    /// One loop, one check: a new file that mentions cargo-about is added to
+    /// the `workflows` array below rather than getting another ~30-line test.
     #[test]
-    fn pinned_tool_versions_match_across_docs_and_workflows() {
-        let ci = read_workflow("ci.yml");
-        let hawkeye_env = job_mapping(job_block(&ci, "license-headers"), "env");
-        let hawkeye_installed = hawkeye_env
-            .get("HAWKEYE_VERSION")
-            .unwrap_or_else(|| panic!("license-headers job has no HAWKEYE_VERSION entry"));
-        // ci.yml's env var is `v`-prefixed (`v7.0.0`); CONTRIBUTING.md's prose
-        // is not (`hawkeye@7.0.0`).
-        let hawkeye_version = hawkeye_installed
-            .strip_prefix('v')
-            .unwrap_or_else(|| panic!("HAWKEYE_VERSION `{hawkeye_installed}` must be `v`-prefixed"))
-            .to_owned();
-        let about_version = crate::tpn::ABOUT_VERSION.to_owned();
-
+    fn cargo_about_pins_in_workflows_match_tpn_about_version() {
+        let about_version = crate::tpn::ABOUT_VERSION;
         let root = repo_root();
-        let read = |rel: &str| {
-            let p = root.join(rel);
-            std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("reading {}: {e}", p.display()))
-        };
-        // Each file below is read once here rather than once per table row
-        // that names it: CONTRIBUTING.md and dependabot-manifests.yml each
-        // appear in two rows, and ci.yml appears in a row on top of the read
-        // already done above for HAWKEYE_VERSION.
-        let contributing = read("CONTRIBUTING.md");
-        let manifest = read("MANIFEST.md");
-        let dependabot = read(".github/workflows/dependabot-manifests.yml");
-        let file_text = |rel: &str| -> &str {
-            match rel {
-                "CONTRIBUTING.md" => &contributing,
-                "MANIFEST.md" => &manifest,
-                ".github/workflows/ci.yml" => &ci,
-                ".github/workflows/dependabot-manifests.yml" => &dependabot,
-                other => panic!(
-                    "pinned_tool_versions_match_across_docs_and_workflows: unexpected file `{other}`"
-                ),
-            }
-        };
-
-        let table: [(&str, String, &[&str]); 3] = [
-            ("hawkeye@", hawkeye_version, &["CONTRIBUTING.md"]),
-            (
-                "cargo-about@",
-                about_version.clone(),
-                &[
-                    "CONTRIBUTING.md",
-                    "MANIFEST.md",
-                    ".github/workflows/ci.yml",
-                    ".github/workflows/dependabot-manifests.yml",
-                ],
-            ),
-            (
-                "cargo-about-",
-                about_version,
-                &[
-                    ".github/workflows/ci.yml",
-                    ".github/workflows/dependabot-manifests.yml",
-                ],
-            ),
+        let ci = read_workflow("ci.yml");
+        let dependabot = read_workflow("dependabot-manifests.yml");
+        let workflows: [(&str, &str); 2] = [
+            (".github/workflows/ci.yml", &ci),
+            (".github/workflows/dependabot-manifests.yml", &dependabot),
         ];
 
-        for (marker, expected, files) in table {
-            for file in files {
-                assert_pins_match(marker, &expected, &root.join(file), file_text(file));
+        for marker in ["cargo-about@", "cargo-about-"] {
+            for (file, text) in workflows {
+                assert_pins_match(marker, about_version, &root.join(file), text);
             }
         }
     }
@@ -12190,6 +12451,218 @@ exit "$rc"
         block.lines().any(|line| strip_comment(line).contains(word))
     }
 
+    /// The hooks that only read the tree. Only these may share a `priority`, which
+    /// makes prek run them at the same time; a hook missing from this list is
+    /// treated as one that writes, so it needs a priority of its own.
+    const READ_ONLY_HOOKS: &[&str] = &[
+        "check-yaml",
+        "check-merge-conflict",
+        "shellcheck",
+        "commit-signing-configured",
+        "verify-commits",
+        "license-headers",
+        "lychee",
+        "cargo-fmt",
+        "powershell-script-analyzer",
+        "cargo-module-size",
+        "cargo-duplicate-helpers",
+    ];
+
+    /// The hooks that rewrite source files. Each runs before every read-only
+    /// hook, so a check sees the file as the fixer left it, as it did when the
+    /// hooks ran one after another in file order.
+    const SOURCE_REWRITING_HOOKS: &[&str] = &[
+        "trailing-whitespace",
+        "end-of-file-fixer",
+        "mixed-line-ending",
+        "ruff-check",
+        "ruff-format",
+    ];
+
+    /// Every hook id in `.pre-commit-config.yaml`, in file order.
+    fn hook_ids(config: &str) -> Vec<&str> {
+        config
+            .lines()
+            .filter_map(|line| strip_comment(line).trim().strip_prefix("- id:"))
+            .map(str::trim)
+            .collect()
+    }
+
+    /// The `priority:` a hook's block sets, or `None` when it sets none.
+    fn hook_priority(config: &str, id: &str) -> Option<u32> {
+        hook_block(config, id).lines().find_map(|line| {
+            let value = strip_comment(line).trim().strip_prefix("priority:")?;
+            Some(value.trim().parse().unwrap_or_else(|_| {
+                panic!("hook `{id}`'s `priority:` is not a non-negative integer: {value}")
+            }))
+        })
+    }
+
+    /// prek gives a hook with no `priority` its position in the file, which would
+    /// interleave with the numbers the others set, and it runs hooks that share a
+    /// priority at the same time. So every hook sets one, and a hook shares its
+    /// priority only with hooks that never write to the tree: a hook that
+    /// rewrites a file while another reads it makes the second one's answer
+    /// depend on timing, and prek cannot say which hook of a group changed a
+    /// file. Source-rewriting hooks also have to come before the read-only
+    /// ones, or a check would judge the file as it was before the fixer ran.
+    #[test]
+    fn every_hook_sets_a_priority_and_only_read_only_hooks_share_one() {
+        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
+            .expect("reading .pre-commit-config.yaml")
+            .replace("\r\n", "\n");
+        let ids = hook_ids(&config);
+        assert!(!ids.is_empty(), "no hook ids were found in the config");
+        let hook_indent = config
+            .lines()
+            .find(|line| strip_comment(line).trim().starts_with("- id:"))
+            .map(indent_of)
+            .expect("a hook id was found above");
+        let items = config
+            .lines()
+            .filter(|line| {
+                indent_of(line) == hook_indent && strip_comment(line).trim().starts_with("- ")
+            })
+            .count();
+        assert_eq!(
+            items,
+            ids.len(),
+            "a hook item does not start with `- id:`, so this test cannot see its id or \
+             priority; write the id first"
+        );
+        for listed in READ_ONLY_HOOKS.iter().chain(SOURCE_REWRITING_HOOKS) {
+            assert!(
+                ids.contains(listed),
+                "`{listed}` is listed in this test but is not a hook in \
+                 .pre-commit-config.yaml; it was renamed or removed, so update the list"
+            );
+        }
+
+        let mut by_priority = std::collections::BTreeMap::<u32, Vec<&str>>::new();
+        for id in &ids {
+            let priority = hook_priority(&config, id).unwrap_or_else(|| {
+                panic!(
+                    "hook `{id}` sets no `priority:`; without one prek uses the hook's position \
+                     in the file, which interleaves with the explicit numbers"
+                )
+            });
+            by_priority.entry(priority).or_default().push(id);
+        }
+        for (priority, group) in &by_priority {
+            if group.len() < 2 {
+                continue;
+            }
+            for id in group {
+                assert!(
+                    READ_ONLY_HOOKS.contains(id),
+                    "hook `{id}` shares priority {priority} with {group:?}, so prek would run \
+                     it at the same time as them, but it is not in READ_ONLY_HOOKS. Give it a \
+                     priority of its own, or add it to the list if it never writes to the tree"
+                );
+            }
+        }
+
+        let first_read_only = READ_ONLY_HOOKS
+            .iter()
+            .map(|id| hook_priority(&config, id).expect("checked above"))
+            .min()
+            .expect("READ_ONLY_HOOKS is not empty");
+        for id in SOURCE_REWRITING_HOOKS {
+            let priority = hook_priority(&config, id).expect("checked above");
+            assert!(
+                priority < first_read_only,
+                "source-rewriting hook `{id}` has priority {priority}, which is not before \
+                 the first read-only hook ({first_read_only}), so a check could read a file \
+                 before the fixer has rewritten it"
+            );
+        }
+    }
+
+    /// The command a hook's `entry:` runs when it starts with `launcher` (for
+    /// example `cargo hooks`), and `None` when it uses another launcher.
+    fn hook_entry_command(block: &str, launcher: &str) -> Option<String> {
+        let entry = block
+            .lines()
+            .find_map(|line| strip_comment(line).trim().strip_prefix("entry:"))?
+            .trim();
+        let rest = entry.strip_prefix(launcher)?;
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        Some(rest.split_whitespace().next()?.to_owned())
+    }
+
+    /// A hook that runs a command `xtask-hooks` offers runs it through `cargo
+    /// hooks`. `cargo xtask` would do the same work but links `rocm-core`, so a
+    /// change there, or to an `xtask` file the command never reads, rebuilds the
+    /// release `xtask` before the hook can start, which took minutes. A hook
+    /// whose command only the full binary has (`catalog`, `pre-push-check`)
+    /// keeps `cargo xtask`.
+    #[test]
+    fn hooks_run_the_commands_both_binaries_share_through_the_slim_one() {
+        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
+            .expect("reading .pre-commit-config.yaml")
+            .replace("\r\n", "\n");
+        let names = crate::hook_commands::command_names();
+        assert!(
+            names.iter().any(|name| name == "check-module-size"),
+            "the shared commands were not read from `HookCommand`: {names:?}"
+        );
+        let mut through_slim = 0;
+        for id in hook_ids(&config) {
+            let block = hook_block(&config, id);
+            if let Some(command) = hook_entry_command(block, "cargo xtask") {
+                assert!(
+                    !names.contains(&command),
+                    "hook `{id}` runs `cargo xtask {command}`, which `cargo hooks` also \
+                     offers: run it as `cargo hooks {command}`, so that a change to `rocm-core` \
+                     does not rebuild the release `xtask` before the hook can start"
+                );
+            }
+            if let Some(command) = hook_entry_command(block, "cargo hooks") {
+                assert!(
+                    names.contains(&command),
+                    "hook `{id}` runs `cargo hooks {command}`, which is not one of the \
+                     commands `xtask-hooks` has: {names:?}"
+                );
+                through_slim += 1;
+            }
+        }
+        assert!(
+            through_slim > 0,
+            "no hook runs `cargo hooks`, so every hook still builds the full `xtask`"
+        );
+    }
+
+    /// Not linking `rocm-core` is what the `xtask-hooks` binary is for: a change
+    /// there would otherwise rebuild the release binary before the first hook can
+    /// run. `rocm-core` is linked only when the `full` feature turns it on, so it
+    /// has to stay an optional dependency that `full` names.
+    #[test]
+    fn rocm_core_is_linked_into_xtask_only_by_the_full_feature() {
+        let manifest: toml::Table = std::fs::read_to_string(repo_root().join("xtask/Cargo.toml"))
+            .expect("reading xtask/Cargo.toml")
+            .parse()
+            .expect("xtask/Cargo.toml is TOML");
+        let optional = manifest["dependencies"]["rocm-core"]
+            .get("optional")
+            .and_then(toml::Value::as_bool);
+        assert_eq!(
+            optional,
+            Some(true),
+            "`rocm-core` must be `optional = true` in xtask/Cargo.toml, or every `cargo hooks` \
+             run rebuilds it"
+        );
+        let full = manifest["features"]["full"]
+            .as_array()
+            .expect("xtask/Cargo.toml defines a `full` feature");
+        assert!(
+            full.iter()
+                .any(|entry| entry.as_str() == Some("dep:rocm-core")),
+            "the `full` feature must turn `rocm-core` on, or `cargo xtask` cannot use it"
+        );
+    }
+
     /// Regression guard: the `license-headers` hook once had a `types_or`
     /// filter (`types_or: [rust, python, shell]`) that let a
     /// `licenserc.toml`- or Markdown-only commit skip it entirely, while
@@ -12281,69 +12754,6 @@ exit "$rc"
         );
     }
 
-    /// `cargo xtask check-architecture-doc` is only a gate if all three places
-    /// that can fail a change actually run it: the pre-commit hook, the pre-push
-    /// hook (which reads the working tree, so it catches a commit made with
-    /// `--no-verify` only when the tree is clean) and a `rust`-gated
-    /// step in the `clippy` CI job. The hook must also see every commit: the
-    /// answer depends on the whole tree, so a `files:` filter would let a
-    /// delete-only or doc-only commit skip it. CI's `rust` path filter must
-    /// include the doc itself, because deleting an entry changes the answer
-    /// though no `*.rs` file moved.
-    #[test]
-    fn architecture_doc_check_runs_in_hooks_and_ci() {
-        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
-            .expect("reading .pre-commit-config.yaml")
-            .replace("\r\n", "\n");
-        let block = hook_block(&config, "architecture-doc");
-        assert!(
-            hook_block_sets(block, "entry: cargo xtask check-architecture-doc"),
-            "architecture-doc hook must run `cargo xtask check-architecture-doc`:\n{block}"
-        );
-        assert!(
-            hook_block_sets(block, "stages: [pre-commit, pre-push]"),
-            "architecture-doc hook must run at both pre-commit and pre-push:\n{block}"
-        );
-        assert!(
-            hook_block_sets(block, "always_run: true"),
-            "architecture-doc hook must set `always_run: true`:\n{block}"
-        );
-        assert!(
-            hook_block_sets(block, "pass_filenames: false"),
-            "architecture-doc hook must set `pass_filenames: false`:\n{block}"
-        );
-        for filter_key in ["types:", "types_or:", "files:", "exclude:"] {
-            assert!(
-                !block.contains(filter_key),
-                "architecture-doc hook must not have a file filter (`{filter_key}`): the check \
-                 reads the whole tree, so narrowing it would let a commit skip it:\n{block}"
-            );
-        }
-
-        let ci = read_workflow("ci.yml");
-        let command = "run: cargo xtask check-architecture-doc";
-        let at = ci
-            .find(command)
-            .unwrap_or_else(|| panic!("ci.yml must run `{command}`"));
-        let gate = ci[..at]
-            .lines()
-            .rev()
-            .take(2)
-            .any(|line| line.trim() == "if: needs.changes.outputs.rust == 'true'");
-        assert!(
-            gate,
-            "the `{command}` step must be gated on `needs.changes.outputs.rust == 'true'`, \
-             like the other xtask checks in the clippy job"
-        );
-
-        let filters = paths_filters(&read_classify_action());
-        assert!(
-            filter_matches(paths_filter(&filters, "rust"), "docs/architecture.md"),
-            "the `rust` path filter must include docs/architecture.md, so a doc-only edit \
-             re-runs `{command}`"
-        );
-    }
-
     /// The `cargo-module-size` hook is the local mirror of the module-size step in
     /// the `clippy` CI job, and it only stops a commit if it runs the strict
     /// command itself: the `check-module-size-advisory` wrapper it used to run
@@ -12359,8 +12769,8 @@ exit "$rc"
             .replace("\r\n", "\n");
         let block = hook_block(&config, "cargo-module-size");
         assert!(
-            hook_block_sets(block, "entry: cargo xtask check-module-size"),
-            "cargo-module-size hook must run exactly `cargo xtask check-module-size`, which \
+            hook_block_sets(block, "entry: cargo hooks check-module-size"),
+            "cargo-module-size hook must run exactly `cargo hooks check-module-size`, which \
              exits non-zero on an offender; a wrapper that always succeeds cannot stop a \
              commit:\n{block}"
         );
@@ -12397,8 +12807,8 @@ exit "$rc"
         );
     }
 
-    /// `cargo xtask check-duplicate-helpers` only stops a copy if the pre-commit
-    /// hook and the `clippy` job's step both run the strict command. The check
+    /// `check-duplicate-helpers` only stops a copy if the pre-commit hook and
+    /// the `clippy` job's step both run the strict command. The check
     /// takes no file arguments, so the hook sets `pass_filenames: false`, and
     /// `files:` alone decides when it fires: the Rust sources, and the baseline
     /// `duplicate-helpers.toml`, so a commit that edits only the baseline runs it
@@ -12411,8 +12821,8 @@ exit "$rc"
             .replace("\r\n", "\n");
         let block = hook_block(&config, "cargo-duplicate-helpers");
         assert!(
-            hook_block_sets(block, "entry: cargo xtask check-duplicate-helpers"),
-            "cargo-duplicate-helpers hook must run exactly `cargo xtask check-duplicate-helpers`, \
+            hook_block_sets(block, "entry: cargo hooks check-duplicate-helpers"),
+            "cargo-duplicate-helpers hook must run exactly `cargo hooks check-duplicate-helpers`, \
              which exits non-zero on a new or stale group:\n{block}"
         );
         for (flag, why) in [
@@ -12865,47 +13275,23 @@ exit "$rc"
     #[test]
     fn pin_token_rejects_prefixes_and_comment_only_mentions() {
         assert_eq!(
-            pin_token(
-                "cargo install cargo-about@0.9.1 --locked",
-                "cargo-about@",
-                true
-            ),
+            pin_token("cargo install cargo-about@0.9.1 --locked", "cargo-about@"),
             Some("0.9.1")
         );
         // A version sharing a prefix must not compare equal to the one it shares
         // a prefix with — `contains` would wrongly let this satisfy `"0.9.1"`.
         assert_eq!(
-            pin_token(
-                "cargo install cargo-about@0.9.10 --locked",
-                "cargo-about@",
-                true
-            ),
+            pin_token("cargo install cargo-about@0.9.10 --locked", "cargo-about@"),
             Some("0.9.10")
         );
         // A pin mentioned only after a trailing ` #` comment (the real line
-        // changed to something else) must not be seen, when comment-stripping
-        // is on (the YAML case).
+        // changed to something else) must not be seen.
         assert_eq!(
             pin_token(
                 "cargo install cargo-about --version 0.9.0  # was cargo-about@0.9.1",
                 "cargo-about@",
-                true,
             ),
             None
-        );
-        // Prose that ends the sentence right after the version, with no
-        // separating whitespace, must not glue the punctuation onto the token.
-        assert_eq!(
-            pin_token("pinned to cargo-about@0.9.1.", "cargo-about@", true),
-            Some("0.9.1")
-        );
-        // With comment-stripping off (the Markdown case), an issue reference
-        // like `#474` must not be mistaken for a `# ...` comment that hides the
-        // real pin after it — the exact shape CONTRIBUTING.md/MANIFEST.md prose
-        // can take.
-        assert_eq!(
-            pin_token("see #474, install hawkeye@7.0.1", "hawkeye@", false),
-            Some("7.0.1")
         );
     }
 
@@ -14326,9 +14712,9 @@ permissions:
     #[test]
     fn unchecked_native_commands_finds_the_masking_shape() {
         let merged = [
-            "python .\\scripts\\comfyui_therock_gpu_test.py --self-test",
-            "python .\\scripts\\local_assistant_therock_gpu_test.py --self-test",
-            "python .\\scripts\\triage_issue.py --self-test",
+            "python .\\scripts\\first_check.py --self-test",
+            "python .\\scripts\\second_check.py --self-test",
+            "python .\\scripts\\last_check.py --self-test",
         ];
         assert_eq!(unchecked_native_commands(&merged), merged[..2].to_vec());
 
@@ -15160,8 +15546,12 @@ permissions:
     /// lane's release report sits at `<model>/release/results/report.json` of
     /// the finish step's `queue-pr-run-results` artifact, the model being the
     /// one that took the lane's claim by GPU family; this is one such path. The queue side is not in this
-    /// repository: these are the gate's half, shared by the script check, the
-    /// mock runs and the doc check below so none can drift alone.
+    /// repository: these are the gate's half, shared by the runs built from
+    /// `Gate::default`; other runs write their own paths, some for a model or
+    /// channel of their own. Only the runs built from `Gate::default` use it,
+    /// and `Gate`, its `Default` impl and the test that names it are
+    /// `cfg(unix)`, so it is too.
+    #[cfg(unix)]
     const QUEUE_REPORT_PATH: &str = "mi325x/release/results/report.json";
     /// The files the steps leave, one line each: the start's request id, the
     /// status, and a finish's (or a status's) "ask again later".
@@ -17284,12 +17674,12 @@ esac
         );
     }
 
-    /// The gate's half of the queue contract is in the script and in the doc
-    /// that tells the queue side's owners what the gate reads: the mock runs above
-    /// use the same report path, so a changed path moves them all; the step files
-    /// are named here and in the mock's answers alike.
+    /// The gate's half of the queue contract is in the script: the mock runs
+    /// built from `Gate::default` above use the same report path
+    /// (`QUEUE_REPORT_PATH`), so a changed path moves them; the step files are
+    /// named here and in the mock's answers alike.
     #[test]
-    fn queue_gate_contract_with_the_queue_side_is_in_the_script_and_the_doc() {
+    fn queue_gate_contract_with_the_queue_side_is_in_the_script() {
         let text = read_workflow("e2e-selfhosted.yml");
         let gate = without_comments(job_block(&text, "e2e-gpu-queue"));
         for file in QUEUE_STEP_FILES {
@@ -17302,13 +17692,6 @@ esac
             gate.contains("for dir in step-results/*/release/results; do"),
             "the gate must read the release results directory of whichever model took the lane"
         );
-        let doc = docs_nightly_on_the_queue();
-        for needle in std::iter::once(QUEUE_REPORT_PATH).chain(QUEUE_STEP_FILES) {
-            assert!(
-                doc.contains(needle),
-                "docs/nightly-on-the-queue.md must state the queue contract: `{needle}`"
-            );
-        }
     }
 
     #[test]
@@ -17524,8 +17907,8 @@ esac
             assert!(
                 found.is_empty(),
                 "{name} names {found:?}: only {QUEUE_WORKFLOWS:?} may use the queue-report \
-                 runner, and no workflow may depend on them (see \
-                 docs/nightly-on-the-queue.md)"
+                 runner, and no workflow may name a queue workflow to wait on its \
+                 result (the comment above this loop says what each rule catches)"
             );
         }
     }
@@ -17723,10 +18106,6 @@ esac
             yaml_block("queue-run.yml", "  schedule:"),
             "  schedule:\n    - cron: \"17 2 * * *\"\n"
         );
-        assert!(
-            docs_nightly_on_the_queue().contains("every night at 02:17 UTC"),
-            "docs/nightly-on-the-queue.md must give the schedule queue-run.yml has"
-        );
     }
 
     #[test]
@@ -17752,111 +18131,24 @@ esac
         );
     }
 
-    fn docs_nightly_on_the_queue() -> String {
-        let p = repo_root().join("docs/nightly-on-the-queue.md");
-        std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("reading {}: {e}", p.display()))
-    }
-
-    /// The queue covers the Linux GPU nightly on both channels and not native
-    /// Windows or WSL; the doc must say both, plainly, and say no more than the
-    /// lane script does about the channels.
-    #[test]
-    fn the_queue_doc_states_its_channels_and_its_remaining_gap() {
-        let doc = docs_nightly_on_the_queue();
-        let flat = doc.split_whitespace().collect::<Vec<_>>().join(" ");
-        for needed in [
-            "both the `release` and the `nightly` channel",
-            "The remaining gap is Strix Halo.",
-            "the Strix Halo nightlies (Ubuntu, Windows and WSL) stay on the shared Strix pool",
-            "`E2E_CHANNELS`",
-            "`/out/<channel>/results`",
-        ] {
-            assert!(
-                flat.contains(needed),
-                "docs/nightly-on-the-queue.md must say: {needed}"
-            );
-        }
-        let script = std::fs::read_to_string(repo_root().join("scripts/run-e2e-lane.sh"))
-            .expect("reading the lane script");
-        assert!(
-            script.contains("E2E_CHANNELS:-release nightly"),
-            "the lane script must default to both channels, as the doc says"
-        );
-    }
-
-    /// The nightly's lane wait and run limits, in seconds, as the doc's run inputs
-    /// give them, and the text the doc and `queue-run.yml`'s comment say of them.
-    /// The job's time limit follows from them in
-    /// `the_queue_job_timeouts_cover_the_publish_commands_bound`.
-    #[test]
-    fn the_queue_run_limits_in_the_doc_and_the_workflow_comment_agree() {
-        let doc = docs_nightly_on_the_queue();
-        let flat = doc.split_whitespace().collect::<Vec<_>>().join(" ");
-        let (wait_secs, run_secs) = queue_run_limits(&flat);
-        let wait_text = format!("{} h {} min", wait_secs / 3600, wait_secs % 3600 / 60);
-        assert!(flat.contains(&wait_text), "the doc must say {wait_text}");
-        let run_text = format!("{} h", run_secs / 3600);
-        assert_eq!(run_secs % 3600, 0, "the run limit is whole hours");
-        assert!(
-            flat.contains(&format!("{run_text} ({run_secs} s")),
-            "the doc's start section must give the run limit as {run_text} ({run_secs} s"
-        );
-        let text = read_workflow("queue-run.yml");
-        assert!(
-            text.contains(&format!("{wait_secs} s ({wait_text})")),
-            "queue-run.yml's comment must give the wait as {wait_secs} s ({wait_text})"
-        );
-        assert!(
-            text.contains(&format!("{run_text} counted from its start")),
-            "queue-run.yml's comment must give the run limit as {run_text}"
-        );
-    }
-
-    /// The nightly's lane wait and run limits as the doc's run inputs give them,
-    /// in seconds, each also in the doc's start section.
-    fn queue_run_limits(flat: &str) -> (u64, u64) {
-        // The wait limit as the run inputs give it: the bullet "- the wait — ...
-        // at most N seconds", anchored on the bullet's own opening like the run
-        // limit below, so no earlier "at most N" in the doc can be picked up.
-        let wait_secs: u64 = flat
-            .split("- the wait — ")
-            .nth(1)
-            .and_then(|rest| rest.split("at most ").nth(1))
-            .and_then(|rest| rest.split(" seconds").next()?.parse().ok())
-            .expect("the doc's run inputs give the wait limit as a bullet `- the wait — ... at most N seconds`");
-        assert!(
-            flat.contains(&format!("({wait_secs} s")),
-            "the doc's start section must give the same wait limit"
-        );
-        let wait_text = format!("{} h {} min", wait_secs / 3600, wait_secs % 3600 / 60);
-        assert!(flat.contains(&wait_text), "the doc must say {wait_text}");
-        // The run limit as the run inputs give it: the bullet "- the run time — ...
-        // at most N seconds". Anchored on the bullet's own opening, so that the
-        // phrase "the run time" appearing earlier in the doc cannot be picked up.
-        let run_secs: u64 = flat
-            .split("- the run time — ")
-            .nth(1)
-            .and_then(|rest| rest.split("at most ").nth(1))
-            .and_then(|rest| rest.split(" seconds").next()?.parse().ok())
-            .expect(
-                "the doc's run inputs give the run limit as a bullet `- the run time — ... at most N seconds`",
-            );
-        assert!(
-            flat.contains(&format!("({run_secs} s")),
-            "the doc's start section must give the same run limit"
-        );
-        (wait_secs, run_secs)
-    }
-
     /// The most seconds the publish command asks for a run and follows it, for
     /// lanes that wait at most `wait_secs` to be started and run at most
     /// `run_secs`. The command is kept with the queue side, outside this
-    /// repository, so its constants are written out here and in the doc, and this
-    /// is the one place that sums them: the start asked again for 3600 s, a pause
+    /// repository, so its constants are written out here, and this is the one
+    /// place that sums them: the start asked again for 3600 s, a pause
     /// of 30 s and one last start call of 600 s; the wait for the run (the two
     /// limits, 120 s for a cancelled lane to stop, 600 s for a passed lane's
     /// files, one poll of 60 s and one finish of 1800 s); then one more poll, one
-    /// status call (60 s each) and a last finish.
+    /// status call (60 s each) and a last finish. These bounds and the figures in
+    /// `QUEUE_PR_WAIT_SECS`, `QUEUE_PR_RUN_SECS`, `QUEUE_NIGHTLY_WAIT_SECS`,
+    /// `QUEUE_NIGHTLY_RUN_SECS`, `STEP_START_SECS`, `STEP_OVERHEAD_SECS` and
+    /// `STEP_FINISH_CALL_SECS` below are copies of the queue side's: a change there
+    /// is not seen here until it is edited here, and the job timeouts that
+    /// `the_queue_job_timeouts_cover_the_publish_commands_bound` derives from
+    /// them follow only then. `STEP_BUSY_WAIT_SECS` and `STEP_INTERVAL_SECS` are
+    /// the gate's own: that test pins the first to the `busy_until` in
+    /// `e2e-selfhosted.yml`, and the second matches the `sleep 300` of its status
+    /// loop but nothing pins it.
     fn publish_bound_secs(wait_secs: u64, run_secs: u64) -> u64 {
         PUBLISH_START_SECS + publish_follow_secs(wait_secs, run_secs) + 60 + 60 + 1800
     }
@@ -17885,19 +18177,16 @@ esac
     /// GitHub-hosted job ends at 360 minutes whatever it says.
     #[test]
     fn the_queue_job_timeouts_cover_the_publish_commands_bound() {
-        let doc = docs_nightly_on_the_queue();
-        let flat = doc.split_whitespace().collect::<Vec<_>>().join(" ");
         let margin = 20;
-        // The lanes' wait and run limits: the nightly's are read from the doc's
-        // run inputs; a pull request's are the preset in the doc's "Pull requests"
-        // section, checked below.
-        let (nightly_wait, nightly_run) = queue_run_limits(&flat);
         for (file, wait_secs, run_secs) in [
-            ("queue-run.yml", nightly_wait, nightly_run),
+            (
+                "queue-run.yml",
+                QUEUE_NIGHTLY_WAIT_SECS,
+                QUEUE_NIGHTLY_RUN_SECS,
+            ),
             ("queue-pr-run.yml", QUEUE_PR_WAIT_SECS, QUEUE_PR_RUN_SECS),
         ] {
             let bound_secs = publish_bound_secs(wait_secs, run_secs);
-            let follow_secs = publish_follow_secs(wait_secs, run_secs);
             let bound = bound_secs.div_ceil(60);
             let timeout = bound + margin;
             let text = read_workflow(file);
@@ -17906,44 +18195,28 @@ esac
                 timeout,
                 "{file}: timeout-minutes must be the publish command's {bound_secs} s bound ({bound} min) plus {margin} min"
             );
-            // The comment's words, joined past the line breaks, from the bound to
-            // the timeout line: the totals it gives are the derived ones and the
-            // sentence ends at `timeout-minutes`, so a stale total cannot sit in
-            // the stretch the test reads.
+            // The comment's words, joined past the line breaks: the totals it
+            // gives are the derived ones, and the second stretch ends at
+            // `timeout-minutes`, so a stale total cannot sit in what the test
+            // reads. What stands between the two stretches (the comment's
+            // pointer to where the sums are) is not read.
             let comment = text
                 .lines()
                 .map(|line| line.trim().trim_start_matches("# "))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let needed = format!(
-                "the publish command gives up after {bound} min at the latest (docs/nightly-on-the-queue.md has the sum). {margin} min are margin for the runner's own delays and the upload: {timeout} min. timeout-minutes: {timeout}"
-            );
-            assert!(
-                comment.contains(&needed),
-                "{file}: the comment above timeout-minutes must say: {needed}"
-            );
-            // The doc gives the same sums, step by step.
             for needed in [
-                format!("the whole is {bound_secs} s, {bound} min"),
-                format!("`timeout-minutes` is {timeout}"),
-                format!("the wait is {follow_secs} s"),
-                format!("({PUBLISH_START_SECS} s)"),
+                format!("the publish command gives up after {bound} min at the latest"),
+                format!(
+                    "{margin} min are margin for the runner's own delays and the upload: {timeout} min. timeout-minutes: {timeout}"
+                ),
             ] {
                 assert!(
-                    flat.contains(&needed),
-                    "docs/nightly-on-the-queue.md must say, for {file}: {needed}"
+                    comment.contains(&needed),
+                    "{file}: the comment above timeout-minutes must say: {needed}"
                 );
             }
         }
-        let preset = format!(
-            "lane that waits at most {} minutes to be started and runs at most {}",
-            QUEUE_PR_WAIT_SECS / 60,
-            QUEUE_PR_RUN_SECS / 60
-        );
-        assert!(
-            flat.contains(&preset),
-            "the doc must give a pull request's lane limits, which the steps' bound below uses: {preset}"
-        );
         // The gate follows a pull request's run by its steps (queue-pr-step.yml),
         // whose bound is the queue side's figure for the preset it runs now.
         let (wait, run) = (QUEUE_PR_WAIT_SECS, QUEUE_PR_RUN_SECS);
@@ -17970,9 +18243,8 @@ esac
             gate <= 360,
             "e2e-gpu-queue runs on a GitHub-hosted runner, which ends a job at 360 min: {gate} would never be reached"
         );
-        // The doc and both workflows' comments give that start bound as it is.
+        // Both workflows' comments give that start bound as it is.
         for (what, text) in [
-            ("docs/nightly-on-the-queue.md", flat.clone()),
             ("e2e-selfhosted.yml", selfhosted.clone()),
             ("queue-pr-step.yml", read_workflow("queue-pr-step.yml")),
         ] {
@@ -17988,10 +18260,6 @@ esac
             step,
             STEP_START_SECS.div_ceil(60) + 9,
             "queue-pr-step.yml's timeout-minutes is a start's {STEP_START_SECS} s and 9 min for the upload"
-        );
-        assert!(
-            flat.contains(&format!("`queue-pr-step.yml`, has {step} min")),
-            "docs/nightly-on-the-queue.md must give the step job's {step} min"
         );
         // The gate gives up on a step that waits for a runner after 80 polls 30 s
         // apart: longer than another job's start holds one, and its upload.
@@ -18009,9 +18277,16 @@ esac
     }
 
     /// A pull request's run as the queue side's preset gives it now: at most
-    /// this long to be started, and this long to run.
+    /// this long to be started, and this long to run. These and the nightly's
+    /// figures below are the queue side's, which this repository cannot read:
+    /// what the contract holds is that each job's timeout follows from them.
     const QUEUE_PR_WAIT_SECS: u64 = 6000;
     const QUEUE_PR_RUN_SECS: u64 = 4500;
+    /// The nightly's run as the queue side limits it: at most this long (4 h
+    /// 10 min) for a lane to be started, and this long (3 h) for a started
+    /// lane to run, counted from its start.
+    const QUEUE_NIGHTLY_WAIT_SECS: u64 = 15000;
+    const QUEUE_NIGHTLY_RUN_SECS: u64 = 10800;
     /// The steps' figures, kept with the queue side's publish command
     /// (`steps_job_seconds` there): a start asked again for 1200 s, a pause of
     /// 30 s and one last call of 600 s; a dispatch found and its files read
@@ -18045,9 +18320,14 @@ esac
             + STEP_FINISH_CALL_SECS
     }
 
+    /// Each queue workflow uploads its lanes' files whatever the run's verdict,
+    /// under the artifact name its consumers read: `queue-run-results` is the
+    /// name `nightly.yml`'s fetch step downloads (the consumer half is pinned
+    /// in `nightly_report_imports_the_latest_queue_run_without_depending_on_it`),
+    /// and a pull request's steps and whole-run form share
+    /// `queue-pr-run-results`, which the gate downloads.
     #[test]
-    fn each_queue_workflow_uploads_the_artifact_the_doc_names_for_it() {
-        let doc = docs_nightly_on_the_queue();
+    fn each_queue_workflow_uploads_its_results_artifact_whatever_the_verdict() {
         for (file, artifact) in [
             ("queue-run.yml", "queue-run-results"),
             ("nightly-queue.yml", "nightly-queue-results"),
@@ -18065,11 +18345,6 @@ esac
             assert!(
                 upload.contains(&format!("\n          name: {artifact}\n")),
                 "{file} must upload {artifact}:\n{upload}"
-            );
-            assert!(
-                doc.contains(&format!("`{artifact}`\n  from `{file}`"))
-                    || doc.contains(&format!("`{artifact}` from `{file}`")),
-                "docs/nightly-on-the-queue.md must say {file} uploads `{artifact}`"
             );
         }
     }

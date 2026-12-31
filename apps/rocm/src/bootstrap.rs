@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! `rocm bootstrap`: owns `BootstrapCommand` and its dispatch `run`.
+
 use anyhow::Result;
 use clap::Subcommand;
 use rocm_core::interactive_terminal;

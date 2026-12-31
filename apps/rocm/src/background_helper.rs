@@ -6,24 +6,26 @@
 //! whether it is running, and the note shown to the user about it after a
 //! service stop or when planning an uninstall.
 //!
-//! Relocated verbatim from `service_launch.rs` with no behavior change, so that
-//! `services_text.rs` and `uninstall_plan.rs` can read the note
-//! without importing the module that spawns services. Spawning the helper
-//! (`ensure_background_helper_running` and its autostart lock) stays in
-//! `service_launch.rs`, which reads `background_helper_already_running` from here.
-//! This module imports nothing from the service modules.
+//! Spawning the helper (`ensure_background_helper_running` and its autostart lock)
+//! is owned by `service_launch/helper_autostart.rs`. This module imports nothing
+//! from the service modules, so the note can be read without importing the module
+//! that spawns services.
 
-use anyhow::Result;
 use rocm_core::{AppPaths, AutomationRuntimeState};
 
 /// The "should we spawn?" decision for [`ensure_background_helper_running`],
 /// factored out so it is testable hermetically (no spawn side effect). Returns
 /// `true` when the file-based runtime state says the daemon is `running` AND its
 /// recorded `daemon_pid` is a live process — i.e. a second spawn must be guarded.
-/// A missing state file, `running=false`, or a dead/zero pid returns `false`.
-pub(crate) fn background_helper_already_running(paths: &AppPaths) -> Result<bool> {
-    Ok(AutomationRuntimeState::load(paths)?
-        .is_some_and(|state| state.running && rocm_core::process_is_running(state.daemon_pid)))
+/// A missing state file, `running=false`, a dead/zero pid, or an unreadable or
+/// corrupt (e.g. torn) state file all return `false`: a read/parse failure here
+/// must not turn an already-successful `rocm serve` launch into a returned
+/// `Err`, the same way an unreadable config already counts as "no watcher
+/// enabled" in [`background_helper_note`].
+pub(crate) fn background_helper_already_running(paths: &AppPaths) -> bool {
+    AutomationRuntimeState::load(paths)
+        .unwrap_or(None)
+        .is_some_and(|state| state.running && rocm_core::process_is_running(state.daemon_pid))
 }
 
 /// What the user should be told about the background automation helper
@@ -80,7 +82,7 @@ pub(crate) fn background_helper_note(paths: &AppPaths) -> Option<HelperNote> {
         .filter(|(_, watcher)| watcher.enabled)
         .map(|(id, _)| id.as_str())
         .collect();
-    let running = background_helper_already_running(paths).unwrap_or(false);
+    let running = background_helper_already_running(paths);
     helper_note_for(&enabled, running)
 }
 
@@ -103,7 +105,7 @@ mod tests {
             .write(&paths)
             .expect("write runtime state");
         assert!(
-            background_helper_already_running(&paths).expect("liveness check ok"),
+            background_helper_already_running(&paths),
             "live recorded pid + running=true ⇒ do not spawn a second daemon"
         );
         let _ = fs::remove_dir_all(&root);
@@ -117,13 +119,13 @@ mod tests {
         let (root, paths) = test_paths("helper-dead-or-missing");
         // (1) No state file yet.
         assert!(
-            !background_helper_already_running(&paths).expect("missing state ⇒ ok"),
+            !background_helper_already_running(&paths),
             "no runtime state ⇒ not running"
         );
         // (2) running=true but pid 0 is never a live process.
         runtime_state(true, 0).write(&paths).expect("write state");
         assert!(
-            !background_helper_already_running(&paths).expect("dead pid ⇒ ok"),
+            !background_helper_already_running(&paths),
             "running=true + dead pid ⇒ not running (spawn)"
         );
         // (3) live pid but running flag is false.
@@ -131,10 +133,67 @@ mod tests {
             .write(&paths)
             .expect("write state");
         assert!(
-            !background_helper_already_running(&paths).expect("not-running flag ⇒ ok"),
+            !background_helper_already_running(&paths),
             "running=false ⇒ not running even with a live pid"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// ROCMAI-1650: a torn or otherwise corrupt runtime-state file must not
+    /// turn an already-successful `rocm serve` launch into a returned `Err` —
+    /// [`AutomationRuntimeState::load`]'s read/parse error is swallowed here
+    /// the same way an unreadable config is swallowed by
+    /// [`background_helper_note`], and the decision falls back to "not
+    /// running" (safe to spawn) rather than propagating the error.
+    #[test]
+    fn background_helper_already_running_false_for_corrupt_state_file() {
+        let (root, paths) = test_paths("helper-corrupt-state");
+        paths.ensure().expect("create app dirs");
+        fs::write(paths.automation_state_path(), b"{not valid json")
+            .expect("seed a torn/corrupt state file");
+
+        assert!(
+            !background_helper_already_running(&paths),
+            "a corrupt runtime-state file must read as \"not running\", not an error"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// ROCMAI-1650: an *unreadable* state file (as opposed to a corrupt one)
+    /// must swallow the same way — [`AutomationRuntimeState::load`]'s `fs::read`
+    /// I/O-error branch, not just its `serde_json` parse-error branch. Strips
+    /// read permission on the state file itself, mirroring the read-only
+    /// *directory* technique already used by `automation.rs`'s write-side test.
+    ///
+    /// Unix only and skipped as root, where a read-only mode is not enforced
+    /// and the read would simply succeed.
+    #[cfg(unix)]
+    #[test]
+    fn background_helper_already_running_false_for_unreadable_state_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if rocm_core::openmpi::running_as_root() {
+            return;
+        }
+
+        let (root, paths) = test_paths("helper-unreadable-state");
+        paths.ensure().expect("create app dirs");
+        let state_path = paths.automation_state_path();
+        fs::write(&state_path, b"{\"running\":true}").expect("seed a state file");
+        fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o000))
+            .expect("strip read permission");
+
+        let result = background_helper_already_running(&paths);
+
+        // Restore read access so the temp directory can be cleaned up.
+        fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o644))
+            .expect("restore permissions for cleanup");
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(
+            !result,
+            "an unreadable runtime-state file must read as \"not running\", not an error"
+        );
     }
 
     /// ROCMAI-827: the helper note is derived from both facts, so it cannot

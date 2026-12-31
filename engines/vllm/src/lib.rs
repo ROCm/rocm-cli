@@ -30,26 +30,6 @@ mod wheel_builds;
 
 pub(crate) const ENGINE_NAME: &str = "vllm";
 
-/// The torchaudio release (no `+rocm…` local label) confirmed on hardware for
-/// `rocm_sdk_version`'s ROCm `major.minor` line, if one is recorded.
-///
-/// The single source of truth is this crate's ROCm 10.x discover-build table,
-/// which pins it for the vLLM install; `rocm install sdk` reads it here so the
-/// SDK pins the same build instead of keeping a second copy. `None` means no
-/// build has been verified for that line, not that none works.
-pub fn verified_torchaudio_release(rocm_sdk_version: &str) -> Option<&'static str> {
-    wheel_builds::verified_torchaudio_release(rocm_sdk_version)
-}
-
-/// The `(torch, torchvision)` series the vLLM discover table pairs for
-/// `rocm_sdk_version`'s ROCm `major.minor` line, if it has a row.
-///
-/// Like [`verified_torchaudio_release`], read by `rocm install sdk` so the SDK
-/// and its vLLM install share one table instead of two copies of the pairing.
-pub fn verified_torch_stack_series(rocm_sdk_version: &str) -> Option<(&'static str, &'static str)> {
-    wheel_builds::verified_torch_stack_series(rocm_sdk_version)
-}
-
 /// Test-only: the message this engine fails a launch with when the vLLM server
 /// process exits before becoming ready.
 ///

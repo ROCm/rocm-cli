@@ -4,12 +4,12 @@
 
 //! amd-smi subprocess + JSON parse.
 //!
-//! Field paths and the GPU-device pre-flight are vendored from the TypeScript
-//! `AmdSmiProvider` in instinct-dash.
+//! Field paths are vendored from the TypeScript `AmdSmiProvider` in
+//! instinct-dash. The GPU-device pre-flight is not restated here: detection
+//! calls `rocm_core::amd_smi_preflight_passes`.
 
 use std::ffi::OsString;
 use std::io;
-use std::path::Path;
 use std::time::Duration;
 
 use rocm_dash_core::metrics::{GpuMetrics, GpuSystemInfo};
@@ -20,12 +20,6 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use tracing::warn;
 
-/// The real KFD device node, which the pre-flight always opens.
-///
-/// It is also the default for the caller's host-root view of that node, which
-/// is this same path unless an E2E build points the hardware probes at a
-/// simulated host.
-pub const KFD_DEVICE: &str = "/dev/kfd";
 const DETECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RUN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -35,42 +29,23 @@ pub struct AmdSmiCollector {
 }
 
 impl AmdSmiCollector {
-    /// Uses an explicit `amd-smi` binary path, and takes a precomputed
-    /// GPU-reachability verdict for the pre-flight. Returns `Some` only if a
-    /// supported GPU device is readable (or `gpu_reachable` substitutes for
-    /// that check) and `amd-smi version` succeeds.
+    /// Uses an explicit `amd-smi` binary path. Returns `Some` only if
+    /// [`rocm_core::amd_smi_preflight_passes`] allows a launch on this host and
+    /// `amd-smi version` succeeds.
     ///
     /// The device pre-flight is mandatory: without an accessible `/dev/kfd` on
     /// bare-metal Linux, `amd-smi` can block in uninterruptible kernel sleep
-    /// (D-state) that no signal can escape.
+    /// (D-state) that no signal can escape. The rule, including the WSL case
+    /// (no `/dev/kfd` there, so a reachable GPU stands in for it) and the
+    /// simulated-host-root handling, is stated once in `rocm-core`, which is
+    /// also what gates `serve` and `rocmd`; nothing is passed in here, so the
+    /// dashboard cannot reach a different verdict about the same host.
     ///
     /// The managed ROCm SDK ships `amd-smi` inside the runtime wheel's bin
     /// directory rather than on `PATH`, so callers resolve the path or command
     /// name (via `rocm_core::resolve_amd_smi_binary`) and pass it here.
-    ///
-    /// `gpu_reachable` lets the pre-flight pass without a readable `/dev/kfd`
-    /// (e.g. on WSL, where the real signal is `rocm_core::has_usable_amd_gpu()`
-    /// rather than any single device node this crate could probe directly).
-    /// This crate does depend on `rocm-core` (EAI-8457, for the shared bounded
-    /// device probe below), so computing the verdict here would compile — it is
-    /// still threaded in from the caller (`apps/rocm`) on purpose. The verdict
-    /// is a *decision about this host* that `serve`, `examine` and the dashboard
-    /// must not reach independently; recomputing it in the collector is how the
-    /// three come to disagree about whether a host's GPU is usable, not how they
-    /// stay in step. On bare metal the caller always passes `false`, so this is
-    /// still a plain `/dev/kfd` check.
-    ///
-    /// `host_kfd_device` is where the caller's hardware probes put `/dev/kfd`
-    /// (`rocm_core::host_path`'s answer, threaded in for the same reason as
-    /// `gpu_reachable`). It is [`KFD_DEVICE`] itself except in an E2E build
-    /// with a simulated host root; see [`preflight_passes`] for how the two
-    /// combine.
-    pub async fn detect_with_binary(
-        binary: impl Into<OsString>,
-        gpu_reachable: bool,
-        host_kfd_device: &Path,
-    ) -> Option<Self> {
-        Self::detect_with_binary_inner(binary, false, gpu_reachable, host_kfd_device).await
+    pub async fn detect_with_binary(binary: impl Into<OsString>) -> Option<Self> {
+        Self::detect_gated(binary, false, rocm_core::amd_smi_preflight_passes).await
     }
 
     /// Like [`detect_with_binary`](Self::detect_with_binary) but skips the
@@ -88,23 +63,18 @@ impl AmdSmiCollector {
     pub async fn detect_with_binary_skipping_device_preflight(
         binary: impl Into<OsString>,
     ) -> Option<Self> {
-        Self::detect_with_binary_inner(binary, true, false, Path::new(KFD_DEVICE)).await
+        Self::detect_gated(binary, true, rocm_core::amd_smi_preflight_passes).await
     }
 
-    async fn detect_with_binary_inner(
+    /// Detection with the pre-flight passed in, so a test can drive both of its
+    /// verdicts without a device. The two public entry points pass
+    /// [`rocm_core::amd_smi_preflight_passes`] and nothing else.
+    async fn detect_gated(
         binary: impl Into<OsString>,
         skip_device_preflight: bool,
-        gpu_reachable: bool,
-        host_kfd_device: &Path,
+        preflight: impl FnOnce() -> bool + Send + 'static,
     ) -> Option<Self> {
-        if !preflight_passes_off_thread(
-            skip_device_preflight,
-            gpu_reachable,
-            Path::new(KFD_DEVICE),
-            host_kfd_device,
-        )
-        .await
-        {
+        if !preflight_passes_off_thread(skip_device_preflight, preflight).await {
             return None;
         }
         let me = Self {
@@ -196,87 +166,38 @@ impl AmdSmiCollector {
     }
 }
 
-/// [`preflight_passes`] moved off the async worker thread.
+/// Runs `preflight` on the blocking pool, or not at all when the caller skips
+/// it.
 ///
-/// The device branch of the pre-flight blocks: `device_accessible` waits on a
-/// bounded `open`, up to `rocm_core`'s 2s `KFD_OPEN_TIMEOUT` per probe, and
-/// under a simulated host root there are two probes, so ~4s. The only caller is
-/// an `async fn` reached from a `tokio::spawn` in `rocm-dash-daemon`'s run
-/// loop, and AGENTS.md puts blocking work on the blocking pool rather than on
-/// an async worker.
+/// [`rocm_core::amd_smi_preflight_passes`] blocks: it waits on a bounded
+/// device `open`, up to `rocm-core`'s 2s `KFD_OPEN_TIMEOUT` per probe, and under
+/// a simulated host root there are two probes, so ~4s. The only caller is an
+/// `async fn` reached from a `tokio::spawn` in `rocm-dash-daemon`'s run loop,
+/// and AGENTS.md puts blocking work on the blocking pool rather than on an
+/// async worker.
 ///
 /// Deliberately no `timeout` wrapped around the `spawn_blocking`: that would
 /// drop only the `JoinHandle` and leave the blocking thread running, and the
 /// probe is already bounded from the inside, which is the bound that matters.
 ///
-/// The two non-device branches short-circuit *before* the thread hop, so a
-/// caller that skips the pre-flight or already knows the GPU is reachable pays
-/// nothing and -- relevant to the `#[doc(hidden)]` skip entry point -- never
-/// needs a runtime with a blocking pool at all.
+/// The skip branch short-circuits *before* the thread hop, so -- relevant to the
+/// `#[doc(hidden)]` skip entry point -- it never needs a runtime with a
+/// blocking pool at all.
 ///
 /// A `JoinError` reads as "not readable", matching
-/// `device_readable_within_budget`: every branch that fails to get an answer
-/// declines rather than falling back to a blocking open on the caller's thread.
+/// `rocm-core`'s `device_readable_within_budget`: every branch that fails to
+/// get an answer declines rather than falling back to a blocking open on the
+/// caller's thread.
 async fn preflight_passes_off_thread(
     skip_device_preflight: bool,
-    gpu_reachable: bool,
-    real_kfd_device: &Path,
-    host_kfd_device: &Path,
+    preflight: impl FnOnce() -> bool + Send + 'static,
 ) -> bool {
-    if skip_device_preflight || gpu_reachable {
+    if skip_device_preflight {
         return true;
     }
-    // Owned: `spawn_blocking` needs a `'static` closure.
-    let real_kfd_device = real_kfd_device.to_path_buf();
-    let host_kfd_device = host_kfd_device.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        preflight_passes(false, false, &real_kfd_device, &host_kfd_device)
-    })
-    .await
-    .unwrap_or(false)
-}
-
-/// The device pre-flight passes if the caller already skipped it, already
-/// knows the GPU is reachable by some other means (e.g. WSL, via
-/// `rocm_core::has_usable_amd_gpu()`), or the bare-metal device node itself is
-/// readable.
-///
-/// The device check needs BOTH the real node (`real_kfd_device`) and the
-/// caller's host-root view of it (`host_kfd_device`) to be readable. The real
-/// node keeps a veto because this check gates a real `amd-smi` process: a
-/// simulated host that plants a `/dev/kfd` on a machine without one must not
-/// start an `amd-smi` that can then hang in D-state. The host-root view can
-/// only take a GPU away, so a simulated GPU-less host keeps the dashboard from
-/// reporting the runner's real GPU. Outside an E2E build with a simulated root
-/// the two paths are the same, and the second open is skipped outright, so
-/// this is exactly the single `/dev/kfd` check it always was.
-///
-/// `gpu_reachable` still substitutes for the whole device check, as before:
-/// on WSL there is no `/dev/kfd` for either path to find. The real-device veto
-/// therefore does not cover it. The caller computes it as "WSL and a usable
-/// GPU" from `rocm-core`'s probes, which do follow a simulated root; under one,
-/// it is anchored to the real machine only through the parts of that verdict
-/// that still read the real host, chiefly the `ldconfig` cache lookup.
-fn preflight_passes(
-    skip_device_preflight: bool,
-    gpu_reachable: bool,
-    real_kfd_device: &Path,
-    host_kfd_device: &Path,
-) -> bool {
-    skip_device_preflight
-        || gpu_reachable
-        || (device_accessible(real_kfd_device)
-            && (host_kfd_device == real_kfd_device || device_accessible(host_kfd_device)))
-}
-
-/// Shared with `rocm-core`'s `/dev/kfd` pre-flight rather than restated here.
-///
-/// A plain `OpenOptions::open(..).is_ok()` would leave the dashboard collector
-/// as the one `amd-smi` launch site that can still block forever on a wedged
-/// device. The shared probe carries the 2s bound and the in-flight budget with
-/// it, so this site cannot drift away from the gate it is part of.
-fn device_accessible(path: &Path) -> bool {
-    rocm_core::device_readable_bounded(path)
+    tokio::task::spawn_blocking(preflight)
+        .await
+        .unwrap_or(false)
 }
 
 fn val_u64(v: Option<&Value>) -> Option<u64> {
@@ -543,62 +464,79 @@ fn parse_memory(v: Option<&Value>) -> MemoryPartitionMode {
 mod tests {
     use super::*;
 
-    #[test]
-    fn preflight_skipped_passes_regardless_of_device_or_reachability() {
-        let missing = Path::new("/nonexistent/kfd");
-        assert!(preflight_passes(true, false, missing, missing));
+    /// The rule itself lives in `rocm-core` (`amd_smi_preflight_passes`) with
+    /// its own tests; what is pinned here is only how detection uses a verdict.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_skipped_preflight_is_never_consulted() {
+        assert!(preflight_passes_off_thread(true, || panic!("the pre-flight must not run")).await);
     }
 
-    #[test]
-    fn precomputed_reachability_satisfies_preflight_without_kfd() {
-        let missing = Path::new("/nonexistent/kfd");
-        assert!(preflight_passes(false, true, missing, missing));
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_preflight_verdict_is_passed_through_unchanged() {
+        assert!(preflight_passes_off_thread(false, || true).await);
+        assert!(!preflight_passes_off_thread(false, || false).await);
     }
 
-    #[test]
-    fn readable_kfd_device_satisfies_preflight() {
+    /// A pre-flight that panics reads as declined, like every other branch that
+    /// gets no answer (a `JoinError` from the blocking pool).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_preflight_that_dies_declines() {
+        assert!(!preflight_passes_off_thread(false, || panic!("probe died")).await);
+    }
+
+    /// A script that answers every subcommand, so detection reaches `Some`
+    /// whenever the pre-flight lets it.
+    #[cfg(unix)]
+    fn write_answering_amd_smi(dir: &std::path::Path) -> std::path::PathBuf {
+        let fake = dir.join("amd-smi-ok");
+        rocm_core::fake_executable::write_fake_executable(&fake, "#!/bin/sh\necho '{}'\n").unwrap();
+        fake
+    }
+
+    /// Detection launches `amd-smi` exactly when the pre-flight allows it.
+    /// Both directions are pinned: a detection that ignored the verdict would
+    /// pass one of them.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn detection_follows_the_preflight_verdict() {
         let dir = tempfile::tempdir().unwrap();
-        let kfd = dir.path().join("kfd");
-        std::fs::write(&kfd, []).unwrap();
-
-        assert!(preflight_passes(false, false, &kfd, &kfd));
-    }
-
-    #[test]
-    fn missing_kfd_and_no_reachability_fails_preflight() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing_kfd = dir.path().join("missing-kfd");
-
-        assert!(!preflight_passes(false, false, &missing_kfd, &missing_kfd));
-    }
-
-    /// Under a simulated host root the real device and the host-root view are
-    /// different paths, and `amd-smi` may run only when both are readable.
-    #[test]
-    fn real_kfd_keeps_a_veto_over_the_host_root_view() {
-        let dir = tempfile::tempdir().unwrap();
-        let real_present = dir.path().join("real-kfd");
-        let host_present = dir.path().join("host-root-kfd");
-        std::fs::write(&real_present, []).unwrap();
-        std::fs::write(&host_present, []).unwrap();
-        let real_missing = dir.path().join("real-missing");
-        let host_missing = dir.path().join("host-root-missing");
+        let fake = write_answering_amd_smi(dir.path());
 
         assert!(
-            preflight_passes(false, false, &real_present, &host_present),
-            "both readable: amd-smi runs"
+            AmdSmiCollector::detect_gated(fake.clone().into_os_string(), false, || true)
+                .await
+                .is_some(),
+            "an allowed pre-flight must reach the fake amd-smi, or the declined case proves \
+             nothing"
         );
         assert!(
-            !preflight_passes(false, false, &real_present, &host_missing),
-            "a simulated GPU-less host hides the runner's real GPU"
+            AmdSmiCollector::detect_gated(fake.into_os_string(), false, || false)
+                .await
+                .is_none(),
+            "a declined pre-flight must stop the launch"
         );
-        assert!(
-            !preflight_passes(false, false, &real_missing, &host_present),
-            "a planted /dev/kfd must not start amd-smi on a host without one"
-        );
-        assert!(
-            !preflight_passes(false, false, &real_missing, &host_missing),
-            "neither readable: amd-smi does not run"
+    }
+
+    /// The public entry point is wired to `rocm-core`'s verdict and nothing
+    /// else: it launches the fake exactly when that verdict allows it. On a
+    /// host with no readable `/dev/kfd` and no WSL GPU the verdict is `false`,
+    /// so a detection that substituted its own (or none) would launch the fake
+    /// and fail the assertion.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_public_detection_gates_on_the_rocm_core_preflight() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = write_answering_amd_smi(dir.path());
+
+        let expected = tokio::task::spawn_blocking(rocm_core::amd_smi_preflight_passes)
+            .await
+            .unwrap();
+        let detected = AmdSmiCollector::detect_with_binary(fake.into_os_string()).await;
+
+        assert_eq!(
+            detected.is_some(),
+            expected,
+            "detection must launch amd-smi exactly when rocm_core::amd_smi_preflight_passes allows"
         );
     }
 
@@ -635,58 +573,23 @@ mod tests {
         assert_eq!(m.get("gpu-1"), Some(&600.0), "N/A falls through too");
     }
 
-    /// A FIFO under `root`, or `None` (with a visible skip notice) on a host
-    /// with no `mkfifo(1)`.
-    ///
-    /// Shelled out rather than calling `libc::mkfifo`, because the workspace
-    /// lints deny `unsafe_code` — the same reason, and the same shape, as
-    /// `rocm_core::amd_smi`'s test helper of this name.
-    #[cfg(target_os = "linux")]
-    fn make_fifo(root: &Path, name: &str) -> Option<std::path::PathBuf> {
-        let fifo = root.join(name);
-        let made = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        if matches!(&made, Ok(status) if status.success()) {
-            return Some(fifo);
-        }
-        eprintln!(
-            "skip: no usable mkfifo(1), so the off-thread pre-flight check cannot be exercised \
-             here; this assertion did NOT run"
-        );
-        None
-    }
-
     /// The blocking pre-flight must not be run on the async worker.
     ///
-    /// `device_readable_bounded` parks its caller for up to `rocm_core`'s 2s
-    /// `KFD_OPEN_TIMEOUT`, and the only production caller is an `async fn`
-    /// reached from `rocm-dash-daemon`'s `tokio::spawn`. A single-worker
-    /// (`current_thread`) runtime is what makes the difference observable: a
-    /// ticker task can only make progress while the pre-flight is *not*
-    /// occupying the one worker, so an inline `preflight_passes` — the shape
-    /// this had before — records zero ticks, while the `spawn_blocking` version
-    /// lets the ticker run for the whole ~2s probe.
+    /// `rocm_core::amd_smi_preflight_passes` parks its caller for up to
+    /// `rocm-core`'s 2s `KFD_OPEN_TIMEOUT`, and the only production caller is an
+    /// `async fn` reached from `rocm-dash-daemon`'s `tokio::spawn`. A
+    /// single-worker (`current_thread`) runtime is what makes the difference
+    /// observable: a ticker task can only make progress while the pre-flight is
+    /// *not* occupying the one worker, so an inline call -- the shape this had
+    /// before -- records zero ticks, while the `spawn_blocking` version lets the
+    /// ticker run for the whole probe.
     ///
-    /// The device is a FIFO with no writer, the same real blocking `open` the
-    /// `rocm-core` probe tests use: against an ordinary missing path the open
-    /// fails instantly and the test could pass without proving anything.
-    ///
-    /// Linux-only: off Linux `device_readable_bounded` is a direct unbounded
-    /// open, which on this FIFO would never return at all.
+    /// The pre-flight is a closure that sleeps, standing in for a probe whose
+    /// open blocks; the real probe's own bound is `rocm-core`'s to test.
     #[tokio::test(flavor = "current_thread")]
-    #[cfg(target_os = "linux")]
     async fn the_device_preflight_does_not_run_on_the_async_worker() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let dir = tempfile::tempdir().unwrap();
-        let Some(fifo) = make_fifo(dir.path(), "blocking-kfd") else {
-            return;
-        };
 
         let ticks = Arc::new(AtomicUsize::new(0));
         let ticker_ticks = Arc::clone(&ticks);
@@ -697,30 +600,24 @@ mod tests {
             }
         });
 
-        let passed = preflight_passes_off_thread(false, false, &fifo, &fifo).await;
+        let passed = preflight_passes_off_thread(false, || {
+            std::thread::sleep(Duration::from_millis(500));
+            false
+        })
+        .await;
         ticker.abort();
         let observed = ticks.load(Ordering::Relaxed);
 
         assert!(
             !passed,
-            "a device whose open never returns must fail the pre-flight, or the timing \
-             assertion below proves nothing"
+            "the closure's verdict is `false`, so the timing assertion below must not be \
+             reading a passed pre-flight"
         );
         assert!(
             observed >= 5,
             "the async worker was parked by the pre-flight: a 20ms ticker got {observed} ticks \
-             during a ~2s blocking probe, so the probe is not on the blocking pool"
+             during a 500ms blocking probe, so the probe is not on the blocking pool"
         );
-    }
-
-    /// The two non-device branches answer without a thread hop, so they stay
-    /// usable on a runtime with no blocking pool — notably the `#[doc(hidden)]`
-    /// skip entry point the daemon integration tests use.
-    #[tokio::test(flavor = "current_thread")]
-    async fn the_short_circuit_branches_need_no_blocking_pool() {
-        let missing = Path::new("/nonexistent/kfd");
-        assert!(preflight_passes_off_thread(true, false, missing, missing).await);
-        assert!(preflight_passes_off_thread(false, true, missing, missing).await);
     }
 
     const SAMPLE_METRIC: &str = r#"{
@@ -895,7 +792,7 @@ mod tests {
     /// the test watches the process the collector spawned and not a shell that
     /// could exit separately.
     #[cfg(target_os = "linux")]
-    fn write_sleeping_amd_smi(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    fn write_sleeping_amd_smi(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
         let pid_file = dir.join("child.pid");
         let binary = dir.join("amd-smi");
         rocm_core::fake_executable::write_fake_executable(
@@ -942,7 +839,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn recorded_pid(pid_file: &Path) -> u32 {
+    fn recorded_pid(pid_file: &std::path::Path) -> u32 {
         std::fs::read_to_string(pid_file)
             .expect("the fake amd-smi never started, so the timeout proved nothing")
             .trim()
@@ -993,9 +890,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a real AMD GPU + amd-smi; run manually on hardware"]
     async fn live_processes_no_panic() {
-        if let Some(c) =
-            AmdSmiCollector::detect_with_binary("amd-smi", false, Path::new(KFD_DEVICE)).await
-        {
+        if let Some(c) = AmdSmiCollector::detect_with_binary("amd-smi").await {
             // Either Ok or Err is acceptable; the contract is "does not panic".
             let _ = c.processes().await;
         }

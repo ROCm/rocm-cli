@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The host snapshot behind `rocmd bridge-snapshot` and the `bridge_snapshot` MCP tool.
+
 use anyhow::Result;
 use rocm_core::{
     AppPaths, AutomationRuntimeState, CodexBridgeEngine, CodexBridgeGpuSnapshot,

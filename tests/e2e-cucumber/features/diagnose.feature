@@ -226,12 +226,13 @@ Feature: Diagnosing failures and listing fixes
     When the user asks the CLI to apply the approved fix
     Then the CLI reports the command failure on stderr with exit code 4
 
-  # diagnose-08 proves the non-interactive refusal (piped stdin, `is_terminal()`
-  # false); this proves the sibling branch on a real terminal — the CLI must
-  # print the confirmation prompt, read the typed answer, and, on anything but
-  # y/yes, decline the same way. That branch has no piped-stdin equivalent: a
-  # real TTY is required to reach it at all, so this is the one scenario in the
-  # suite driven through the pseudo-terminal harness instead of piped stdin.
+  # diagnose-08 proves the non-interactive refusal (nothing is a terminal, so
+  # `interactive_terminal()`, which needs stdin and stdout both, is false); this
+  # proves the sibling branch on a real terminal — the CLI must print the
+  # confirmation prompt, read the typed answer, and, on anything but y/yes,
+  # decline the same way. That branch has no piped-stdin equivalent: a real TTY
+  # is required to reach it at all, so this is the one scenario in the suite
+  # driven through the pseudo-terminal harness instead of piped stdin.
   # Linux-only for the same reason diagnose-08 is: the recipe under test
   # (`fix-9-igpu-dgpu`) only appends a shell rc file on Linux.
   #
@@ -2141,3 +2142,62 @@ Feature: Diagnosing failures and listing fixes
     When the user diagnoses this machine in machine-readable form with the startup update check on
     Then the startup update check ran and found no Python it could use
     And the output is a single JSON document and nothing else
+
+  # `rocm diagnose` and `rocm examine` read one detector for the SDK, so a machine
+  # whose ROCm Core SDK came from the distribution is one machine to both. What
+  # `rocm diagnose --report` says about the installed ROCm is its `rocm` field: the
+  # release, or `none` where no SDK was found, which is what it said of such a
+  # machine before the distribution's package was read. The report needs a GPU the
+  # compatibility matrix lists, planted through the host-root seam; the runner's
+  # own `/opt/rocm` would still be read, hence no usable GPU. Linux only.
+  @id:diagnose-recognises-a-distribution-packaged-sdk @requires-os:linux @requires-no-gpu
+  Scenario: diagnose-139 - A diagnosis report names a distribution-packaged ROCm Core SDK instead of reporting none
+    Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
+    And the machine has a GPU the compatibility matrix lists
+    When the user asks the CLI what that machine's report would carry in machine-readable form
+    Then the report names the distribution's ROCm release and does not say none
+
+  # An AMD driver repository labels the install method `repo-native` whatever else
+  # is installed, so the report cannot tell the distribution's SDK from that label.
+  # A package whose version cannot be read leaves nothing else to tell it by.
+  @id:diagnose-recognises-a-distribution-packaged-sdk-beside-an-amd-repository @requires-os:linux @requires-no-gpu
+  Scenario: diagnose-140 - A diagnosis report counts an unversioned distribution-packaged ROCm Core SDK beside AMD's driver repository
+    Given an Ubuntu machine with a ROCm Core package whose version cannot be read
+    And the machine has AMD's driver repository configured
+    And the machine has a GPU the compatibility matrix lists
+    When the user asks the CLI what that machine's report would carry in machine-readable form
+    Then the report says a ROCm release is installed without naming it, rather than none
+
+  # `rocm diagnose --distro` inspects a WSL distribution from the Windows host by
+  # running one script inside it with `wsl.exe`, under one limit for the whole run.
+  # A `rocminfo` that never finished inside the distribution used to end as that
+  # limit: the command refused with "could not inspect" and every fact the script
+  # had read was lost. Now only the GPU listing is cut off and the diagnosis is made
+  # from the rest. The machine is a stand-in `wsl.exe` on the PATH that lists one
+  # distribution and runs the script it is given for real, against a planted
+  # distribution root whose release is Ubuntu 22.04, below the supported floor, a
+  # fact the script reads after the point where `rocminfo` hangs. It runs on Linux
+  # (a WSL guest included, whose own `wsl.exe` the planted one precedes); on Windows
+  # the real `wsl.exe` is the one found. The run lasts the script's own limit for
+  # `rocminfo`, about fifteen seconds, which cannot be shortened from outside.
+  @id:diagnose-distro-with-a-rocminfo-that-never-finishes-is-still-diagnosed @requires-os:linux
+  Scenario: diagnose-141 - A WSL distribution whose rocminfo never finishes is still diagnosed from the facts read beside it
+    Given a WSL distribution below the supported release whose rocminfo never finishes
+    When the user diagnoses that distribution in machine-readable form
+    Then the diagnosis completes and does not refuse the inspection
+    And the diagnosis reports the distribution's release as below the supported floor
+
+  # diagnose-08 has no terminal on any stream and diagnose-16 has one on all
+  # three; this is the one between them, a person at a terminal who pipes the
+  # command's output into another (`rocm fix ... | tee fix.log`). The question
+  # would go into the pipe where nobody reads it, so the fix is refused the way
+  # it is for a script, with the same exit code, and nothing is asked. It is the
+  # one prompting command that used to ask here: every other one already refused.
+  # Linux-only and @requires-bare-metal for the reasons diagnose-08 gives.
+  @id:diagnose-fix-refuses-when-its-output-is-piped @requires-os:linux @requires-bare-metal
+  Scenario: diagnose-142 - A fix run from a terminal with its output piped is refused rather than asked about
+    Given a user who has chosen a fix that would change the machine
+    When the user asks the CLI to apply it from a terminal with its output piped, without agreeing to the change
+    Then the CLI refuses and explains that it needs agreement
+    And the CLI did not ask for confirmation
+    And the file the fix would have changed is untouched

@@ -2,6 +2,9 @@ name: Nightly
 
 on:
   schedule:
+    # The report job below imports the shared GPU queue's nightly, which
+    # queue-run.yml starts on its own schedule; the comment above that schedule
+    # says what a run still going when the report job fetches costs.
     - cron: "0 6 * * *"
   workflow_dispatch:
     inputs:
@@ -61,17 +64,21 @@ env:
   ROCM_CLI_MODEL_RECIPE_INDEX_PUBLIC_KEY_PATH: ${{ vars.ROCM_CLI_MODEL_RECIPE_INDEX_PUBLIC_KEY_PATH }}
 
 jobs:
+  # Building and signing are separate jobs. The signing key is only reachable
+  # from `sign-nightly-linux` and `sign-nightly-windows`, which run in the
+  # `nightly-signing` environment and do nothing but package and sign; the build
+  # jobs hand them the binaries as workflow artifacts and never see the key.
   nightly:
-    # Creates, uploads and deletes releases; the workflow default is read-only.
-    permissions:
-      contents: write
-    name: Build Linux nightly assets
+    name: Build Linux nightly binaries
     runs-on: ubuntu-24.04 # one LTS: the assets are built in the manylinux container, not on the image
     outputs:
       skip: ${{ steps.check.outputs.skip }}
+      commits: ${{ steps.check.outputs.commits }}
       date: ${{ steps.meta.outputs.date }}
       short_sha: ${{ steps.meta.outputs.short_sha }}
-      staging_tag: ${{ steps.staging.outputs.tag }}
+      # Named here, from the date and commit, so the cleanup job can delete a
+      # half-staged release without needing the staging job to have succeeded.
+      staging_tag: ${{ steps.meta.outputs.staging_tag }}
       # The branch this run resolved to (always "main" in practice: schedule
       # and an un-overridden workflow_dispatch both default to the repo's
       # default branch). Exposed so windows-nightly's build can forward the
@@ -139,8 +146,11 @@ jobs:
         id: meta
         if: steps.check.outputs.skip != 'true'
         run: |
-          echo "date=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
-          echo "short_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          DATE="$(date -u +%Y%m%d)"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          echo "date=${DATE}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "staging_tag=nightly-staging-${DATE}-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Build release binaries
         if: steps.check.outputs.skip != 'true'
@@ -213,16 +223,64 @@ jobs:
           fi
           echo "nightly binary reports: ${OUTPUT}"
 
-      - name: Package nightly bundle
+      # Handed to `sign-nightly-linux`, which packages and signs them. Only the
+      # two binaries the bundle ships travel; nothing here sees the signing key.
+      - name: Upload the Linux binaries for signing
         if: steps.check.outputs.skip != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-linux-binaries
+          path: |
+            target/release/rocm
+            target/release/rocmd
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-nightly-linux:
+    name: Sign Linux nightly bundle
+    runs-on: ubuntu-24.04 # one LTS: packaging and signing only
+    timeout-minutes: 30
+    needs: nightly
+    if: needs.nightly.outputs.skip != 'true'
+    # The only job that reads ROCM_CLI_SIGNING_PRIVATE_KEY_PEM on Linux. The
+    # environment is restricted to `main` and has no required reviewers, because
+    # the nightly runs unattended.
+    environment: nightly-signing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          # No rust-cache restore/save: this job holds the signing key, so it
+          # builds from a clean tree rather than a restorable cache.
+          cache: false
+
+      - name: Download the Linux binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nightly-linux-binaries
+          path: target/release
+
+      # The packaging tool is built here from the checkout, in a step that does
+      # not reference the key: nothing the build job produced is executed
+      # while the key is in the environment. Artifacts do not keep the
+      # executable bit.
+      - name: Build the packaging tool
+        run: |
+          chmod +x target/release/rocm target/release/rocmd
+          cargo build --release -p xtask
+
+      - name: Package nightly bundle
         env:
           ROCM_CLI_SIGNING_PRIVATE_KEY_PEM: ${{ secrets.ROCM_CLI_SIGNING_PRIVATE_KEY_PEM }}
           ROCM_CLI_REQUIRE_SIGNATURE: "1"
-          STEPS_META_OUTPUTS_DATE: ${{ steps.meta.outputs.date }}
-          STEPS_META_OUTPUTS_SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          NEEDS_NIGHTLY_OUTPUTS_DATE: ${{ needs.nightly.outputs.date }}
+          NEEDS_NIGHTLY_OUTPUTS_SHORT_SHA: ${{ needs.nightly.outputs.short_sha }}
         run: |
-          DATE="${STEPS_META_OUTPUTS_DATE}"
-          SHORT_SHA="${STEPS_META_OUTPUTS_SHORT_SHA}"
+          DATE="${NEEDS_NIGHTLY_OUTPUTS_DATE}"
+          SHORT_SHA="${NEEDS_NIGHTLY_OUTPUTS_SHORT_SHA}"
           DIST="rocm-cli-nightly-${DATE}-${SHORT_SHA}-linux-amd64"
 
           chmod +x install.sh
@@ -244,53 +302,19 @@ jobs:
             --asset "${DIST}.tar.gz" \
             --asset rocm-cli-nightly-linux-amd64.tar.gz
 
-          echo "DIST=${DIST}" >> "$GITHUB_ENV"
-          echo "DATE=${DATE}" >> "$GITHUB_ENV"
-          echo "SHORT_SHA=${SHORT_SHA}" >> "$GITHUB_ENV"
-
-      - name: Create staging nightly release
-        id: staging
-        if: steps.check.outputs.skip != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          STEPS_CHECK_OUTPUTS_COMMITS: ${{ steps.check.outputs.commits }}
-        run: |
-          STAGING_TAG="nightly-staging-${DATE}-${SHORT_SHA}"
-          gh release delete "${STAGING_TAG}" --yes --cleanup-tag 2>/dev/null || true
-
-          gh release create "${STAGING_TAG}" \
-            --draft \
-            --title "rocm-cli nightly (${DATE} · ${SHORT_SHA})" \
-            --notes "$(cat <<EOF
-          Automated nightly build from \`main\` at $(date -u +"%Y-%m-%d %H:%M UTC").
-
-          Commit: [\`${SHORT_SHA}\`](https://github.com/${{ github.repository }}/commit/$(git rev-parse HEAD))
-
-          ${STEPS_CHECK_OUTPUTS_COMMITS} commit(s) since the previous nightly.
-
-          Install the latest nightly on Linux x86_64:
-
-          \`\`\`bash
-          curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | sh -s -- nightly
-          \`\`\`
-
-          Install the latest nightly on Windows x86_64 from PowerShell:
-
-          \`\`\`powershell
-          \$script = "\$env:TEMP\install-rocm-cli.ps1"; irm https://raw.githubusercontent.com/${{ github.repository }}/main/install.ps1 -OutFile \$script; powershell -ExecutionPolicy Bypass -File \$script nightly
-          \`\`\`
-          EOF
-          )" \
-            --prerelease \
-            dist/*.tar.gz dist/*.tar.gz.sha256 dist/*.sig
-
-          echo "tag=${STAGING_TAG}" >> "$GITHUB_OUTPUT"
+      - name: Upload the signed Linux assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-linux-dist
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+            dist/*.sig
+          if-no-files-found: error
+          retention-days: 1
 
   windows-nightly:
-    # Creates, uploads and deletes releases; the workflow default is read-only.
-    permissions:
-      contents: write
-    name: Build and upload Windows nightly
+    name: Build Windows nightly binaries
     runs-on: windows-latest
     needs: nightly
     if: needs.nightly.outputs.skip != 'true'
@@ -334,6 +358,50 @@ jobs:
           }
           Write-Host "nightly binary reports: $output"
 
+      # Handed to `sign-nightly-windows`, which packages and signs them.
+      - name: Upload the Windows binaries for signing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-windows-binaries
+          path: |
+            target/release/rocm.exe
+            target/release/rocmd.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-nightly-windows:
+    name: Sign Windows nightly bundle
+    runs-on: windows-latest
+    timeout-minutes: 30
+    needs:
+      - nightly
+      - windows-nightly
+    if: needs.nightly.outputs.skip != 'true'
+    # The only job that reads ROCM_CLI_SIGNING_PRIVATE_KEY_PEM on Windows. See
+    # sign-nightly-linux for the environment's settings.
+    environment: nightly-signing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          # See sign-nightly-linux: no restorable cache in the job that holds
+          # the signing key.
+          cache: false
+
+      - name: Download the Windows binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nightly-windows-binaries
+          path: target/release
+
+      # See the Linux job's "Build the packaging tool" step.
+      - name: Build the packaging tool
+        shell: pwsh
+        run: cargo build --release -p xtask
+
       - name: Package Windows bundle
         shell: pwsh
         env:
@@ -362,21 +430,85 @@ jobs:
             --asset "$dist.zip" `
             --asset rocm-cli-nightly-windows-amd64.zip
 
-      - name: Upload Windows nightly assets
-        shell: pwsh
+      - name: Upload the signed Windows assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-windows-dist
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+            dist/*.sig
+          if-no-files-found: error
+          retention-days: 1
+
+  # Creates the draft staging release from both platforms' signed assets, once
+  # both are signed. It holds `contents: write` and never the signing key.
+  stage-nightly:
+    # Creates, uploads and deletes releases; the workflow default is read-only.
+    permissions:
+      contents: write
+    name: Stage nightly release
+    runs-on: ubuntu-24.04 # one LTS: staging only
+    needs:
+      - nightly
+      - sign-nightly-linux
+      - sign-nightly-windows
+    if: needs.nightly.outputs.skip != 'true'
+    steps:
+      - name: Download the signed assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nightly-*-dist
+          merge-multiple: true
+          path: dist
+
+      - name: Create staging nightly release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           NEEDS_NIGHTLY_OUTPUTS_STAGING_TAG: ${{ needs.nightly.outputs.staging_tag }}
+          NEEDS_NIGHTLY_OUTPUTS_DATE: ${{ needs.nightly.outputs.date }}
+          NEEDS_NIGHTLY_OUTPUTS_SHORT_SHA: ${{ needs.nightly.outputs.short_sha }}
+          NEEDS_NIGHTLY_OUTPUTS_COMMITS: ${{ needs.nightly.outputs.commits }}
         run: |
-          $stagingTag = "$env:NEEDS_NIGHTLY_OUTPUTS_STAGING_TAG"
-          if (-not $stagingTag) {
-            throw "nightly staging release tag was not produced"
-          }
-          if (-not (Get-ChildItem dist -File -Include *.sig -Recurse)) {
-            throw "nightly signatures are required"
-          }
-          $assets = Get-ChildItem dist -File -Include *.zip,*.sha256,*.sig -Recurse | ForEach-Object { $_.FullName }
-          gh release upload $stagingTag @assets --clobber
+          STAGING_TAG="${NEEDS_NIGHTLY_OUTPUTS_STAGING_TAG}"
+          DATE="${NEEDS_NIGHTLY_OUTPUTS_DATE}"
+          SHORT_SHA="${NEEDS_NIGHTLY_OUTPUTS_SHORT_SHA}"
+          if [ -z "${STAGING_TAG}" ]; then
+            echo "nightly staging release tag was not produced" >&2
+            exit 1
+          fi
+          if ! compgen -G 'dist/*.sig' > /dev/null; then
+            echo "nightly signatures are required" >&2
+            exit 1
+          fi
+          gh release delete "${STAGING_TAG}" --yes --cleanup-tag 2>/dev/null || true
+
+          gh release create "${STAGING_TAG}" \
+            --draft \
+            --title "rocm-cli nightly (${DATE} · ${SHORT_SHA})" \
+            --notes "$(cat <<EOF
+          Automated nightly build from \`main\` at $(date -u +"%Y-%m-%d %H:%M UTC").
+
+          Commit: [\`${SHORT_SHA}\`](https://github.com/${{ github.repository }}/commit/${GITHUB_SHA})
+
+          ${NEEDS_NIGHTLY_OUTPUTS_COMMITS} commit(s) since the previous nightly.
+
+          Install the latest nightly on Linux x86_64:
+
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | sh -s -- nightly
+          \`\`\`
+
+          Install the latest nightly on Windows x86_64 from PowerShell:
+
+          \`\`\`powershell
+          \$script = "\$env:TEMP\install-rocm-cli.ps1"; irm https://raw.githubusercontent.com/${{ github.repository }}/main/install.ps1 -OutFile \$script; powershell -ExecutionPolicy Bypass -File \$script nightly
+          \`\`\`
+          EOF
+          )" \
+            --prerelease \
+            dist/*.tar.gz dist/*.zip dist/*.sha256 dist/*.sig
 
   publish-nightly:
     # Creates, uploads and deletes releases; the workflow default is read-only.
@@ -387,6 +519,7 @@ jobs:
     needs:
       - nightly
       - windows-nightly
+      - stage-nightly
     if: needs.nightly.outputs.skip != 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -463,8 +596,8 @@ jobs:
     runs-on: ubuntu-24.04 # one LTS: release cleanup only
     needs:
       - nightly
-      - windows-nightly
-    if: always() && needs.nightly.outputs.skip != 'true' && needs.windows-nightly.result != 'success' && needs.nightly.outputs.staging_tag != ''
+      - stage-nightly
+    if: always() && needs.nightly.outputs.skip != 'true' && needs.stage-nightly.result != 'success' && needs.nightly.outputs.staging_tag != ''
     steps:
       - name: Delete staging release
         env:
@@ -491,8 +624,6 @@ jobs:
     # (each container downloads its checkpoint afresh: none is cached between
     # scenarios); on a host without Docker they skip and cost nothing. The
     # "Report whether Docker is reachable" step logs the answer each run.
-    # serve-27 once failed here (rocm-cli#1058) and now runs expect-pass, with
-    # no row in expectations.toml.
     timeout-minutes: 140
     # The DevLab Dispatch pool, identical to the e2e-gpu-strix-ubuntu lane in
     # e2e-selfhosted.yml, which runs on push and dispatch but not on pull_request
@@ -1752,6 +1883,9 @@ jobs:
     needs:
       - nightly
       - windows-nightly
+      - sign-nightly-linux
+      - sign-nightly-windows
+      - stage-nightly
       - e2e-report-nightly
     if: ${{ !cancelled() }}
     steps:
@@ -1777,14 +1911,36 @@ jobs:
       - name: Compute release-readiness facts + table
         env:
           GH_TOKEN: ${{ github.token }}
+          NIGHTLY_RESULT: ${{ needs.nightly.result }}
+          SIGN_LINUX_RESULT: ${{ needs.sign-nightly-linux.result }}
+          STAGE_RESULT: ${{ needs.stage-nightly.result }}
+          WINDOWS_RESULT: ${{ needs.windows-nightly.result }}
+          SIGN_WINDOWS_RESULT: ${{ needs.sign-nightly-windows.result }}
         run: |
+          # Each platform's build gate covers its build job and its signing job
+          # (and, for Linux, staging both platforms' assets). The first result
+          # that is neither success nor skipped names the failure; a platform
+          # whose jobs all succeeded or were skipped reports its build job's own
+          # result, as it did before signing became a job of its own.
+          first_failure() {
+            local result
+            for result in "$@"; do
+              case "$result" in
+                success | skipped) ;;
+                *) echo "$result"; return ;;
+              esac
+            done
+            echo "$1"
+          }
+          nightly_result="$(first_failure "$NIGHTLY_RESULT" "$SIGN_LINUX_RESULT" "$STAGE_RESULT")"
+          windows_result="$(first_failure "$WINDOWS_RESULT" "$SIGN_WINDOWS_RESULT")"
           mkdir -p release-readiness
           since_tag=$(git describe --tags --abbrev=0 --match 'v*' --exclude 'v*-*')
           cargo xtask release-readiness \
             --since-tag "$since_tag" \
             --e2e-report consolidated/support-matrix.md \
-            --nightly-result "${{ needs.nightly.result }}" \
-            --windows-result "${{ needs.windows-nightly.result }}" \
+            --nightly-result "$nightly_result" \
+            --windows-result "$windows_result" \
             --e2e-report-job-result "${{ needs.e2e-report-nightly.result }}" \
             --out release-readiness/facts.json \
             --table-out release-readiness/table.md
@@ -2033,6 +2189,9 @@ jobs:
     needs:
       - nightly
       - windows-nightly
+      - sign-nightly-linux
+      - sign-nightly-windows
+      - stage-nightly
       - publish-nightly
       - cleanup-staging-nightly
       - e2e-lanes-settled

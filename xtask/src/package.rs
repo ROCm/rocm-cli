@@ -4,9 +4,7 @@
 
 //! Build a release distribution bundle in pure Rust.
 //!
-//! Produces the same external artifact contract the former
-//! `scripts/package-{linux,windows}-release` scripts did, from one
-//! cross-platform command:
+//! Produces the release artifacts from one cross-platform command:
 //!
 //! * a top-level `<dist>/` directory holding `bin/rocm[.exe]`, `bin/rocmd[.exe]`,
 //!   `README.md`, `LICENSE.TXT`, `THIRD_PARTY_NOTICES.txt`, and the platform
@@ -17,7 +15,7 @@
 //!   (`<lowercase-hex>  <archive-file-name>`, two spaces);
 //! * a detached `<archive>.sig` when a signing key is configured.
 //!
-//! Signing inputs come from the environment for parity with the old scripts:
+//! Signing inputs come from the environment:
 //! `ROCM_CLI_SIGNING_PRIVATE_KEY_PATH` (a PEM file) or
 //! `ROCM_CLI_SIGNING_PRIVATE_KEY_PEM` (an inline PEM). Set
 //! `ROCM_CLI_REQUIRE_SIGNATURE` to a truthy value to fail unless a key is
@@ -323,8 +321,10 @@ pub(crate) fn write_checksum(archive: &Path) -> Result<PathBuf> {
     Ok(checksum_path)
 }
 
-/// Whether a string is truthy: `1`, `true`, `yes`, or `on` (case-insensitive),
-/// matching the old scripts' parsing.
+/// Whether a string is truthy: `1`, `true`, `yes`, or `on` (case-insensitive).
+/// This is a fixed allow-list of its own, not the installers' switch parser:
+/// `install.sh` and `install.ps1` also accept `0`, `false`, `no` and `off`, and
+/// refuse any other value, where this reads every other value as off.
 pub(crate) fn is_truthy(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),

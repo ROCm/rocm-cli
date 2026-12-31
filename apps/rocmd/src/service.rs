@@ -2,6 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Stopping a managed service for the daemon.
+//!
+//! Terminating the recorded processes is `rocm_core`'s `terminate_recorded_service_pids`
+//! in `proc_lifecycle.rs`; this module keeps no copy of it or of its grace constant (the test
+//! `this_module_carries_no_private_copy_of_the_shared_stop_routine` checks this).
+
 use anyhow::{Context, Result};
 use rocm_core::{AppPaths, ManagedServiceRecord};
 use rocm_engine_protocol::{EngineMethod, StopRequest, StopResponse};
@@ -48,7 +54,7 @@ fn request_engine_stop(paths: &AppPaths, record: &ManagedServiceRecord) -> Resul
 /// [`stop_managed_service_with`], with the engine `Stop` request supplied by the
 /// caller as well, so a test can see what was asked of the engine and make it
 /// fail.
-pub(crate) fn stop_managed_service_via(
+fn stop_managed_service_via(
     paths: &AppPaths,
     service_id: &str,
     terminate: impl Fn(&rocm_core::ProcessIdentity) -> rocm_core::TerminationOutcome,
@@ -64,6 +70,9 @@ pub(crate) fn stop_managed_service_via(
     let requested_at = rocm_core::unix_time_millis();
     stopping.stop_requested_unix_ms = Some(requested_at);
     stopping.write()?;
+    // Also in the service log, where the engine's own output is: the manifest
+    // alone never reaches a reader of that log tail.
+    stopping.note_stop_requested_in_log("rocmd");
     // Ask the engine to stop before signalling recorded PIDs. Lemonade is
     // skipped: `rocm services stop` unloads its model over HTTP rather than
     // sending it an engine `Stop`, and this path has never touched it. For a

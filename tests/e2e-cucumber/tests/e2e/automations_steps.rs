@@ -16,7 +16,8 @@
 //! listing's unit formatting, the bare listing's tolerance of a torn
 //! audit-log tail, the repair of one by the next audited command, and the
 //! size cap on the audit log and compaction of the
-//! proposal history (ROCMAI-729). One scenario (automations-12) starts a real
+//! proposal history (ROCMAI-729), and the `rocm daemon --help` text that
+//! scopes each watcher to what the daemon runs (automations-14). One scenario (automations-12) starts a real
 //! `rocmd run` and feeds it GPU thermal alerts through its loopback webhook; the
 //! rest of the watcher/daemon trigger behaviour is covered separately.
 
@@ -260,9 +261,7 @@ async fn no_audit_warning(world: &mut E2eWorld) {
     );
 }
 
-#[then(
-    "the audit log keeps its earlier record, drops the torn line and records the permissions change"
-)]
+#[then("the audit log keeps its earlier record, drops the torn line and records the approval")]
 async fn audit_log_repaired_and_appended(world: &mut E2eWorld) {
     let path = world.app_paths().audit_events_path();
     let text = std::fs::read_to_string(&path)
@@ -277,7 +276,10 @@ async fn audit_log_repaired_and_appended(world: &mut E2eWorld) {
         seen,
         [
             ("clean", "append"),
-            ("permissions mode set to ask", "set_mode")
+            (
+                format!("proposal {NEW_PENDING_PROPOSAL} approved").as_str(),
+                "proposal_approved"
+            )
         ],
         "unexpected audit log:\n{text}"
     );
@@ -304,7 +306,7 @@ async fn audit_log_at_cap(world: &mut E2eWorld) {
         at_unix_ms: 1_700_000_000_000,
         source: "rocm".to_owned(),
         // `rocm automations` summarizes this category as "Install activity was
-        // recorded.", unlike the permissions change made afterwards.
+        // recorded.", unlike the approval made afterwards.
         category: "install".to_owned(),
         actor: "cli".to_owned(),
         level: "info".to_owned(),
@@ -425,6 +427,15 @@ async fn pending_before_review_history(world: &mut E2eWorld) {
     for proposal in &proposals {
         append_automation_proposal(&paths, proposal).expect("failed to seed a proposal");
     }
+}
+
+#[given("a pending proposal awaiting review")]
+async fn pending_proposal_awaiting_review(world: &mut E2eWorld) {
+    append_automation_proposal(
+        &world.app_paths(),
+        &e2e_proposal(NEW_PENDING_PROPOSAL, None),
+    )
+    .expect("failed to seed a proposal");
 }
 
 // ── When ───────────────────────────────────────────────────────────
@@ -552,7 +563,7 @@ async fn no_second_daemon(world: &mut E2eWorld) {
     // ..." on failure) once it actually reaches the spawn. Its absence is the
     // observable proof that no second daemon was launched — the exact regression
     // a duplicate spawn in the spawn→publish window would introduce.
-    let combined = combined(world);
+    let combined = world.stdout_and_stderr();
     assert!(
         !combined.contains("background automation daemon"),
         "expected the enable to defer to the in-flight spawn without launching a \
@@ -628,7 +639,7 @@ async fn helper_started_and_running(world: &mut E2eWorld) {
         out.contains("helper: started background automation daemon"),
         "expected the enable to report starting the helper, got:
 {}",
-        combined(world)
+        world.stdout_and_stderr()
     );
     // The claim is checked against the process: the helper publishes a running
     // state under its own pid, and that pid is a live process.
@@ -701,14 +712,92 @@ async fn reports_binary_units(world: &mut E2eWorld) {
     );
 }
 
+#[then("the CLI shows no approve or reject controls for the proposal")]
+async fn shows_no_review_controls(world: &mut E2eWorld) {
+    let out = ok_output(world);
+    assert!(
+        out.contains("[waiting for review]"),
+        "the pending proposal must still be listed, only without controls:\n{out}"
+    );
+    assert!(
+        !out.contains("/automations approve") && !out.contains("/automations reject"),
+        "no `/automations approve|reject` command exists, so the listing must not print one:\n{out}"
+    );
+}
+
+/// `rocm daemon --help` with the whitespace collapsed: clap wraps the help at
+/// the terminal width, and a claim can straddle the break.
+fn flat_daemon_help(world: &E2eWorld) -> String {
+    let out = world.cli_output.clone().unwrap_or_default();
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[when("the user asks for daemon help")]
+async fn ask_daemon_help(world: &mut E2eWorld) {
+    let stdout = crate::run_rocm_ok(world, &["daemon", "--help"]);
+    world.cli_output = Some(stdout);
+}
+
+#[then(
+    "the help says the update check runs every 6h in contained mode as an ordinary child process with no sandbox"
+)]
+async fn daemon_help_states_update_check(world: &mut E2eWorld) {
+    let flat = flat_daemon_help(world);
+    for claim in [
+        "every 6h when the `therock-update` watcher is in `contained` mode",
+        "as an ordinary `rocm update` child process (no sandbox)",
+    ] {
+        assert!(
+            flat.contains(claim),
+            "`rocm daemon --help` is missing {claim:?}:\n{flat}"
+        );
+    }
+}
+
+#[then("the help says server recovery restarts only in contained mode")]
+async fn daemon_help_states_server_recover_modes(world: &mut E2eWorld) {
+    let flat = flat_daemon_help(world);
+    for claim in [
+        "in `contained` mode, restarts one that needs recovery",
+        "in `observe` mode it only records that",
+        "queues a restart request for your review",
+    ] {
+        assert!(
+            flat.contains(claim),
+            "`rocm daemon --help` is missing {claim:?}:\n{flat}"
+        );
+    }
+    assert!(
+        !flat.contains("auto-recovers"),
+        "server-recover restarts only in contained mode:\n{flat}"
+    );
+}
+
+#[then("the help says driver-upgrade and cache-warm do not run under the daemon")]
+async fn daemon_help_states_webhook_only_watchers(world: &mut E2eWorld) {
+    let flat = flat_daemon_help(world);
+    assert!(
+        flat.contains(
+            "The `driver-upgrade` and `cache-warm` watchers react only to webhook events, so they do not run under `rocm daemon`"
+        ),
+        "`rocm daemon --help` does not scope the webhook-only watchers:\n{flat}"
+    );
+}
+
 #[then("the CLI refuses and names it as unknown")]
 async fn refuse_unknown(world: &mut E2eWorld) {
     let rc = world.cli_rc.expect("no command rc recorded");
-    assert!(rc != 0, "expected refusal, got rc=0:\n{}", combined(world));
     assert!(
-        combined(world).contains("unknown watcher: e2e-no-such-watcher"),
+        rc != 0,
+        "expected refusal, got rc=0:\n{}",
+        world.stdout_and_stderr()
+    );
+    assert!(
+        world
+            .stdout_and_stderr()
+            .contains("unknown watcher: e2e-no-such-watcher"),
         "expected an unknown-watcher error, got:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
 }
 
@@ -755,7 +844,7 @@ async fn audit_log_rotated(world: &mut E2eWorld) {
     );
 }
 
-#[then("the permissions change starts a fresh audit log")]
+#[then("the approval starts a fresh audit log")]
 async fn fresh_audit_log(world: &mut E2eWorld) {
     let records = audit_records(&world.app_paths().audit_events_path());
     let actions: Vec<&str> = records
@@ -764,8 +853,8 @@ async fn fresh_audit_log(world: &mut E2eWorld) {
         .collect();
     assert_eq!(
         actions,
-        ["set_mode"],
-        "expected the live audit log to hold only the permissions change"
+        ["proposal_approved"],
+        "expected the live audit log to hold only the approval"
     );
 }
 
@@ -776,7 +865,7 @@ async fn recent_activity_spans_rotation(world: &mut E2eWorld) {
         panic!("expected a recent background activity section:\n{out}");
     };
     // Five most recent: four seeded records, which now live only in the
-    // rotated generation, then the permissions change.
+    // rotated generation, then the approval.
     assert_eq!(
         activity.matches("Install activity was recorded.").count(),
         4,
@@ -787,7 +876,7 @@ async fn recent_activity_spans_rotation(world: &mut E2eWorld) {
             .matches("Background activity was recorded.")
             .count(),
         1,
-        "expected the permissions change from the fresh log:\n{out}"
+        "expected the approval from the fresh log:\n{out}"
     );
 }
 
@@ -1178,16 +1267,13 @@ fn record(world: &mut E2eWorld, stdout: String, stderr: String, rc: i32) {
     world.cli_rc = Some(rc);
 }
 
-fn combined(world: &E2eWorld) -> String {
-    format!(
-        "{}\n{}",
-        world.cli_output.as_deref().unwrap_or(""),
-        world.cli_stderr.as_deref().unwrap_or("")
-    )
-}
-
 fn ok_output(world: &E2eWorld) -> String {
     let rc = world.cli_rc.expect("no command rc recorded");
-    assert_eq!(rc, 0, "expected success, got rc={rc}:\n{}", combined(world));
+    assert_eq!(
+        rc,
+        0,
+        "expected success, got rc={rc}:\n{}",
+        world.stdout_and_stderr()
+    );
     world.cli_output.clone().unwrap_or_default()
 }

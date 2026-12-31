@@ -3,13 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Shared fixtures for building a throwaway [`AppPaths`] under a per-test
-//! [`TestRoot`], and for seeding the automation audit store that
-//! `automation.rs`'s tests drive. `jsonl_store.rs`'s tests use only the
-//! throwaway directory: the engine is generic, so they carry their own record.
+//! [`TestRoot`], and for seeding the automation audit store.
 //!
-//! Used from every module split out of this crate's former `lib.rs` god file
-//! so the fixtures stay in one place rather than drifting across copies; the
-//! directories themselves come from [`crate::test_scratch`].
+//! The directories themselves come from [`crate::test_scratch`].
 
 pub(crate) use crate::test_scratch::TestRoot;
 use crate::{AppPaths, AuditEventRecord, ManagedServiceRecord, unix_time_millis};
@@ -192,6 +188,68 @@ pub(crate) fn retired_temp_path(destination: &std::path::Path, millis: u128) -> 
         .to_os_string();
     name.push(format!(".tmp-{millis}-{}", std::process::id()));
     destination.with_file_name(name)
+}
+
+/// The one scripted `CommandCapture` the probe test modules build theirs from, so a
+/// change to how a capture is assembled is made once: a finished run of `argv`
+/// that printed `stdout` and `stderr` and ended as `outcome`, built by hand so a
+/// test on any host (the Windows CI job included) can hand a probe an ending
+/// without starting a program. `detail` is the executor's note that output may be
+/// short, which only an exit `0` reports ([`crate::CommandCapture::incomplete_output_note`]).
+pub(crate) fn scripted_capture(
+    argv: &[&str],
+    outcome: crate::command_capture::CommandOutcome,
+    stdout: &str,
+    stderr: &str,
+    detail: Option<&str>,
+) -> crate::CommandCapture {
+    crate::CommandCapture::from_run(
+        argv.iter().map(|arg| (*arg).to_owned()).collect(),
+        outcome,
+        None,
+        stdout.as_bytes().to_vec(),
+        stderr.as_bytes().to_vec(),
+        detail.map(str::to_owned),
+    )
+}
+
+/// The ways a stand-in probe program can end, for the tests that run a host
+/// probe through the real executor.
+#[cfg(unix)]
+pub(crate) enum Ending {
+    Missing,
+    PrintsThenExits(i32),
+    PrintsThenHangs,
+    PrintsThenExitsLeavingAWriter,
+    Killed,
+}
+
+/// Plant the stand-in for `ending` that prints `text` first, and return its
+/// directory (to keep it alive) and its absolute path.
+#[cfg(unix)]
+pub(crate) fn plant_stand_in(ending: &Ending, text: &str) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path: PathBuf = dir.path().join("probe");
+    let script = match ending {
+        Ending::Missing => String::new(),
+        Ending::PrintsThenExits(code) => {
+            format!("#!/bin/sh\ncat <<'EOT'\n{text}\nEOT\nexit {code}\n")
+        }
+        Ending::PrintsThenHangs => {
+            format!("#!/bin/sh\ncat <<'EOT'\n{text}\nEOT\nexec sleep 30\n")
+        }
+        Ending::Killed => format!("#!/bin/sh\ncat <<'EOT'\n{text}\nEOT\nkill -9 $$\n"),
+        // A descendant that keeps writing after the program exited 0: the
+        // executor stops waiting for it once its grace ends.
+        Ending::PrintsThenExitsLeavingAWriter => {
+            format!("#!/bin/sh\ncat <<'EOT'\n{text}\nEOT\n(sleep 2; echo late) &\nexit 0\n")
+        }
+    };
+    if !matches!(ending, Ending::Missing) {
+        crate::fake_executable::write_fake_executable(&path, script).expect("plant stand-in");
+    }
+    let program = path.display().to_string();
+    (dir, program)
 }
 
 #[cfg(test)]

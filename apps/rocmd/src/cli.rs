@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The `rocmd` command tree (`Cli`, `Command`) and its dispatch (`run_cli`).
+
 use crate::sandbox_tool::{SandboxToolArg, SandboxToolPolicy};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -13,13 +15,13 @@ use std::ffi::OsString;
 
 #[derive(Parser, Debug)]
 #[command(name = "rocmd", about = "rocm-cli local supervisor", version = env!("ROCM_CLI_VERSION"))]
-pub(crate) struct Cli {
+struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 }
 
 #[derive(Subcommand, Debug)]
-pub(crate) enum Command {
+enum Command {
     Run {
         #[arg(
             long,

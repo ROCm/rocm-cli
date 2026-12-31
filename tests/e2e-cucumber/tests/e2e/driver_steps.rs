@@ -2,6 +2,13 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Steps for `driver_install.feature`.
+//!
+//! `ask_windows_driver_install` and `approve_windows_driver_install` call
+//! `require_native_windows` first: an explicit cucumber filter bypasses the platform
+//! tags, and `--yes` on a Linux or WSL host would approve a real plan.
+//! `tests/driver_host_guard.rs` pins that order.
+
 use cucumber::{then, when};
 
 use crate::E2eWorld;

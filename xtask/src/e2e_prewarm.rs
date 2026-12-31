@@ -4,22 +4,22 @@
 
 //! Prepare the shared managed runtime the GPU E2E lanes serve against.
 //!
-//! Nearly every GPU serve scenario points its `data/runtimes` at ONE shared,
-//! pre-warmed runtime tree (see `E2E_SHARED_RUNTIMES_DIR` and
-//! `E2eWorld::use_shared_runtimes`) so a multi-GiB `install sdk` happens once per
-//! runner instead of once per scenario. The lanes used to guard that install on
-//! directory existence alone:
+//! GPU serve scenarios can point their `data/runtimes` at one shared, pre-warmed
+//! runtime tree (see `E2E_SHARED_RUNTIMES_DIR` and `E2eWorld::use_shared_runtimes`)
+//! so a multi-GiB `install sdk` happens once per runner instead of once per
+//! scenario.
+//!
+//! A guard on directory existence alone, such as
 //!
 //! ```text
 //! if [ ! -d "$E2E_SHARED_RUNTIMES_DIR/registry" ]; then ... rocm install sdk ...; fi
 //! ```
 //!
-//! which never reinstalls. The tree persists on the runner's PVC, so after the
-//! first run ever the pre-warm was a permanent no-op and every lane kept serving
-//! against whatever runtime happened to be installed that day — 16 days stale on
-//! both MI300X runners when this was measured (EAI-8057). Drift between the
-//! shared tree and what a fresh install produces was therefore untested, and
-//! widened silently.
+//! never reinstalls. The tree persists on the runner's PVC, so after the first
+//! run ever that pre-warm would be a permanent no-op and every lane would keep
+//! serving against whatever runtime happened to be installed that day. Drift
+//! between the shared tree and what a fresh install produces would go untested
+//! and widen silently.
 //!
 //! This keeps the cache and invalidates it when either the channel index
 //! publishes something newer or the package composition the CLI now requires
@@ -33,20 +33,17 @@
 //!   the runtime key an apply from that line would produce.
 //! * `rocm update --apply --runtime <key> --activate` installs the newer or
 //!   composition-corrected runtime SIDE BY SIDE and makes it the default.
-//!   Side-by-side matters: `install sdk` bakes ABSOLUTE paths into the runtime
-//!   manifest, so a runtime must be created in its final location and never
-//!   moved afterwards.
+//!   Side-by-side matters: `install sdk` bakes ABSOLUTE paths into the runtime, so a
+//!   runtime must be created in its final location and never moved afterwards.
 //! * `rocm runtimes activate <key>` points the tree at the runtime a reuse
 //!   actually meant, which after a repair is not the manifest the report line
 //!   belongs to.
 //! * `rocm storage remove-old-installs --keep N` bounds the resulting multi-version
 //!   cache with a per-channel/format/family retention policy.
 //!
-//! Living in xtask rather than the workflows is deliberate: the pre-warm block is
-//! duplicated across multiple jobs in two shells (bash on the Linux lanes,
-//! PowerShell on Strix Windows), so the decision logic would otherwise drift across
-//! copies and be untestable. Same reasoning as `e2e.rs` — the recipe belongs in
-//! one cross-platform place instead of a shell wrapper.
+//! Living in xtask rather than in workflow shell is deliberate: the decision logic
+//! is then one cross-platform, testable implementation instead of a copy per shell
+//! (bash, PowerShell) that could drift. Same reasoning as `e2e.rs`.
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -768,7 +765,9 @@ pub fn run(
             // active and no terminal to confirm on. It would just leave the
             // packages behind.
             let mut command = rocm_command(&rocm, prewarm_dir);
-            command.args(["install", "sdk", "--channel", channel, "--yes"]);
+            // `--verbose` keeps the install's package list and folders in the CI
+            // log, where a default install now prints only a short summary.
+            command.args(["install", "sdk", "--channel", channel, "--yes", "--verbose"]);
             if let Some(version) = version {
                 command.args(["--version", version]);
             } else if let Some(build_date) = build_date {

@@ -3,14 +3,11 @@
 // SPDX-License-Identifier: MIT
 
 //! Managed Python for TheRock installs: finding an interpreter that can serve
-//! the install (an explicit `ROCM_CLI_PYTHON`, one on `PATH`, or the managed one
-//! `uv` provisions), the interpreter the layout requires (`python_requirement`),
-//! the wheel tags that interpreter reports, and creating the runtime's virtual
-//! environment.
+//! the install, the interpreter the layout requires (`python_requirement`), and
+//! creating the runtime's virtual environment.
 //!
 //! Builds on `io`, `process` and `source` (`python_requirement` takes a
-//! `SourceLayout`); nothing in those depends on this module. The one item it
-//! reads from `therock.rs` is `venv_python_path`, which stays there for good
+//! `SourceLayout`). It reads `venv_python_path` from `therock.rs`, which keeps it
 //! with the other keys and roots helpers.
 
 use super::io::{linux_temp_dir, windows_temp_dir};
@@ -1006,7 +1003,14 @@ fn resolve_python_launcher_in(
     match find_python_launcher_in(paths, env, requirement, LookupPurpose::Install)? {
         PythonLookup::Found(launcher) => Ok(launcher),
         PythonLookup::NeedsManagedBootstrap => {
-            ensure_managed_python(paths, requirement, env.managed_python_version(requirement))
+            let version = env.managed_python_version(requirement);
+            // Opens the error with the step that failed, the one `ensure_managed_python`
+            // announces with its `progress_line("Preparing Python ...")` call, so the
+            // command line beneath it (`uv python install ...`) is read as the cause
+            // and not as the whole story.
+            ensure_managed_python(paths, requirement, version.clone()).with_context(|| {
+                format!("Preparing Python {version}, which the SDK runs on, failed")
+            })
         }
     }
 }
@@ -2807,7 +2811,9 @@ exit 1
     #[cfg(unix)]
     fn plant_fake_uv(paths: &AppPaths, python: &Path, log: &Path) -> Result<()> {
         use rocm_core::fake_executable::write_fake_executable;
-        let dir = managed_tools_dir(&paths.data_dir).join("uv").join("latest");
+        let dir = managed_tools_dir(&paths.data_dir)
+            .join("uv")
+            .join(rocm_core::DEFAULT_UV_VERSION);
         fs::create_dir_all(&dir)?;
         let uv = dir.join(rocm_core::uv_binary_name());
         let script = format!(
@@ -3076,7 +3082,9 @@ exit 1
         fs::create_dir_all(&python_dir)?;
         let python = write_fake_python_with_venv(&python_dir, "python")?;
         let log = root.join("uv.log");
-        let dir = managed_tools_dir(&paths.data_dir).join("uv").join("latest");
+        let dir = managed_tools_dir(&paths.data_dir)
+            .join("uv")
+            .join(rocm_core::DEFAULT_UV_VERSION);
         fs::create_dir_all(&dir)?;
         let script = format!(
             "#!/bin/sh\necho \"$* dir=$UV_PYTHON_INSTALL_DIR bin=$UV_PYTHON_INSTALL_BIN reg=$UV_PYTHON_INSTALL_REGISTRY\" >> '{log}'\nif [ \"$1 $2\" = \"python find\" ]; then echo '{python}'; fi\nexit 0\n",
@@ -3110,6 +3118,69 @@ exit 1
                 "python install {version} dir={} bin=0 reg=0",
                 expected_dir.display()
             )
+        );
+        Ok(())
+    }
+
+    /// A `uv python install` that fails is reported with the step the install was in
+    /// first and the command line, with uv's own words, beneath it: the sentence says
+    /// what failed for a reader who does not know the install runs its own Python
+    /// through `uv`, and the command stays for anyone searching for it. The step
+    /// records nothing, which is what saying it failed claims: no managed Python
+    /// manifest and no `python` tool in the saved configuration.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_managed_python_install_opens_with_the_step_and_records_nothing() -> Result<()> {
+        use rocm_core::fake_executable::write_fake_executable;
+        if current_platform_wheel_tags().is_err() {
+            return Ok(());
+        }
+        let _guard = PROCESS_ENV_TEST_LOCK.lock().unwrap();
+        let (root, paths) = test_paths("resolve-python-install-fails");
+        let empty_path = root.join("no-python-on-path");
+        fs::create_dir_all(&empty_path)?;
+        let dir = managed_tools_dir(&paths.data_dir)
+            .join("uv")
+            .join(rocm_core::DEFAULT_UV_VERSION);
+        fs::create_dir_all(&dir)?;
+        // `--version` must succeed: a managed `uv` that does not run is replaced by a
+        // download. Everything else, `python install` included, fails the way uv does.
+        write_fake_executable(
+            &dir.join(rocm_core::uv_binary_name()),
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'uv 0.0.0'; exit 0; fi\necho 'error: no network' >&2\nexit 1\n",
+        )?;
+        let requirement = python_requirement(SourceLayout::Canonical);
+        let version = managed_python_version(requirement);
+        let env = PythonResolverEnv {
+            python_override: None,
+            search_dirs: vec![empty_path],
+            managed_python_version: None,
+            managed_bootstrap_disabled: false,
+        };
+        let _quiet = super::super::process::SuppressProgressOutput::new();
+        let result = resolve_python_launcher_in(&paths, &env, requirement);
+        let manifest = load_managed_python_manifest(&paths);
+        let config = RocmCliConfig::load(&paths);
+        fs::remove_dir_all(root).ok();
+
+        let message = format!(
+            "{:#}",
+            result.expect_err("a uv that exits 1 fails the step")
+        );
+        assert_eq!(
+            message,
+            format!(
+                "Preparing Python {version}, which the SDK runs on, failed: uv python install \
+                 {version} failed with exit status: 1: error: no network"
+            )
+        );
+        assert!(
+            matches!(manifest, Ok(None)),
+            "a failed step recorded a managed Python manifest"
+        );
+        assert!(
+            !config?.tools.contains_key("python"),
+            "a failed step saved a managed Python in the configuration"
         );
         Ok(())
     }

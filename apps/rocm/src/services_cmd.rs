@@ -2,40 +2,19 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! `rocm services`: the command handler (`services`), which dispatches the
-//! `list`, `logs`, `stop`, `restart`, `remove` and `prune` subcommands, and
-//! `run_approved_service_action`, the approval-gated stop/restart path (`--yes`,
-//! or a `[y/N]` answer at a terminal), with `finish_service_action`, which
-//! renders its result and fails a stop that could not confirm the server gone.
+//! `rocm services`: the command handler and the approval-gated stop/restart path.
 //!
-//! Relocated from `main.rs`; see `docs/architecture.md`. `ServicesCommand`, the clap enum it matches on,
-//! lives in `cli.rs` with the rest of the `Command`/`Cli` definition.
-//! `main.rs`'s `dispatch()` calls `services` through the re-import
-//! `use crate::services_cmd::services;`, and `advised_commands.rs`'s test
-//! reaches the approval step as `super::service_action_approved` through a
-//! test-only re-import in `main.rs`. Both are `pub(crate)` for those callers.
-//!
-//! This module reads from `services_text.rs` (the status, logs and action-result
-//! text), `service_control.rs` (the sandbox tool call), `service_records.rs`
-//! (remove and prune) and `service_hints.rs` (the advice text), and records its
-//! audit events through `cli_audit.rs`; none of those modules calls back into
-//! this one outside tests (`service_control.rs`'s tests drive
-//! `finish_service_action` directly).
-//!
-//! Its tests live in this module's own `mod tests`: the approval step with an
-//! injected terminal probe and answer, and the stop and restart renderers. They
-//! reach the shared `test_paths` fixture through `crate::tests::`.
+//! `ServicesCommand`, the clap enum `services` matches on, lives in
+//! `cli/subcommands.rs` with the other subcommand enums.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use rocm_core::AppPaths;
-use rocm_core::confirm::{
-    interactive_terminal, print_prompt, read_answer, require_yes_or_interactive_with,
-};
+use rocm_core::confirm::{ask_yes_no, interactive_terminal, require_yes_or_interactive_with};
 use rocm_core::recovery_hint::advise;
-use std::io;
 
 use crate::ServicesCommand;
 use crate::cli_audit::record_cli_audit_event;
+use crate::cli_report::print_json;
 use crate::service_control::run_internal_sandbox_tool;
 use crate::service_hints::{
     self, sandbox_tool_arg_from_service_tool, service_action_command, service_action_past_tense,
@@ -46,9 +25,9 @@ use crate::service_records::{
     prune_managed_service_records, remove_managed_service_record_with, service_prune_min_age_hours,
 };
 use crate::services_text::{
-    read_managed_service_manifest, render_service_action_result,
-    render_service_action_result_with_helper_note, render_service_logs_text, render_services_json,
-    render_services_text, service_stop_unconfirmed, validate_service_id,
+    listed_services_for_json, read_managed_service_manifest, render_service_action_result,
+    render_service_action_result_with_helper_note, render_service_logs_text, render_services_text,
+    service_stop_unconfirmed, validate_service_id,
 };
 
 pub(crate) fn services(command: Option<ServicesCommand>) -> Result<()> {
@@ -59,7 +38,7 @@ pub(crate) fn services(command: Option<ServicesCommand>) -> Result<()> {
     }) {
         ServicesCommand::List { all, json } => {
             if json {
-                print!("{}", render_services_json(&paths, all)?);
+                print_json(&listed_services_for_json(&paths, all)?)?;
             } else {
                 print!("{}", render_services_text(&paths, all)?);
             }
@@ -160,7 +139,7 @@ pub(crate) fn run_approved_service_action(
         service_id,
         yes,
         interactive_terminal,
-        confirm_service_action,
+        ask_yes_no,
     )
 }
 
@@ -179,7 +158,7 @@ fn run_approved_service_action_with(
         return Ok(());
     }
     let sandbox_tool = sandbox_tool_arg_from_service_tool(tool)?;
-    let result = run_internal_sandbox_tool(paths, sandbox_tool, Some(service_id.to_owned()), true)?;
+    let result = run_internal_sandbox_tool(paths, sandbox_tool, Some(service_id.to_owned()))?;
     print!(
         "{}",
         finish_service_action(paths, tool, service_id, &result)?
@@ -219,16 +198,9 @@ pub(crate) fn service_action_approved(
         _ => "Stop",
     };
     confirm(&format!(
-        "{question} local server `{service_id}` ({}, {})? [y/N]: ",
+        "{question} local server `{service_id}` ({}, {})?",
         record.engine, record.model_ref
     ))
-}
-
-fn confirm_service_action(prompt: &str) -> Result<bool> {
-    print_prompt(&mut io::stdout(), prompt)
-        .context("failed to write the local server confirmation prompt")?;
-    read_answer(&mut io::stdin().lock(), &mut io::stdout())
-        .context("failed to read the local server confirmation")
 }
 
 /// The text a completed `rocm services <action>` prints, with its audit
@@ -276,6 +248,7 @@ mod tests {
     use super::*;
     use crate::tests::test_paths;
     use rocm_core::ManagedServiceRecord;
+    use rocm_core::confirm::yes_no_prompt;
     use rocm_core::recovery_hint::try_command;
 
     /// A record for `service_id` on a port nothing listens on, so a stop that
@@ -442,8 +415,10 @@ mod tests {
             )
             .unwrap();
             assert!(approved);
+            // The question, then what `ask_yes_no` prints after every question: the
+            // bytes the user sees are the ones this command always printed.
             assert_eq!(
-                prompt,
+                yes_no_prompt(&prompt),
                 format!("{question} local server `svc-qwen` (lemonade, model-ref)? [y/N]: ")
             );
         }

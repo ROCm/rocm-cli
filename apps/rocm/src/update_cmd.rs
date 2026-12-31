@@ -3,48 +3,10 @@
 // SPDX-License-Identifier: MIT
 
 //! `rocm update`'s own handler (`update`) and its rendering and activation
-//! logic: the status report (`render_update_text`,
-//! `append_update_surfaces`), the predicate deciding whether `update` should
-//! route into the mutating path instead of that report
-//! (`update_should_preview_or_apply`), applying a runtime update
-//! (`apply_runtime_update`, `append_update_activate_summary`), and the
-//! update-source/installed-runtime pickers behind it
-//! (`select_runtime_update_source`, `select_installed_update_runtime`).
+//! logic.
 //!
-//! Mechanically relocated from `main.rs` with no behavior change (the
-//! `relocation` class in `docs/architecture.md`).
-//! The `update` command arm of `dispatch()` calls `update`, the handler whose
-//! body was that arm's own and which was relocated here verbatim, re-imported
-//! via `use crate::update_cmd::update;`; `update` in turn calls
-//! `update_should_preview_or_apply(apply, dry_run)`,
-//! `apply_runtime_update(...)`, and `render_update_text(&paths)`. `chat/mcp_bridge.rs`'s
-//! `rocm update` check handling also calls `render_update_text`,
-//! outside `dispatch()`.
-//!
-//! One item physically interleaved in this span in `main.rs` stayed there
-//! instead of moving: `const ROLLBACK_RECOVERY_HINT` sits between
-//! `apply_runtime_update` and `append_update_activate_summary`, but it
-//! already had callers outside this cluster — `runtimes_cmd.rs`'s
-//! `RuntimesCommand::Activate` handler and `runtime_install_finalize.rs`'s
-//! `render_sdk_install_success` both reach it unqualified via
-//! `use crate::{...}` — so it stays a shared crate-root constant, reached
-//! from here the same way via `use crate::ROLLBACK_RECOVERY_HINT;`.
-//!
-//! `update` is `pub(crate)` for `dispatch()` and `render_update_text` for
-//! `chat/mcp_bridge.rs`; `apply_runtime_update` and `update_should_preview_or_apply` keep
-//! the `pub(crate)` they had when `dispatch()` called them directly, though
-//! only `update` calls them now. `select_runtime_update_source` is also
-//! `pub(crate)`: it is
-//! reached from `therock_version_proptests.rs`'s property tests via
-//! `crate::update_cmd::select_runtime_update_source`. `append_update_surfaces`,
-//! `append_update_activate_summary`, and `select_installed_update_runtime`
-//! have no callers outside this module and stay private.
-//!
-//! The cluster's regression tests live in this module's own `mod tests`,
-//! reaching shared fixtures (`test_paths`, `test_runtime_manifest_for_update`)
-//! through `crate::tests::` and `write_test_pip_runtime` through
-//! `crate::test_support::`, the same way other mechanically relocated modules
-//! do.
+//! `ROLLBACK_RECOVERY_HINT` is owned by the crate root (`main.rs`); this module
+//! imports it.
 
 use std::fmt::Write as _;
 
@@ -52,6 +14,7 @@ use anyhow::{Context, Result, bail};
 use rocm_core::{AppPaths, ModelRecipeRegistrySource, RocmCliConfig, load_model_recipe_registry};
 
 use crate::cli_audit::record_cli_audit_event;
+use crate::cli_report::print_json;
 use crate::runtimes_cmd::{
     RuntimeActivationResult, activate_runtime, current_runtime_manifest, select_runtime_manifest,
 };
@@ -124,7 +87,7 @@ pub(crate) fn update(
     if json {
         match therock::render_update_json(&paths, timeout_secs) {
             Ok(document) => {
-                println!("{}", serde_json::to_string(&document)?);
+                print_json(&document)?;
                 record_cli_audit_event(
                     &paths,
                     "update",
@@ -209,7 +172,7 @@ fn append_update_surfaces(output: &mut String) {
             ModelRecipeRegistrySource::SignedIndex {
                 index_path,
                 signature_path,
-                public_key_path,
+                public_key,
             } => {
                 let _ = writeln!(
                     output,
@@ -217,7 +180,7 @@ fn append_update_surfaces(output: &mut String) {
                     registry.recipes.len(),
                     index_path.display(),
                     signature_path.display(),
-                    public_key_path.display()
+                    public_key
                 );
             }
         },

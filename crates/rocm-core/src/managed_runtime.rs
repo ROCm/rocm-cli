@@ -4,18 +4,12 @@
 
 //! The TheRock managed-runtime-environment surface.
 //!
-//! `ManagedRuntimeEnvironment`/`FrameworkInterpreter` (and its `InterpreterOrigin`), `active_managed_therock_*`,
-//! `prepend_runtime_paths`, and the registry-manifest probing behind them,
-//! including the managed-SDK probe candidates (`managed_therock_sdk_probe_candidates`,
-//! `TheRockSdkProbeCandidate`) and the library directories a managed runtime keeps.
-//! amd-smi binary resolution (`resolve_amd_smi_binary*`) reads those same
-//! registry records from [`crate::amd_smi`] — a distinct concern that lives
-//! in its own module.
+//! amd-smi binary resolution (`resolve_amd_smi_binary*`) lives in [`crate::amd_smi`].
 
 use crate::gfx_target::normalize_therock_family;
 use crate::{
-    AppPaths, RocmCliConfig, normalize_runtime_path_for_host, runtime_is_linux, runtime_is_windows,
-    runtime_python_executable_in_env,
+    AppPaths, RocmCliConfig, RuntimePlatform, normalize_runtime_path_for_host, runtime_is_linux,
+    runtime_is_windows, runtime_python_executable_in_env,
 };
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -319,6 +313,61 @@ pub fn prepend_runtime_paths(
             .map(Some)
             .context("failed to join runtime environment paths")
     }
+}
+
+/// The `PATH` and `LD_LIBRARY_PATH` values that let a child process find a
+/// managed runtime's executables and libraries, as `(name, value)` pairs.
+///
+/// Every engine that launches against a managed runtime (vLLM and Lemonade)
+/// builds its environment from this. ComfyUI's own copy of the rule
+/// (`apps/rocm/src/comfyui/runtime_env.rs`) has not moved here yet; it converges
+/// in the python-app step.
+///
+/// `PATH` carries `path_entries` and, on Windows, `library_entries` after them:
+/// Windows resolves a DLL through `PATH`, and has no other search-path variable
+/// for it. `LD_LIBRARY_PATH` carries `library_entries` on Linux only. A value
+/// with no entry to put in it, and no `current_*` value to extend, is left out.
+/// `current_path` and `current_library_path` are the values the child would
+/// otherwise inherit, kept behind the runtime's entries. Every entry, the
+/// inherited ones included, is kept only if it exists and is not already in the
+/// value, so an inherited folder that is missing or repeated is dropped from
+/// the child's value.
+pub fn runtime_search_path_vars(
+    path_entries: &[PathBuf],
+    library_entries: &[PathBuf],
+    current_path: Option<OsString>,
+    current_library_path: Option<OsString>,
+) -> Result<Vec<(&'static str, OsString)>> {
+    runtime_search_path_vars_on(
+        RuntimePlatform::current(),
+        path_entries,
+        library_entries,
+        current_path,
+        current_library_path,
+    )
+}
+
+fn runtime_search_path_vars_on(
+    platform: RuntimePlatform,
+    path_entries: &[PathBuf],
+    library_entries: &[PathBuf],
+    current_path: Option<OsString>,
+    current_library_path: Option<OsString>,
+) -> Result<Vec<(&'static str, OsString)>> {
+    let mut vars = Vec::new();
+    let mut path_entries = path_entries.to_vec();
+    if platform.is_windows() {
+        path_entries.extend(library_entries.iter().cloned());
+    }
+    if let Some(path) = prepend_runtime_paths(&path_entries, current_path)? {
+        vars.push(("PATH", path));
+    }
+    if platform.is_linux()
+        && let Some(library_path) = prepend_runtime_paths(library_entries, current_library_path)?
+    {
+        vars.push(("LD_LIBRARY_PATH", library_path));
+    }
+    Ok(vars)
 }
 
 pub(crate) fn managed_therock_environment_records(
@@ -835,6 +884,121 @@ mod tests {
     use crate::runtime_python_executable_name;
     use crate::test_support::temp_app_paths;
     use crate::unix_time_millis;
+
+    /// A runtime's `bin` and `lib` folders, made real: the variables only keep
+    /// folders that exist.
+    fn runtime_search_path_fixture(
+        name: &str,
+    ) -> (
+        Vec<PathBuf>,
+        Vec<PathBuf>,
+        PathBuf,
+        crate::test_support::TestRoot,
+    ) {
+        let (scratch, _paths) = temp_app_paths(name);
+        let bin = scratch.join("sdk").join("bin");
+        let lib = scratch.join("sdk").join("lib");
+        let inherited = scratch.join("inherited");
+        for dir in [&bin, &lib, &inherited] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        (vec![bin], vec![lib], inherited, scratch)
+    }
+
+    fn search_path_var(vars: &[(&'static str, OsString)], name: &str) -> Option<Vec<PathBuf>> {
+        vars.iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| std::env::split_paths(value).collect())
+    }
+
+    /// The one place the platform rule lives: every engine's runtime environment
+    /// comes from `runtime_search_path_vars`, so pinning it here pins it for all.
+    #[test]
+    fn windows_gets_the_library_folders_on_path_and_no_loader_variable() -> Result<()> {
+        let (bins, libs, inherited, _scratch) =
+            runtime_search_path_fixture("search-path-vars-windows");
+        let vars = runtime_search_path_vars_on(
+            RuntimePlatform::Windows,
+            &bins,
+            &libs,
+            Some(inherited.clone().into()),
+            Some("unused".into()),
+        )?;
+        assert_eq!(
+            search_path_var(&vars, "PATH"),
+            Some(vec![bins[0].clone(), libs[0].clone(), inherited]),
+            "Windows finds a DLL through PATH: the executables first, then the libraries, \
+             then what the child inherits"
+        );
+        assert_eq!(search_path_var(&vars, "LD_LIBRARY_PATH"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn linux_gets_the_library_folders_on_the_loader_path_only() -> Result<()> {
+        let (bins, libs, inherited, _scratch) =
+            runtime_search_path_fixture("search-path-vars-linux");
+        let vars = runtime_search_path_vars_on(
+            RuntimePlatform::Linux,
+            &bins,
+            &libs,
+            Some(inherited.clone().into()),
+            Some(inherited.clone().into()),
+        )?;
+        assert_eq!(
+            search_path_var(&vars, "PATH"),
+            Some(vec![bins[0].clone(), inherited.clone()])
+        );
+        assert_eq!(
+            search_path_var(&vars, "LD_LIBRARY_PATH"),
+            Some(vec![libs[0].clone(), inherited])
+        );
+        Ok(())
+    }
+
+    /// Only Windows and Linux are supported hosts; another one gets no library
+    /// variable rather than a guess at its loader's name.
+    #[test]
+    fn another_platform_gets_the_executables_on_path_and_nothing_for_libraries() -> Result<()> {
+        let (bins, libs, _inherited, _scratch) =
+            runtime_search_path_fixture("search-path-vars-other");
+        let vars =
+            runtime_search_path_vars_on(RuntimePlatform::Other("other"), &bins, &libs, None, None)?;
+        assert_eq!(search_path_var(&vars, "PATH"), Some(bins));
+        assert_eq!(search_path_var(&vars, "LD_LIBRARY_PATH"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_variable_with_nothing_to_hold_is_left_out() -> Result<()> {
+        let vars = runtime_search_path_vars_on(RuntimePlatform::Linux, &[], &[], None, None)?;
+        assert!(vars.is_empty(), "{vars:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_runtime_with_no_recorded_site_packages_still_contributes_its_library_dirs() -> Result<()> {
+        let (scratch, _paths) = temp_app_paths("sdk-library-paths-root-only");
+        let sdk_root = scratch.join("sdk-root");
+        let lib = sdk_root.join("lib");
+        let lib64 = sdk_root.join("lib64");
+        let sysdeps = lib.join("rocm_sysdeps").join("lib");
+        for dir in [&lib, &lib64, &sysdeps] {
+            fs::create_dir_all(dir)?;
+        }
+
+        let mut paths = Vec::new();
+        collect_sdk_library_paths(&sdk_root, &mut paths);
+
+        assert_eq!(
+            paths,
+            vec![lib, lib64, sysdeps],
+            "every library directory under the root that exists is contributed, and `bin`, \
+             which is not on disk, is not"
+        );
+        fs::remove_dir_all(scratch).ok();
+        Ok(())
+    }
 
     #[test]
     fn managed_therock_family_uses_runtime_manifest_not_host_mapping() -> Result<()> {

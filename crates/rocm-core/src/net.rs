@@ -455,4 +455,12 @@ mod tests {
         assert_eq!(format_http_base_url("::1", 11435), "http://[::1]:11435");
         assert_eq!(format_host_port("[::1]", 11435), "[::1]:11435");
     }
+
+    #[test]
+    fn endpoint_parser_supports_ipv6_loopback() {
+        assert_eq!(
+            parse_http_endpoint("http://[::1]:11435/v1"),
+            Some(("::1".to_owned(), 11435))
+        );
+    }
 }

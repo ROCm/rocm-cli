@@ -408,10 +408,76 @@ windows = "x86_64-pc-windows-msvc"
         assert_eq!(normalize_name("a__b..c"), "a-b-c");
     }
 
-    /// The vLLM profile locks the stack the vLLM adapter installs for the
-    /// same ROCm line: until the adapter reads the lock, the two are written
-    /// separately, so each pin in the profile must match its row in
-    /// `engines/vllm/src/discover_builds.rs`.
+    /// Whether a profile's pin takes the builds an installer's own pin takes: the
+    /// same series, or one build inside the installer's series.
+    fn agrees(profile: &Requirement, installer: &Requirement) -> bool {
+        if profile.prefix {
+            installer.prefix && profile.version == installer.version
+        } else {
+            installer.matches(&profile.version)
+        }
+    }
+
+    #[test]
+    fn a_pin_agrees_with_its_own_series_only() {
+        let agree = |profile: &str, installer: &str| {
+            agrees(
+                &Requirement::parse(profile).unwrap(),
+                &Requirement::parse(installer).unwrap(),
+            )
+        };
+        assert!(agree("a==2.13.0+rocm10.1.0", "a==2.13.*"));
+        assert!(agree("a==2.13.*", "a==2.13.*"));
+        assert!(agree("a==2.11.0.2+rocm10.1.0", "a==2.11.0.2"));
+        assert!(!agree("a==2.14.0+rocm10.1.0", "a==2.13.*"));
+        assert!(!agree("a==2.11.0.3+rocm10.1.0", "a==2.11.0.2"));
+        // A wider or narrower series, or a series where the installer pins one
+        // release, is not the same choice.
+        assert!(!agree("a==2.*", "a==2.13.*"));
+        assert!(!agree("a==2.13.*", "a==2.*"));
+        assert!(!agree("a==2.11.*", "a==2.11.0.2"));
+    }
+
+    fn assert_pinned_like(name: &str, profile: &Profile, installer: &str, source: &str) {
+        let installer = Requirement::parse(installer).unwrap();
+        let pinned = profile
+            .requirements
+            .iter()
+            .map(|r| Requirement::parse(r).unwrap())
+            .find(|parsed| parsed.name == installer.name)
+            .unwrap_or_else(|| panic!("{name} does not require {}", installer.name));
+        assert!(
+            agrees(&pinned, &installer),
+            "{name} pins {0}{1}, but {source} pins {0}{2}",
+            installer.name,
+            pinned.specifier(),
+            installer.specifier()
+        );
+    }
+
+    /// Until the installers read the locks, each profile's torch stack is
+    /// written a second time in `rocm_core::torch_stack`, which `rocm install
+    /// sdk` and the vLLM adapter both read.
+    #[test]
+    fn every_profile_pins_the_torch_stack_the_installers_use() {
+        let root = crate::paths::workspace_root().unwrap();
+        for (name, profile) in &Profiles::load(&root).unwrap().profile {
+            let rocm = profile.rocm.as_deref().unwrap();
+            let stack = rocm_core::torch_stack::torch_stack_for(rocm)
+                .unwrap_or_else(|| panic!("no torch stack for {name}'s ROCm {rocm}"));
+            for (package, pin) in stack.packages() {
+                assert_pinned_like(
+                    name,
+                    profile,
+                    &pin.requirement(package),
+                    "rocm_core::torch_stack",
+                );
+            }
+        }
+    }
+
+    /// The same for the packages only the vLLM adapter installs, which its
+    /// build row in `engines/vllm/src/discover_builds.rs` pins.
     #[test]
     fn the_vllm_profile_matches_the_adapters_build_row() {
         let root = crate::paths::workspace_root().unwrap();
@@ -424,59 +490,21 @@ windows = "x86_64-pc-windows-msvc"
             .split("VllmRocmDiscoverBuild {")
             .find(|row| row.contains(&format!("rocm_sdk_version: \"{rocm}\"")))
             .unwrap_or_else(|| panic!("discover_builds.rs has no {rocm} row"));
-        // The value of `field: "…"` or `field: DiscoverVersion::Kind("…")`.
-        let field = |name: &str| -> String {
-            let at = row
-                .find(&format!("{name}: "))
-                .unwrap_or_else(|| panic!("the {rocm} row has no {name}"));
-            let rest = &row[at..];
-            let open = rest.find('"').unwrap() + 1;
-            rest[open..open + rest[open..].find('"').unwrap()].to_owned()
-        };
-        // The profile's pin, as the adapter would write it. A build pinned with
-        // a local tag stands for the adapter's series when the adapter's own
-        // specifier admits its public version, so a patch inside the series
-        // may differ; the tag's ROCm line is `deps check`'s to verify.
-        let requirement = |package: &str, adapter: &str| -> String {
-            let parsed = profile
-                .requirements
-                .iter()
-                .map(|r| Requirement::parse(r).unwrap())
-                .find(|parsed| parsed.name == package)
-                .unwrap_or_else(|| panic!("vllm-rocm10-1 does not require {package}"));
-            match &parsed.local {
-                Some(local) => {
-                    let series = Requirement::parse(&format!("{package}=={adapter}")).unwrap();
-                    if series.matches(&parsed.version) {
-                        adapter.to_owned()
-                    } else {
-                        format!("{}+{local}", parsed.version)
-                    }
-                }
-                None => parsed.specifier()["==".len()..].to_owned(),
-            }
-        };
-        for (package, adapter) in [
-            ("vllm", format!("{}.*", field("vllm_version_prefix"))),
-            ("torch", format!("{}.*", field("torch_version_prefix"))),
-            (
-                "torchvision",
-                format!("{}.*", field("torchvision_version_prefix")),
-            ),
-            (
-                "flash-attn",
-                format!("{}.*", field("flash_attn_version_prefix")),
-            ),
-            (
-                "amd-aiter",
-                format!("{}.*", field("amd_aiter_version_prefix")),
-            ),
-            ("torchaudio", field("torchaudio_version")),
+        for (package, field) in [
+            ("vllm", "vllm_version_prefix"),
+            ("flash-attn", "flash_attn_version_prefix"),
+            ("amd-aiter", "amd_aiter_version_prefix"),
         ] {
-            assert_eq!(
-                requirement(package, &adapter),
-                adapter,
-                "{package}: runtimes/profiles.toml and the vLLM adapter's {rocm} row disagree"
+            let series = row
+                .split_once(&format!("{field}: \""))
+                .and_then(|(_, rest)| rest.split_once('"'))
+                .unwrap_or_else(|| panic!("the {rocm} row has no {field}"))
+                .0;
+            assert_pinned_like(
+                "vllm-rocm10-1",
+                profile,
+                &format!("{package}=={series}.*"),
+                "the vLLM adapter",
             );
         }
     }

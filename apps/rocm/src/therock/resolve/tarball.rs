@@ -2,19 +2,15 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Resolving the SDK tarball a request installs: reading the catalog's
-//! scrapeable index (`parse_tarball_index_html`, with `validate_tarball_file_name`
-//! refusing an entry that is not a plain file name), choosing the newest archive
-//! this request can install (`select_tarball_candidate`, `tarball_family_token`),
-//! and tying that to the resolved family and source (`resolve_tarball_artifact`).
+//! Resolving the SDK tarball a request installs from the catalog's scrapeable
+//! index.
 //!
-//! Builds on `fetch`, `family`, `source` and `version`. The one item it reads
-//! from `therock.rs` is the platform token it matches archive names against,
-//! `platform_tarball_token`, which stays there for good with the other keys and
-//! roots helpers.
+//! Builds on `fetch`, `family`, `source` and `version`. It reads the platform
+//! token it matches archive names against, `platform_tarball_token`, from
+//! `therock.rs`, which keeps it with the other keys and roots helpers.
 
 use super::super::family::{family_resolution_hint, resolve_family};
-use super::super::fetch::download_text_cached;
+use super::super::fetch::{download_text_cached, headline_index_fetch_failure};
 use super::super::platform_tarball_token;
 use super::super::source::{
     RuntimeVersionSelector, SourceLayout, TheRockChannel, gate_install_layout, resolve_source,
@@ -46,6 +42,13 @@ pub(in crate::therock) struct TarballArtifact {
 struct TarballIndexFile {
     name: String,
     mtime: f64,
+}
+
+fn tarball_catalog_headline(channel: TheRockChannel, catalog_url: &str) -> String {
+    format!(
+        "failed to read the TheRock {} tarball catalog at {catalog_url}",
+        channel.as_str()
+    )
 }
 
 pub(in crate::therock) fn resolve_tarball_artifact(
@@ -90,7 +93,13 @@ pub(in crate::therock) fn resolve_tarball_artifact_with_timeout(
         &catalog_cache_key,
         &source.tarball_catalog,
         download_timeout_secs,
-    )?
+    )
+    .map_err(|error| {
+        headline_index_fetch_failure(
+            error,
+            &tarball_catalog_headline(channel, &source.tarball_catalog),
+        )
+    })?
     .text;
     let files = parse_tarball_index_html(&html).with_context(|| {
         format!(

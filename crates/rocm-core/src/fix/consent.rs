@@ -4,21 +4,15 @@
 
 //! Consent and the shared execution helpers of `rocm fix`.
 //!
-//! The consent decision (`consent_without_prompt`, `confirm`), the timeouts
-//! the runners run host commands under, the running-OS family a recipe is
-//! selected by (`current_os`), and the stderr/stdout helpers (`fail!`,
-//! `relay_output`) that cannot themselves panic when a pipe is closed. Used
-//! by `fix.rs` and its runners.
-//!
-//! Also the one way a runner runs a host command ([`run_step`]) and reports
-//! how it ended ([`Step`], [`StepFailure`]): the line printed and the exit
-//! code returned come from the same value, so a timeout cannot be reported as
-//! an exit code, nor an unfinished change as "NOT changed".
+//! A step's failure ([`Step`], [`StepFailure`]) carries the line printed and the exit
+//! code returned as one value, so a timeout cannot be reported as an exit code, nor an
+//! unfinished change as "NOT changed".
 
-use super::options::exit;
 use crate::command_capture::{CommandCapture, CommandOutcome};
+use crate::confirm::{ask_yes_no, interactive_terminal, require_yes_or_interactive_with};
+use crate::exit_code as exit;
 use crate::{runtime_is_linux, runtime_is_windows};
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 use std::process::Command;
 use std::time::Duration;
 
@@ -64,10 +58,12 @@ pub(super) fn relay_output(out: &str, err: &str) {
 /// The runners take this as an injected
 /// `FnMut(&str, &[&str], Duration) -> CommandCapture`, so their tests drive
 /// every [`CommandOutcome`] without a real `setx`, `PowerShell` or `sudo`. It
-/// calls the bounded executor directly rather than the `probe_exec::run`
-/// adapter, which folds a timeout and a failed wait into exit code `124` and
-/// a program that cannot start into `127` -- which is how a timed-out
-/// `usermod` used to be reported as "usermod exited 124".
+/// calls the bounded executor directly, naming the program in the executor's
+/// messages, rather than `probe_exec::run`, which returns the same capture and
+/// labels it `process`. Before `run` returned the capture it folded a timeout
+/// and a failed wait into exit code `124` and a program that cannot start into
+/// `127` -- which is how a timed-out `usermod` used to be reported as "usermod
+/// exited 124".
 ///
 /// The executor stops the direct child only (see `process/bounded.rs`), so a
 /// command run under `sudo` may still finish after a timeout; [`Step::failure`]
@@ -235,39 +231,42 @@ pub(super) fn current_os() -> &'static str {
     }
 }
 
-/// The half of the consent decision that needs no I/O: `Some(verdict)` when the
-/// answer is already determined, `None` when the user must actually be asked.
+/// Whether the user approves applying a fix: `--yes` approves, a shell with nobody
+/// to ask *refuses* rather than silently proceeding, and otherwise the user is
+/// asked `prompt`.
 ///
-/// Split out from [`confirm`] so the two rules that matter — `--yes` approves,
-/// and a non-interactive shell *refuses* rather than silently proceeding — are
-/// testable without a controlled stdin. A test that drove `confirm` directly
-/// would block on `read_line` whenever the suite happened to run with a terminal
-/// attached.
-const fn consent_without_prompt(assume_yes: bool, stdin_is_terminal: bool) -> Option<bool> {
-    if assume_yes {
-        return Some(true);
-    }
-    if !stdin_is_terminal {
-        return Some(false);
-    }
-    None
-}
-
-pub(super) fn confirm(prompt: &str, assume_yes: bool) -> bool {
-    if let Some(verdict) = consent_without_prompt(assume_yes, std::io::stdin().is_terminal()) {
-        if !verdict {
+/// The decision is the shared [`require_yes_or_interactive_with`] and the question
+/// is the shared [`ask_yes_no`], so `rocm fix` refuses outside a terminal exactly
+/// when every other prompting command does (stdin *and* stdout a terminal), with
+/// only the refusal text and the exit code its own. A question that could not be
+/// shown or an answer that could not be read is a no, so nothing is applied on a
+/// terminal that cannot be talked to. `interactive` and `ask` are
+/// passed in so the tests take either side of the guard without a controlled
+/// terminal; a test that drove the real prompt would block on `read_line`
+/// whenever the suite happened to run with a terminal attached.
+fn confirm_with(
+    prompt: &str,
+    assume_yes: bool,
+    interactive: impl FnOnce() -> bool,
+    ask: impl FnOnce(&str) -> anyhow::Result<bool>,
+) -> bool {
+    match require_yes_or_interactive_with(assume_yes, "fix", interactive) {
+        Ok(true) => return true,
+        Ok(false) => {}
+        Err(_) => {
             fail!("{NON_INTERACTIVE_REFUSAL}");
+            return false;
         }
-        return verdict;
     }
-    let _ = crate::confirm::print_prompt(&mut std::io::stdout(), &format!("{prompt} [y/N]: "));
-    let confirmed =
-        crate::confirm::read_answer(&mut std::io::stdin().lock(), &mut std::io::stdout())
-            .unwrap_or(false);
+    let confirmed = ask(prompt).unwrap_or(false);
     if !confirmed {
         fail!("Not confirmed; refusing to apply.");
     }
     confirmed
+}
+
+pub(super) fn confirm(prompt: &str, assume_yes: bool) -> bool {
+    confirm_with(prompt, assume_yes, interactive_terminal, ask_yes_no)
 }
 
 #[cfg(test)]
@@ -451,21 +450,65 @@ mod tests {
         );
     }
 
-    #[test]
-    fn yes_flag_approves_without_prompting() {
-        assert_eq!(consent_without_prompt(true, false), Some(true));
-        assert_eq!(consent_without_prompt(true, true), Some(true));
+    /// Never reached when the guard holds: a call is a failure of the test.
+    fn never_asked(_prompt: &str) -> anyhow::Result<bool> {
+        panic!("nobody can answer, so nothing may be asked")
     }
 
+    #[test]
+    fn yes_flag_approves_without_probing_the_terminal_or_asking() {
+        assert!(confirm_with(
+            "Update User PATH?",
+            true,
+            || panic!("--yes must short-circuit before the terminal probe"),
+            never_asked
+        ));
+    }
+
+    /// The rule the skill relies on: without --yes and with nothing to prompt,
+    /// the answer is a definite NO, never an implicit yes. The probe is the one
+    /// `rocm fix` hands the guard (`interactive_terminal`, which needs stdin and
+    /// stdout both to be a terminal): a stdout that is piped makes it `false`,
+    /// which is what this simulates, and nothing is asked.
     #[test]
     fn non_interactive_shell_refuses_instead_of_proceeding() {
-        // The rule the skill relies on: without --yes and with nothing to prompt,
-        // the answer is a definite NO, never an implicit yes.
-        assert_eq!(consent_without_prompt(false, false), Some(false));
+        assert!(!confirm_with(
+            "Update User PATH?",
+            false,
+            || false,
+            never_asked
+        ));
     }
 
     #[test]
-    fn interactive_shell_without_yes_must_actually_ask() {
-        assert_eq!(consent_without_prompt(false, true), None);
+    fn interactive_shell_without_yes_asks_the_question_it_was_given() {
+        let mut asked = Vec::new();
+        let approved = confirm_with(
+            "Update User PATH?",
+            false,
+            || true,
+            |prompt| {
+                asked.push(prompt.to_owned());
+                Ok(true)
+            },
+        );
+        assert!(approved);
+        assert_eq!(asked, ["Update User PATH?"]);
+    }
+
+    #[test]
+    fn a_no_an_unreadable_answer_and_an_unwritable_question_all_decline() {
+        assert!(!confirm_with(
+            "Update User PATH?",
+            false,
+            || true,
+            |_| Ok(false)
+        ));
+        assert!(!confirm_with(
+            "Update User PATH?",
+            false,
+            || true,
+            |_| { Err(anyhow::anyhow!("failed to read the confirmation")) }
+        ));
     }
 }

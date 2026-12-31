@@ -2,10 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Rendering of the catalog for people: the listing `rocm fix` prints with no
-//! fix-id, a recipe's plan, its verify lines, the flag summary `rocm diagnose`
-//! shares, and the refusal printed when a diagnosis position (`#2`) is passed
-//! as a fix-id.
+//! Rendering of the catalog for people.
 
 use super::catalog::{FixRecipe, RECIPES, find_recipe};
 use super::consent::current_os;

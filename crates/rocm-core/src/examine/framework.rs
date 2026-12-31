@@ -4,9 +4,11 @@
 
 //! The framework probes: PyTorch (through the active runtime, a project
 //! environment the user named, or `PATH`) and llama.cpp.
+//! A probe run that timed out or whose output may be short is noted as such.
 
 use super::{Examination, FrameworkProbe};
-use crate::probe_exec::{run, run_with_env, which};
+use crate::command_capture::{CommandCapture, CommandOutcome};
+use crate::probe_exec::{reported_rc, run, run_with_env, which};
 use crate::{FrameworkInterpreter, InterpreterOrigin, RUNTIME_LIBRARY_PATH_ENV};
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -123,12 +125,12 @@ fn probe_pytorch_in_project_env(e: &mut Examination, interpreter: &FrameworkInte
         "Probed torch with the interpreter of --python: {}",
         interpreter.python.display()
     ));
-    let (rc, out, err) = run(
+    let capture = run(
         &interpreter.python.display().to_string(),
         &["-c", PYTORCH_PROBE],
         Duration::from_secs(20),
     );
-    record_pytorch_probe(e, rc, &out, &err);
+    record_pytorch_probe(e, &capture);
 }
 
 /// Probe the torch the engines will actually load.
@@ -173,13 +175,13 @@ fn probe_pytorch_in_runtime(e: &mut Examination, interpreter: &FrameworkInterpre
         );
     }
     let env = runtime_library_path_env(e, &library_paths);
-    let (rc, out, err) = run_with_env(
+    let capture = run_with_env(
         &interpreter.python.display().to_string(),
         &["-c", PYTORCH_PROBE],
         &env,
         Duration::from_secs(20),
     );
-    record_pytorch_probe(e, rc, &out, &err);
+    record_pytorch_probe(e, &capture);
 }
 
 /// Compose the loader path a runtime's torch needs, runtime entries ahead of
@@ -236,53 +238,92 @@ fn probe_pytorch_on_path(e: &mut Examination) {
         return;
     };
     e.framework_source = "path".to_owned();
-    let (rc, out, err) = run(py, &["-c", PYTORCH_PROBE], Duration::from_secs(20));
-    let (rc, out, err) = if (rc != 0 || out.trim().is_empty()) && py == "python" && which("python3")
+    let mut capture = run(py, &["-c", PYTORCH_PROBE], Duration::from_secs(20));
+    if (!capture.succeeded() || capture.stdout.trim().is_empty())
+        && py == "python"
+        && which("python3")
     {
-        let (rc2, out2, err2) = run("python3", &["-c", PYTORCH_PROBE], Duration::from_secs(20));
-        if out2.trim().is_empty() {
-            (rc, out, err)
-        } else {
-            (rc2, out2, err2)
+        let retry = run("python3", &["-c", PYTORCH_PROBE], Duration::from_secs(20));
+        if !retry.stdout.trim().is_empty() {
+            capture = retry;
         }
-    } else {
-        (rc, out, err)
-    };
-    record_pytorch_probe(e, rc, &out, &err);
+    }
+    record_pytorch_probe(e, &capture);
 }
 
-fn record_pytorch_probe(e: &mut Examination, rc: i32, out: &str, err: &str) {
+/// The note for a torch probe that printed nothing: what the run's ending says
+/// about the interpreter, or else what its origin says about the advice to give.
+///
+/// A program that could not be started and a timeout are facts about the
+/// interpreter, not about torch, and the venv advice of the last arm is actively
+/// wrong for a managed runtime — its interpreter is the one that was asked. A
+/// failure to wait reads as a timeout here, as it always has, and an interpreter
+/// that itself exits `127` or `124` (a shim whose target is missing, `timeout`)
+/// still reads as one that could not be started or timed out, because the notes
+/// were once chosen from an exit code those numbers stood for.
+fn empty_probe_note(outcome: CommandOutcome, framework_source: &str) -> &'static str {
+    match outcome {
+        CommandOutcome::NotFound | CommandOutcome::SpawnFailed(_) | CommandOutcome::Exited(127) => {
+            "The torch probe interpreter could not be started."
+        }
+        CommandOutcome::TimedOut | CommandOutcome::WaitFailed | CommandOutcome::Exited(124) => {
+            "The torch probe timed out."
+        }
+        _ if framework_source == "managed-runtime" => {
+            "The active managed runtime's interpreter returned nothing for the torch probe."
+        }
+        // The user named this interpreter, so "activate the venv" would send them
+        // to a different one.
+        _ if framework_source != "path" => {
+            "The named interpreter returned nothing for the torch probe; check that it is a Python interpreter."
+        }
+        _ => {
+            "Could not import torch; if PyTorch is in a venv, activate it and re-run inside that venv."
+        }
+    }
+}
+
+/// The note for a run that printed something but may have printed less than it
+/// would have: one that was cut off at its deadline, or one that exited `0` while
+/// a descendant was still writing or a pipe failed to read
+/// ([`CommandCapture::incomplete_output_note`]). `None` for a run whose output
+/// is whole, and for one that failed on its own: that one is described by what it
+/// printed.
+fn cut_short_note(label: &str, capture: &CommandCapture) -> Option<String> {
+    if capture.outcome.ran_out_of_time() {
+        return Some(format!("{label} timed out; its output may be incomplete."));
+    }
+    capture
+        .incomplete_output_note()
+        .map(|why| format!("{label} output may be incomplete ({why})."))
+}
+
+fn record_pytorch_probe(e: &mut Examination, capture: &CommandCapture) {
+    let out = capture.stdout.as_str();
+    let err = capture.stderr.as_str();
     if out.trim().is_empty() {
-        // `run` reports 127 when the program could not be spawned and 124 on
-        // timeout. Those are facts about the interpreter, not about torch, and
-        // the venv advice below is actively wrong for a managed runtime — its
-        // interpreter is the one that was asked.
-        e.framework_notes.push(match rc {
-            127 => "The torch probe interpreter could not be started.".to_owned(),
-            124 => "The torch probe timed out.".to_owned(),
-            _ if e.framework_source == "managed-runtime" => {
-                "The active managed runtime's interpreter returned nothing for the torch probe."
-                    .to_owned()
-            }
-            // The user named this interpreter, so "activate the venv" would
-            // send them to a different one.
-            _ if e.framework_source != "path" => {
-                "The named interpreter returned nothing for the torch probe; check that it is a Python interpreter."
-                    .to_owned()
-            }
-            _ => "Could not import torch; if PyTorch is in a venv, activate it and re-run inside that venv."
-                .to_owned(),
-        });
+        e.framework_notes
+            .push(empty_probe_note(capture.outcome, &e.framework_source).to_owned());
         if let Some(last) = err.trim().lines().last() {
             let snippet: String = last.chars().take(200).collect();
             e.framework_notes.push(format!("python stderr: {snippet}"));
         }
         return;
     }
+    // Said before the answer is read: whatever torch is described below, the
+    // reader should know the probe did not finish cleanly.
+    let cut_short = cut_short_note("The torch probe", capture);
+    if let Some(note) = &cut_short {
+        e.framework_notes.push(note.clone());
+    }
     let Ok(data) = serde_json::from_str::<serde_json::Value>(out.trim()) else {
-        let snippet: String = out.chars().take(200).collect();
-        e.framework_notes
-            .push(format!("torch probe returned non-JSON: {snippet}"));
+        // A probe that was cut off mid-answer returned half a document, not a
+        // different kind of text: the note above already says what happened.
+        if cut_short.is_none() {
+            let snippet: String = out.chars().take(200).collect();
+            e.framework_notes
+                .push(format!("torch probe returned non-JSON: {snippet}"));
+        }
         return;
     };
     // `ok` is set as soon as `import torch` returns, so an `error` beside it
@@ -382,11 +423,22 @@ fn probe_llama_cpp(e: &mut Examination) {
             .push("No llama.cpp binary (llama-cli/llama-server/main) on PATH.".to_owned());
         return;
     };
-    let (rc, out, err) = run(binary, &["--version"], Duration::from_secs(10));
-    let body = format!("{out}{err}");
-    if rc != 0 && body.is_empty() {
+    let capture = run(binary, &["--version"], Duration::from_secs(10));
+    record_llama_cpp_probe(e, binary, &capture);
+}
+
+fn record_llama_cpp_probe(e: &mut Examination, binary: &str, capture: &CommandCapture) {
+    let body = format!("{}{}", capture.stdout, capture.stderr);
+    if !capture.succeeded() && body.is_empty() {
         e.framework_notes
-            .push(format!("{binary} --version exited rc={rc}"));
+            .push(if capture.outcome.ran_out_of_time() {
+                format!("{binary} --version timed out")
+            } else {
+                format!(
+                    "{binary} --version exited rc={}",
+                    reported_rc(capture.outcome)
+                )
+            });
         return;
     }
     // Set only now that this probe is the one answering. Setting it on finding
@@ -398,6 +450,9 @@ fn probe_llama_cpp(e: &mut Examination) {
         || "unknown".to_owned(),
         |line| line.chars().take(200).collect(),
     );
+    if let Some(note) = cut_short_note(&format!("{binary} --version"), capture) {
+        e.framework_notes.push(note);
+    }
     if body.contains("HIP") || body.contains("ROCm") || body.contains("hipBLAS") {
         e.framework_rocm_version = "GGML_HIP=ON".to_owned();
     } else {
@@ -1239,6 +1294,326 @@ ctypes.WinDLL = Dll
         assert!(
             e.framework_notes.iter().any(|note| note
                 .ends_with("then failed: RuntimeError: HIP error: invalid device ordinal")),
+            "{:?}",
+            e.framework_notes
+        );
+    }
+}
+
+/// The notes a torch probe or a llama.cpp version probe that printed nothing
+/// gets, driven over scripted captures so every way a run can end is reachable
+/// on every host (a real wait failure cannot be provoked, and the Windows job
+/// has no Linux interpreter to start).
+#[cfg(test)]
+mod empty_probe_note_tests {
+    use super::{
+        CommandCapture, CommandOutcome, empty_probe_note, record_llama_cpp_probe,
+        record_pytorch_probe,
+    };
+    use crate::examine::Examination;
+    use crate::test_support::scripted_capture;
+
+    const NOT_STARTED: &str = "The torch probe interpreter could not be started.";
+    const TIMED_OUT: &str = "The torch probe timed out.";
+    const RUNTIME: &str =
+        "The active managed runtime's interpreter returned nothing for the torch probe.";
+    const NAMED: &str = "The named interpreter returned nothing for the torch probe; check that it is a Python interpreter.";
+    const PATH: &str =
+        "Could not import torch; if PyTorch is in a venv, activate it and re-run inside that venv.";
+
+    fn capture(outcome: CommandOutcome, stderr: &str) -> CommandCapture {
+        scripted_capture(&["python"], outcome, "", stderr, None)
+    }
+
+    #[test]
+    fn a_probe_that_could_not_run_says_so_whatever_the_interpreter_came_from() {
+        let not_started = [
+            CommandOutcome::NotFound,
+            CommandOutcome::SpawnFailed(std::io::ErrorKind::PermissionDenied),
+            // A shim whose target is missing exits 127 itself; it has always read
+            // as an interpreter that could not be started.
+            CommandOutcome::Exited(127),
+        ];
+        let timed_out = [
+            CommandOutcome::TimedOut,
+            // A failure to wait is its own outcome but reads as a timeout here.
+            CommandOutcome::WaitFailed,
+            CommandOutcome::Exited(124),
+        ];
+        for source in ["managed-runtime", "path", "python-arg"] {
+            for outcome in not_started {
+                assert_eq!(
+                    empty_probe_note(outcome, source),
+                    NOT_STARTED,
+                    "{outcome:?}"
+                );
+            }
+            for outcome in timed_out {
+                assert_eq!(empty_probe_note(outcome, source), TIMED_OUT, "{outcome:?}");
+            }
+        }
+        assert_ne!(CommandOutcome::WaitFailed, CommandOutcome::TimedOut);
+    }
+
+    #[test]
+    fn a_probe_that_ran_and_printed_nothing_is_described_by_where_its_interpreter_came_from() {
+        for outcome in [
+            CommandOutcome::Exited(0),
+            CommandOutcome::Exited(1),
+            CommandOutcome::Signaled(Some(9)),
+        ] {
+            assert_eq!(empty_probe_note(outcome, "managed-runtime"), RUNTIME);
+            assert_eq!(empty_probe_note(outcome, "python-arg"), NAMED);
+            assert_eq!(empty_probe_note(outcome, "path"), PATH);
+        }
+    }
+
+    #[test]
+    fn a_wait_failure_and_a_timeout_leave_the_same_notes_on_the_examination() {
+        let notes = |outcome| {
+            let mut e = Examination {
+                framework_source: "managed-runtime".to_owned(),
+                ..Examination::default()
+            };
+            record_pytorch_probe(&mut e, &capture(outcome, "boom\nlast words\n"));
+            e.framework_notes
+        };
+
+        let timed_out = notes(CommandOutcome::TimedOut);
+        assert_eq!(
+            timed_out,
+            vec![TIMED_OUT.to_owned(), "python stderr: last words".to_owned()]
+        );
+        assert_eq!(notes(CommandOutcome::WaitFailed), timed_out);
+    }
+
+    fn llama_capture(outcome: CommandOutcome, stdout: &str) -> CommandCapture {
+        scripted_capture(&["llama-cli", "--version"], outcome, stdout, "", None)
+    }
+
+    #[test]
+    fn a_llama_cpp_version_run_that_failed_and_printed_nothing_reports_its_rc_and_claims_nothing() {
+        // A run that ran out of time is not here: it never had an rc, and it has
+        // its own note (`a_llama_cpp_version_run_that_timed_out_and_printed_nothing_says_so`).
+        for (outcome, rc) in [
+            (CommandOutcome::Exited(2), 2),
+            (CommandOutcome::Signaled(Some(9)), -1),
+            (CommandOutcome::NotFound, 127),
+            (
+                CommandOutcome::SpawnFailed(std::io::ErrorKind::PermissionDenied),
+                127,
+            ),
+        ] {
+            let untouched = Examination::default();
+            let mut e = Examination::default();
+            record_llama_cpp_probe(&mut e, "llama-cli", &llama_capture(outcome, ""));
+            assert_eq!(
+                e.framework_notes,
+                vec![format!("llama-cli --version exited rc={rc}")],
+                "{outcome:?}"
+            );
+            assert_eq!(e.framework, untouched.framework, "{outcome:?}");
+            assert_eq!(
+                e.framework_source, untouched.framework_source,
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_llama_cpp_version_run_that_failed_but_printed_something_still_answers() {
+        let mut e = Examination::default();
+        record_llama_cpp_probe(
+            &mut e,
+            "llama-cli",
+            &llama_capture(CommandOutcome::Exited(1), "version: 4000 (HIP)\n"),
+        );
+        assert_eq!(e.framework, "llama-cpp");
+        assert_eq!(e.framework_source, "path");
+        assert_eq!(e.framework_version, "version: 4000 (HIP)");
+        assert_eq!(e.framework_rocm_version, "GGML_HIP=ON");
+        assert!(e.framework_notes.is_empty(), "{:?}", e.framework_notes);
+    }
+}
+
+/// What the torch and llama.cpp probes make of a run that was cut short: one that
+/// timed out after printing something, and one that exited `0` with output a
+/// descendant was still writing. Scripted captures reach every host and every
+/// ending, as in `empty_probe_note_tests`; the last test runs a real stand-in
+/// interpreter through the real executor.
+#[cfg(test)]
+mod cut_short_probe_tests {
+    use super::{CommandCapture, CommandOutcome, record_llama_cpp_probe, record_pytorch_probe};
+    use crate::examine::Examination;
+    use crate::test_support::scripted_capture;
+
+    const WHOLE_JSON: &str =
+        r#"{"ok": true, "version": "2.5.0", "hip": "6.4.0", "arch_list": ["gfx1100"]}"#;
+    const STILL_ARRIVING: &str = "output was still arriving when the drain grace ended";
+
+    fn capture(outcome: CommandOutcome, stdout: &str, detail: Option<&str>) -> CommandCapture {
+        scripted_capture(&["probe"], outcome, stdout, "", detail)
+    }
+
+    fn torch(capture: &CommandCapture) -> Examination {
+        let mut e = Examination {
+            framework_source: "path".to_owned(),
+            ..Examination::default()
+        };
+        record_pytorch_probe(&mut e, capture);
+        e
+    }
+
+    fn llama(capture: &CommandCapture) -> Examination {
+        let mut e = Examination::default();
+        record_llama_cpp_probe(&mut e, "llama-cli", capture);
+        e
+    }
+
+    const TORCH_TIMED_OUT: &str = "The torch probe timed out; its output may be incomplete.";
+
+    #[test]
+    fn a_torch_probe_that_timed_out_after_a_partial_answer_says_so_and_not_non_json() {
+        for outcome in [CommandOutcome::TimedOut, CommandOutcome::WaitFailed] {
+            let e = torch(&capture(outcome, r#"{"ok": tr"#, None));
+            assert_eq!(e.framework_notes, [TORCH_TIMED_OUT], "{outcome:?}");
+            assert_eq!(e.framework, "unknown", "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn a_torch_probe_that_timed_out_after_a_whole_answer_is_described_with_the_note() {
+        let e = torch(&capture(CommandOutcome::TimedOut, WHOLE_JSON, None));
+        assert_eq!(e.framework, "pytorch");
+        assert_eq!(e.framework_version, "2.5.0");
+        assert!(
+            e.framework_notes.iter().any(|n| n == TORCH_TIMED_OUT),
+            "{:?}",
+            e.framework_notes
+        );
+    }
+
+    #[test]
+    fn a_torch_probe_that_exited_zero_with_output_still_arriving_notes_the_shortfall() {
+        let whole = torch(&capture(
+            CommandOutcome::Exited(0),
+            WHOLE_JSON,
+            Some(STILL_ARRIVING),
+        ));
+        assert_eq!(whole.framework, "pytorch");
+        assert_eq!(
+            whole.framework_notes,
+            [format!(
+                "The torch probe output may be incomplete ({STILL_ARRIVING})."
+            )]
+        );
+
+        let partial = torch(&capture(
+            CommandOutcome::Exited(0),
+            r#"{"ok": tr"#,
+            Some(STILL_ARRIVING),
+        ));
+        assert_eq!(partial.framework_notes, whole.framework_notes);
+    }
+
+    #[test]
+    fn a_torch_probe_that_exited_zero_with_a_whole_answer_has_no_note() {
+        let e = torch(&capture(CommandOutcome::Exited(0), WHOLE_JSON, None));
+        assert_eq!(e.framework, "pytorch");
+        assert!(e.framework_notes.is_empty(), "{:?}", e.framework_notes);
+    }
+
+    #[test]
+    fn a_torch_probe_that_exited_non_zero_with_unreadable_output_is_still_non_json() {
+        // Only a run cut short is excused from the non-JSON note: one that
+        // failed on its own printed text, and the text is the finding.
+        let e = torch(&capture(CommandOutcome::Exited(1), "Traceback", None));
+        assert_eq!(
+            e.framework_notes,
+            ["torch probe returned non-JSON: Traceback"]
+        );
+    }
+
+    #[test]
+    fn a_llama_cpp_version_run_that_timed_out_and_printed_nothing_says_so() {
+        for outcome in [CommandOutcome::TimedOut, CommandOutcome::WaitFailed] {
+            let e = llama(&capture(outcome, "", None));
+            assert_eq!(
+                e.framework_notes,
+                ["llama-cli --version timed out"],
+                "{outcome:?}"
+            );
+            assert_eq!(e.framework, "unknown", "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn a_llama_cpp_version_run_that_timed_out_after_printing_answers_with_a_note() {
+        let e = llama(&capture(
+            CommandOutcome::TimedOut,
+            "version: 4000 (HIP)\n",
+            None,
+        ));
+        assert_eq!(e.framework, "llama-cpp");
+        assert_eq!(e.framework_version, "version: 4000 (HIP)");
+        assert_eq!(
+            e.framework_notes,
+            ["llama-cli --version timed out; its output may be incomplete."]
+        );
+    }
+
+    #[test]
+    fn a_llama_cpp_version_run_that_exited_zero_with_output_still_arriving_notes_the_shortfall() {
+        let e = llama(&capture(
+            CommandOutcome::Exited(0),
+            "version: 4000 (HIP)\n",
+            Some(STILL_ARRIVING),
+        ));
+        assert_eq!(e.framework, "llama-cpp");
+        assert_eq!(
+            e.framework_notes,
+            [format!(
+                "llama-cli --version output may be incomplete ({STILL_ARRIVING})."
+            )]
+        );
+    }
+
+    #[test]
+    fn a_llama_cpp_version_run_that_exited_zero_whole_has_no_note() {
+        let e = llama(&capture(
+            CommandOutcome::Exited(0),
+            "version: 4000 (HIP)\n",
+            None,
+        ));
+        assert!(e.framework_notes.is_empty(), "{:?}", e.framework_notes);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_interpreter_that_exits_zero_and_leaves_a_writer_is_described_and_the_note_says_so() {
+        use super::{FrameworkInterpreter, FrameworkProbe, InterpreterOrigin, probe_framework};
+        use crate::fake_executable::write_fake_executable;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let python = dir.path().join("python");
+        write_fake_executable(
+            &python,
+            format!("#!/bin/sh\nprintf '%s' '{WHOLE_JSON}'\n(sleep 2; echo late) &\nexit 0\n"),
+        )
+        .expect("plant interpreter");
+        let interpreter = FrameworkInterpreter {
+            python,
+            library_paths: Vec::new(),
+            origin: InterpreterOrigin::PythonFlag,
+        };
+        let mut e = Examination::default();
+        probe_framework(&mut e, FrameworkProbe::PyTorch, Some(&interpreter));
+
+        assert_eq!(e.framework, "pytorch");
+        assert!(
+            e.framework_notes
+                .iter()
+                .any(|n| n.starts_with("The torch probe output may be incomplete")),
             "{:?}",
             e.framework_notes
         );
