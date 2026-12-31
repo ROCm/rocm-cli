@@ -163,9 +163,7 @@ fn locked_assets<'a>(
             }
             let sha256 = field("checksum")?
                 .strip_prefix("sha256:")
-                .filter(|hex| {
-                    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                })
+                .filter(|hex| is_sha256_hex(hex))
                 .ok_or_else(|| {
                     format!("tools.{tool:?} {key} checksum is not a sha256 hex digest")
                 })?;
@@ -175,6 +173,11 @@ fn locked_assets<'a>(
         }
     }
     Ok(assets)
+}
+
+/// 64 lowercase hex digits, as mise records a SHA-256.
+pub fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// `github:lemonade-sdk/lemonade` -> `LEMONADE`: the last path segment,

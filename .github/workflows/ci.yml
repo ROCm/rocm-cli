@@ -71,8 +71,9 @@ env:
 # with no timeout — holds a runner for six hours and, in the merge queue, stalls
 # every queued PR behind it with no signal that anything is wrong. The values here
 # are deliberately loose (roughly 4x the observed p100 for most jobs, which is
-# under 3 min; the two Windows jobs are the exception, since they run for many
-# minutes on a cold pull-request cache and keep a 45 min limit) so they never fire
+# under 3 min; the exceptions are the two Windows jobs, since they run for many
+# minutes on a cold pull-request cache and keep a 45 min limit, and
+# `runtime-locks`, which downloads every AMD wheel) so they never fire
 # on a merely slow run; they exist to convert a silent multi-hour stall into a
 # prompt, legible failure. Raise a value if a job legitimately grows into it.
 jobs:

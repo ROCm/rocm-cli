@@ -23,6 +23,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 
+pub(crate) use super::pins_gen::is_sha256_hex;
+
 /// Workspace-relative paths of the mise config and lock.
 pub(crate) const MISE_CONFIG: &str = "runtimes/mise.toml";
 pub(crate) const MISE_LOCK: &str = "runtimes/mise.lock";
@@ -401,11 +403,6 @@ pub(crate) fn download_problems(
     let mut out = row_problems(name, version, platform, asset);
     out.extend(source_problems(name, version, platform, asset));
     out
-}
-
-/// 64 lowercase hex digits, as mise records a SHA-256.
-pub(crate) fn is_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// A URL path segment that means only itself: no `.`/`..`, no `%` escape, no

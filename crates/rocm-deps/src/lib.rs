@@ -102,6 +102,13 @@ mod tests {
         }
     }
 
+    /// Only a download checks a digest against its archive, so one recorded for
+    /// both platforms would pass every offline check of its shape.
+    #[test]
+    fn each_platform_has_its_own_digest() {
+        assert_ne!(LEMONADE_LINUX_X64_SHA256, LEMONADE_WINDOWS_X64_SHA256);
+    }
+
     #[test]
     fn a_tagged_version_is_accepted_anywhere_a_version_is() {
         assert_eq!(
