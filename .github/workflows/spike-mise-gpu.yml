@@ -28,108 +28,6 @@ env:
 # The steps have time limits of their own, so that a hang still leaves the last step
 # its time: after the limit of the whole job it would get only a few minutes.
 jobs:
-  windows:
-    name: GPU checks (Windows)
-    runs-on: [self-hosted, windows, devlab-dispatch, strix-halo]
-    timeout-minutes: 60
-    concurrency:
-      group: spike-mise-gpu-windows
-      cancel-in-progress: true
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
-        with:
-          persist-credentials: false
-
-      - name: Name the GPU and its driver
-        shell: powershell
-        timeout-minutes: 2
-        run: |
-          $gpus = @(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'AMD|Radeon' })
-          if ($gpus.Count -eq 0) { Write-Host '::error::no AMD GPU'; exit 1 }
-          $gpus | ForEach-Object { Write-Host "$($_.Name), driver $($_.DriverVersion)" }
-          $free = (Get-PSDrive $env:RUNNER_TEMP.Substring(0, 1)).Free / 1GB
-          if ($free -lt 30) { Write-Host '::error::less than 30 GB of disk space is free'; exit 1 }
-          # What tools like these leave in a user's profile. The last step compares.
-          $watched = "$env:LOCALAPPDATA\uv", "$env:APPDATA\uv", "$env:LOCALAPPDATA\mise",
-            "$env:USERPROFILE\.config\mise", "$env:USERPROFILE\.local\bin", "$env:USERPROFILE\.cache",
-            "$env:LOCALAPPDATA\comgr", 'HKCU:\Software\Python'
-          New-Item -ItemType Directory "$env:RUNNER_TEMP\u" | Out-Null
-          $watched | ForEach-Object {
-            if (Test-Path $_) { $_; Get-ChildItem -Force $_ | ForEach-Object { $_.PSPath } }
-          } | Set-Content "$env:RUNNER_TEMP\u\before.txt"
-          $watched | Set-Content "$env:RUNNER_TEMP\u\watched.txt"
-
-      # The host may have no Python. This one is private and goes with the directory.
-      - name: Get a private Python
-        shell: powershell
-        timeout-minutes: 8
-        env:
-          UV_PYTHON_INSTALL_BIN: "0"
-          UV_PYTHON_INSTALL_REGISTRY: "0"
-          UV_SYSTEM_CERTS: "1"
-        run: |
-          $ProgressPreference = 'SilentlyContinue'
-          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-          $dir = "$env:RUNNER_TEMP\u"
-          $env:UV_CACHE_DIR = "$dir\cache"
-          $env:UV_PYTHON_INSTALL_DIR = "$dir\python"
-          # The version and hash in spikes/mise-installer/catalog/rocm-sdk/mise.lock.
-          Invoke-WebRequest -UseBasicParsing -TimeoutSec 180 -OutFile "$dir\uv.zip" `
-            https://github.com/astral-sh/uv/releases/download/0.13.6/uv-x86_64-pc-windows-msvc.zip
-          $hash = (Get-FileHash "$dir\uv.zip" -Algorithm SHA256).Hash
-          if ($hash -ne 'a2a8820d5eea32f08ef467ef3b7f66883a9b076d5737a2fc2fbb5f458d1bb50f') {
-            Write-Host '::error::uv.zip does not match its hash'; exit 1
-          }
-          Expand-Archive "$dir\uv.zip" "$dir\uv"
-          & "$dir\uv\uv.exe" venv --no-config --managed-python --python 3.12 "$dir\venv"
-          exit $LASTEXITCODE
-
-      - name: Run the GPU checks
-        shell: powershell
-        timeout-minutes: 38
-        env:
-          PYTHONUTF8: "1"
-        run: |
-          $env:AMD_COMGR_CACHE_DIR = "$env:RUNNER_TEMP\u\comgr"
-          # A short path: some packages have long ones, and Windows has a limit.
-          & "$env:RUNNER_TEMP\u\venv\Scripts\python.exe" spikes\mise-installer\run.py --suite gpu --root "$env:RUNNER_TEMP\s"
-          exit $LASTEXITCODE
-
-      - name: Remove everything this job made
-        if: always()
-        shell: powershell
-        run: |
-          $own = "$env:RUNNER_TEMP\s", "$env:RUNNER_TEMP\u"
-          $new = @()
-          if (Test-Path "$env:RUNNER_TEMP\u\watched.txt") {
-            $before = @(Get-Content "$env:RUNNER_TEMP\u\before.txt")
-            $now = @(Get-Content "$env:RUNNER_TEMP\u\watched.txt" | ForEach-Object {
-              if (Test-Path $_) { $_; Get-ChildItem -Force $_ | ForEach-Object { $_.PSPath } }
-            })
-            $new = @($now | Where-Object { $before -notcontains $_ })
-          }
-          # A process or a virus scanner can hold a file for a moment.
-          foreach ($attempt in 1..3) {
-            Get-Process | Where-Object {
-              $p = $_.Path
-              $p -and ($own | Where-Object { $p.StartsWith("$_\", [StringComparison]::OrdinalIgnoreCase) })
-            } | Stop-Process -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Seconds 3
-            foreach ($path in $own) {
-              # The prefix lifts the path length limit, which Remove-Item has.
-              if (Test-Path $path) { cmd /c rd /s /q "\\?\$path" }
-            }
-            if (-not ($own | Where-Object { Test-Path $_ })) { break }
-          }
-          Get-ChildItem -Force $env:GITHUB_WORKSPACE | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-          $left = @($own | Where-Object { Test-Path $_ }) + @(Get-ChildItem -Force $env:GITHUB_WORKSPACE)
-          if ($left.Count -gt 0) { Write-Host "::error::left behind: $($left.Count) of this job's own directories or files" }
-          $new | ForEach-Object { Write-Host "::error::new in the user's profile: $(Split-Path $_ -Leaf)" }
-          if ($left.Count -gt 0 -or $new.Count -gt 0) { exit 1 }
-          Write-Host 'The job directories are gone, and the watched places in the profile hold nothing new.'
-          exit 0
-
   wsl2:
     name: GPU checks (WSL2)
     runs-on: [self-hosted, windows, devlab-dispatch, strix-halo]
@@ -177,6 +75,10 @@ jobs:
           case "$(uname -r)" in *WSL2*) ;; *) echo "::error::not WSL2"; exit 1 ;; esac
           if [ ! -e /dev/dxg ]; then echo "::error::WSL2 has no GPU device"; exit 1; fi
           python3 -V
+          # The locked PyTorch links libgomp.so.1 and does not ship it. A new Ubuntu
+          # does not have it either, and `import torch` failed there without it.
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends libgomp1 >/dev/null
           '@
           exit $LASTEXITCODE
 

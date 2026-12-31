@@ -734,6 +734,23 @@ def claim_16(new):
     return text
 
 
+def needs_from_host(install):
+    """Libraries that neither the installed packages nor this machine has."""
+    libraries = [p for p in (install / "venv").rglob("*.so*") if p.is_file()]
+    shipped = {p.name for p in libraries}
+    # `ldd` fails on some files that are not libraries, so only its lines count.
+    listed = subprocess.run(
+        ["ldd", *map(str, libraries)],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=600,
+        check=False,
+    ).stdout
+    missing = set(re.findall(r"^\s*(\S+) => not found", listed, re.MULTILINE))
+    return sorted(missing - shipped)
+
+
 def claim_17(new):
     """Diagnosis for WSL2: is a missing library name all that hides the GPU?"""
     if "microsoft" not in platform.release().lower():
@@ -742,7 +759,7 @@ def claim_17(new):
     if not (install / "gpu.txt").exists():
         raise NotProven("needs the install of claim 3")
     box = new("c3")
-    lines = []
+    lines = [f"libraries missing here: {', '.join(needs_from_host(install)) or 'none'}"]
     broken = False
     for venv in (install / "venv", box.root / "second"):
         python = venv_python(venv)
