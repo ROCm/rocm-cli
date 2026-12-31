@@ -207,6 +207,7 @@ holds the build to chosen versions.
 
 GPU drivers stay outside: kernel modules and the Windows driver installer are
 system state that needs root, not a per-user runtime. The WSL user-space
-library `librocdxg` may not need a pin of its own: `rocm-sdk-core` 7.14.1
-ships `librocdxg.so.1`, but the runtime opens `librocdxg.so`, so whether that
-copy is used without the separate package is unverified.
+library `librocdxg` needs no pin of its own for ROCm 10.1.0: the runtime loads
+the `librocdxg.so.1` that `rocm-sdk-core` ships, with no separate package and no
+link made by hand. PyTorch on Ubuntu 24.04 also needs the distribution's
+`libgomp1`, which these locks do not cover.
