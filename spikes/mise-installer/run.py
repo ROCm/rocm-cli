@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import threading
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -143,6 +144,9 @@ class Sandbox:
             "UV_PYTHON_INSTALL_DIR": str(self.root / "data" / "uv-python"),
             # Networks that inspect TLS add their own certificate to the system.
             "UV_SYSTEM_CERTS": "1",
+            # No launchers in the user's directories and no Windows registry entries.
+            "UV_PYTHON_INSTALL_BIN": "0",
+            "UV_PYTHON_INSTALL_REGISTRY": "0",
             "MISE_TMP_DIR": str(self.root / "tmp"),
             "TMPDIR": str(self.root / "tmp"),
             "TEMP": str(self.root / "tmp"),
@@ -190,21 +194,28 @@ class Sandbox:
             shutil.copyfile(HERE / "catalog" / catalog / name, self.app / name)
 
     def run(self, *args, ok=True, **env):
-        result = subprocess.run(
-            [str(self.mise), *args],
-            cwd=self.app,
-            env=self.env | env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=3600,
-            check=False,
-        )
+        return self.call(self.mise, *args, ok=ok, **env)
+
+    def call(self, program, *args, ok=True, timeout=2400, **env):
+        line = " ".join([Path(program).stem, *map(str, args)])
+        try:
+            result = subprocess.run(
+                [str(program), *map(str, args)],
+                cwd=self.app,
+                env=self.env | env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise Fail(f"{line} did not end within {timeout} s") from None
         if ok and result.returncode != 0:
-            raise Fail(f"mise {' '.join(args)} failed: {result.stdout[-1500:]}")
+            raise Fail(f"{line} failed ({result.returncode}): {result.stdout[-1500:]}")
         return result
 
     def install(self, ok=True, **env):
@@ -572,6 +583,123 @@ def claim_12(new):
     return "works offline from cache; a changed bundled lock file is rejected"
 
 
+def files(root):
+    """Each file below `root` with the disk space it uses, by identity: hard links to
+    one file are one entry."""
+
+    def stop(error):
+        raise error
+
+    # Without the prefix Windows does not find paths longer than 260 characters.
+    prefix = "\\\\?\\" if WINDOWS else ""
+    found = {}
+    for folder, _, names in os.walk(f"{prefix}{root}", onerror=stop):
+        for name in names:
+            status = os.lstat(os.path.join(folder, name))
+            # Windows reports no blocks. NTFS uses 4 KiB ones by default.
+            blocks = getattr(status, "st_blocks", None)
+            size = -(-status.st_size // 4096) * 4096 if blocks is None else blocks * 512
+            found[status.st_dev, status.st_ino] = size
+    return found
+
+
+def free_space(path):
+    if hasattr(os, "sync"):
+        os.sync()
+    return shutil.disk_usage(path).free
+
+
+def venv_python(venv):
+    return venv / ("Scripts/python.exe" if WINDOWS else "bin/python")
+
+
+def second_environment(box, install, name, python, **env):
+    """Install the lock of `install` again, with the network blocked.
+
+    Returns the environment, the bytes it adds, the bytes the first one uses, and a
+    description of both with the time."""
+    uv = box.run("which", "uv").stdout.strip()
+    venv = box.root / name
+    sync = ["pip", "sync", "--no-config", "--python", venv_python(venv)]
+    if (install / "build-constraints.txt").exists():
+        sync += ["--build-constraints", install / "build-constraints.txt"]
+    env |= blocked_network()
+    before, free = files(box.root), free_space(box.root)
+    start = time.perf_counter()
+    box.call(
+        uv, "venv", "--no-config", "--managed-python", "--python", python, venv, **env
+    )
+    box.call(uv, *sync, install / "pylock.toml", **env)
+    seconds = time.perf_counter() - start
+    fell = free - free_space(box.root)
+    # Everything new below the root counts, so growth of uv's cache does too.
+    after = files(box.root)
+    added = sum(size for key, size in after.items() if key not in before)
+    first, second = files(install / "venv"), files(venv)
+    cache = files(box.root / "cache/uv")
+    whole = sum(first.values())
+    text = (
+        f"{seconds:.1f} s and {added / 1e6:.1f} MB for a second copy of "
+        f"{whole / 1e6:.0f} MB (free space fell by {fell / 1e6:.1f} MB); linked to uv's "
+        f"cache: {len(first.keys() & cache.keys())} of {len(first)} files in the first, "
+        f"{len(second.keys() & cache.keys())} of {len(second)} in the second"
+    )
+    return venv, added, whole, text
+
+
+def claim_15(new):
+    """A second environment from the same lock shares its files with the first."""
+    box = new("c15")
+    box.use("demo-25.1.0")
+    box.install()
+    install = box.root / "data/installs/demo-app/25.1.0"
+    # Control: told to copy, uv shares nothing, and the measurement has to show it.
+    copy = {"UV_LINK_MODE": "copy"}
+    _, added, whole, text = second_environment(box, install, "copied", "3.12", **copy)
+    check(added > whole * 0.9, f"the measurement misses a copy: {text}")
+    venv, added, whole, text = second_environment(box, install, "second", "3.12")
+    check(added < whole * 0.2, f"not shared: {text}")
+    output = box.call(venv_python(venv), "-m", "black", "--version").stdout
+    check("25.1.0" in output, f"the second environment does not run: {output[-400:]}")
+    return text
+
+
+def use_gpu(box, python=None):
+    """Multiply a matrix on the GPU, with the installed Python or with `python`."""
+    code = (
+        "import json, torch\n"
+        "assert torch.cuda.is_available(), 'no GPU visible'\n"
+        "a = torch.rand(512, 512); g = a.to('cuda')\n"
+        "error = (g @ g).cpu().sub(a @ a).abs().max().item()\n"
+        "print('RESULT ' + json.dumps([torch.__version__, torch.cuda.get_device_name(0),"
+        " torch.cuda.get_device_properties(0).gcnArchName, error, torch.__file__]))\n"
+    )
+    script = box.root / "gpu_check.py"
+    script.write_text(code, encoding="utf-8")
+    if python:
+        output = box.call(python, script, timeout=600).stdout
+    else:
+        output = box.run("exec", "--", "python", script, timeout=600).stdout
+    result = re.search(r"RESULT (.*)", output)
+    check(result, f"no result: {output[-800:]}")
+    version, name, arch, error, module = json.loads(result.group(1))
+    check(version.endswith("+rocm10.1.0"), f"torch {version}")
+    check(arch.split(":")[0] == os.environ["ROCM_GFX_TARGET"], f"torch sees {arch}")
+    check(error < 1e-2, f"the GPU result differs from the CPU one by {error}")
+    if python:
+        venv = python.parent.parent
+        check(venv in Path(module).parents, f"torch comes from {module}")
+    return f"torch {version} on {name} ({arch})"
+
+
+def try_gpu(box, python=None):
+    """`use_gpu`, but a failure is returned, so that it does not hide other results."""
+    try:
+        return use_gpu(box, python), True
+    except Fail as reason:
+        return f"the GPU check failed: {reason}", False
+
+
 def claim_3(new):
     """#941's SDK lock gives a PyTorch that uses this GPU."""
     gpu = os.environ.get("ROCM_GFX_TARGET")
@@ -580,29 +708,84 @@ def claim_3(new):
     box = new("c3")
     box.use("rocm-sdk")
     box.install(ROCM_GFX_TARGET=gpu)
-    code = (
-        "import json, torch\n"
-        "assert torch.cuda.is_available(), 'no GPU visible'\n"
-        "a = torch.rand(512, 512); g = a.to('cuda')\n"
-        "error = (g @ g).cpu().sub(a @ a).abs().max().item()\n"
-        "print('RESULT ' + json.dumps([torch.__version__, torch.cuda.get_device_name(0),"
-        " torch.cuda.get_device_properties(0).gcnArchName, error]))\n"
-    )
-    script = box.root / "gpu_check.py"
-    script.write_text(code, encoding="utf-8")
-    output = box.run("exec", "--", "python", str(script)).stdout
-    version, name, arch, error = json.loads(re.search(r"RESULT (.*)", output).group(1))
-    check(version.endswith("+rocm10.1.0"), f"torch {version}")
-    check(arch.split(":")[0] == gpu, f"torch sees {arch}")
-    check(error < 1e-2, f"the GPU result differs from the CPU one by {error}")
+    used, works = try_gpu(box)
     python = Path(box.run("which", "python").stdout.strip())
     listed = box.run("exec", "--", "uv", "pip", "list", "--python", str(python)).stdout
     devices = sorted(set(re.findall(r"\S+-device-gfx\S+", listed)))
     wrong = [
         d for d in devices if not d.endswith((f"-{gpu}", *GPU_FAMILIES.get(gpu, ())))
     ]
-    check(devices and not wrong, f"device packages: {devices}")
-    return f"torch {version} on {name} ({arch}); device packages: {', '.join(devices)}"
+    text = f"{used}; device packages: {', '.join(devices)}"
+    check(works and devices and not wrong, text)
+    return text
+
+
+def claim_16(new):
+    """A second ROCm environment shares its files with the first and uses the GPU."""
+    install = new.root / "c3/data/installs/rocm-sdk/10.1.0"
+    if not (install / "gpu.txt").exists():
+        raise NotProven("needs the install of claim 3")
+    box = new("c3")
+    venv, added, whole, text = second_environment(box, install, "second", "3.14")
+    shared = added < whole * 0.1
+    used, works = try_gpu(box, venv_python(venv))
+    text = f"{'shared' if shared else 'NOT shared'}: {text}; {used}"
+    check(shared and works, text)
+    return text
+
+
+def claim_17(new):
+    """Diagnosis for WSL2: is a missing library name all that hides the GPU?"""
+    if "microsoft" not in platform.release().lower():
+        raise NotProven("needs WSL2")
+    install = new.root / "c3/data/installs/rocm-sdk/10.1.0"
+    if not (install / "gpu.txt").exists():
+        raise NotProven("needs the install of claim 3")
+    box = new("c3")
+    lines = []
+    broken = False
+    for venv in (install / "venv", box.root / "second"):
+        python = venv_python(venv)
+        if not python.exists():
+            lines.append(f"{venv.name} was not created, so it was not tested")
+            broken = True
+            continue
+        shipped = sorted(venv.rglob("librocdxg.so*"))
+        check(shipped, f"no librocdxg below {venv}")
+        lines.append(f"{venv.name} ships {', '.join(p.name for p in shipped)}")
+        # The loader's own record of what it looks for, before any change.
+        plain = box.call(
+            python,
+            box.root / "gpu_check.py",
+            ok=False,
+            timeout=600,
+            LD_DEBUG="libs",
+            LD_DEBUG_OUTPUT=str(box.root / "loader"),
+        )
+        for log in box.root.glob("loader.*"):
+            for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+                if re.search("rocdxg|dxcore", line):
+                    print(f"    loader: {line.strip()}", flush=True)
+            log.unlink()
+        if plain.returncode == 0:
+            lines.append("it uses the GPU without a change")
+            continue
+        ending = plain.stdout.strip()[-200:]
+        lines.append(f"unchanged it exits with {plain.returncode}: {ending}")
+        link = shipped[0].with_name("librocdxg.so")
+        if link.exists():
+            lines.append("librocdxg.so is there, so the cause is another one")
+            broken = True
+            continue
+        link.symlink_to(shipped[0].name)
+        try:
+            used, works = try_gpu(box, python)
+        finally:
+            link.unlink()
+        lines.append(f"with librocdxg.so linked by hand: {used}")
+        broken = broken or not works
+    check(not broken, "; ".join(lines))
+    return "; ".join(lines)
 
 
 def claim_13(new):
@@ -830,8 +1013,19 @@ SUITES = {
         7: claim_7,
         8: claim_8,
         12: claim_12,
+        15: claim_15,
     },
-    "gpu": {3: claim_3, 13: claim_13, 14: claim_14},
+    # 15 shows that the measurement in 16 works on this file system. 16 and 17 use the
+    # install of 3, which 13 and 14 then change.
+    "gpu": {15: claim_15, 3: claim_3, 16: claim_16, 13: claim_13, 14: claim_14},
+    "wsl2": {
+        15: claim_15,
+        3: claim_3,
+        16: claim_16,
+        17: claim_17,
+        13: claim_13,
+        14: claim_14,
+    },
     "container": {9: claim_9},
     "distros": {10: claim_10},
 }

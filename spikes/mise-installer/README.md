@@ -49,8 +49,9 @@ python3 spikes/mise-installer/run.py --suite distros --root /path/to/empty4
 
 | Suite | Checks | Needs |
 |---|---|---|
-| `core` | install, refusal of an unknown GPU, tampering, update, rollback, removal, isolation, offline reinstall | Linux or Windows |
-| `gpu` | the locked ROCm stack runs PyTorch on the GPU, a changed GPU is noticed, the build tool is checked | Linux, an AMD GPU, several GB |
+| `core` | install, refusal of an unknown GPU, tampering, update, rollback, removal, isolation, offline reinstall, disk space of a second copy | Linux or Windows |
+| `gpu` | the locked ROCm stack runs PyTorch on the GPU, a second copy shares its files, a changed GPU is noticed, the build tool is checked | Linux or Windows, an AMD GPU, several GB |
+| `wsl2` | the same as `gpu`, and whether a missing library name is what hides the GPU | WSL2, an AMD GPU, several GB |
 | `container` | a ROCm image pinned by digest sees the GPU | Linux, podman, an AMD GPU |
 | `distros` | the core checks in clean Debian, Ubuntu, Fedora and AlmaLinux images | Linux, podman |
 

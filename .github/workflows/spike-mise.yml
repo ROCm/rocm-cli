@@ -9,6 +9,10 @@ name: Spike - mise installer
 on:
   push:
     branches: [spike/mise-installer]
+    paths:
+      - .github/workflows/spike-mise.yml
+      - spikes/mise-installer/**
+      - "!spikes/mise-installer/README.md"
 
 permissions:
   contents: read
