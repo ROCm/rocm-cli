@@ -49,7 +49,10 @@ pub(crate) struct LockOptions {
 pub(crate) trait Uv {
     /// `uv --version` output.
     fn version(&self) -> Result<String>;
-    /// Run a prepared `uv pip compile` to completion.
+    /// Run a prepared `uv pip compile` to completion. No deadline: hashing
+    /// AMD's wheels takes as long as downloading them does, and only the
+    /// caller knows its network. The CI jobs that lock set `timeout-minutes`,
+    /// and `UV_HTTP_TIMEOUT` ends a stalled download.
     fn compile(&self, command: Command) -> Result<()>;
     /// The HTML of a simple-index root page, to list the projects it serves.
     fn index_page(&self, url: &str) -> Result<String>;
@@ -412,7 +415,14 @@ fn undated_index_projects(
         if !on_vendor_host {
             continue;
         }
-        projects.extend(simple_index_projects(&uv.index_page(url)?));
+        let listed = simple_index_projects(&uv.index_page(url)?);
+        // An index page this cannot read would exempt nothing, and uv would
+        // then refuse every AMD build as too new without saying why.
+        ensure!(
+            !listed.is_empty(),
+            "{url} lists no project this can read as a PEP 503 index page"
+        );
+        projects.extend(listed);
     }
     Ok(projects)
 }
@@ -1142,6 +1152,40 @@ linux = "x86_64-manylinux_2_28"
         assert!(uv.0.calls.borrow().is_empty(), "nothing was resolved");
         assert_eq!(fs::read_to_string(&p_lock).unwrap(), "old");
         assert!(!locks.join("pylock.q-linux.toml").exists());
+    }
+
+    /// A page with no project in it (another format, an error page) would
+    /// exempt nothing, and uv would refuse every AMD build as too new.
+    #[test]
+    fn an_index_page_without_a_project_is_an_error() {
+        struct Unreadable(FakeUv);
+        impl Uv for Unreadable {
+            fn version(&self) -> Result<String> {
+                self.0.version()
+            }
+            fn compile(&self, command: Command) -> Result<()> {
+                self.0.compile(command)
+            }
+            fn index_page(&self, _: &str) -> Result<String> {
+                Ok("<a href='rocm/'>rocm</a>".to_owned())
+            }
+        }
+        let root = workspace();
+        let uv = Unreadable(FakeUv::new("0.13.6"));
+        let err = run_with(
+            root.path(),
+            &root.path().join("work"),
+            &plain(),
+            &uv,
+            vec![],
+            now(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("https://vendor.example/simple/ lists no project"),
+            "{err:#}"
+        );
+        assert!(uv.0.calls.borrow().is_empty(), "nothing was resolved");
     }
 
     #[test]

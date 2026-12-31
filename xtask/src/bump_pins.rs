@@ -1602,6 +1602,12 @@ lockfile_platforms = ["linux-x64", "windows-x64"]
     #[cfg(target_os = "linux")]
     #[test]
     fn only_this_repositorys_own_single_commit_bump_pull_requests_are_superseded() {
+        if !crate::workflow_contract::tests::tool_available_or_skip(
+            "jq",
+            "only_this_repositorys_own_single_commit_bump_pull_requests_are_superseded",
+        ) {
+            return;
+        }
         let workflow = fs::read_to_string(
             paths::workspace_root()
                 .expect("the workspace root")

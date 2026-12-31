@@ -106,9 +106,28 @@ impl Profiles {
                 "profile.{name} has no requirements"
             );
             for requirement in &profile.requirements {
-                Requirement::parse(requirement)
+                let parsed = Requirement::parse(requirement)
                     .with_context(|| format!("profile.{name} requirement {requirement:?}"))?;
+                // `deps check` refuses such a build in the lock, but only
+                // after a re-lock has downloaded every wheel.
+                let built_for = parsed.local.as_deref().and_then(local_rocm_line);
+                ensure!(
+                    built_for.is_none() || built_for == profile.rocm,
+                    "profile.{name} requirement {requirement:?} pins a build for ROCm {}, \
+                     but the profile names {}",
+                    built_for.unwrap_or_default(),
+                    profile
+                        .rocm
+                        .as_ref()
+                        .map_or_else(|| "no ROCm line".to_owned(), |line| format!("ROCm {line}"))
+                );
             }
+        }
+        for pattern in &self.policy.vendor_packages {
+            ensure!(
+                !pattern.strip_suffix('*').unwrap_or(pattern).contains('*'),
+                "vendor-packages entry {pattern:?}: `*` is only a wildcard at the end"
+            );
         }
         Ok(())
     }
@@ -156,7 +175,9 @@ impl Profiles {
     /// still happens to satisfy the requirements. `policy.vendor-hosts` is not
     /// hashed: it decides which indexes' projects are exempt from the cutoff,
     /// and an edit to it that changes a lock is caught by the `runtime-locks`
-    /// re-lock, not offline.
+    /// re-lock, not offline. Nor is the pinned uv: hashing it would call every
+    /// lock stale on each uv bump, including the ones the new uv resolves to
+    /// the same packages, and that same re-lock runs on every uv bump.
     pub(crate) fn inputs_digest(&self, name: &str, os: &str, uv_config: &str) -> String {
         let profile = &self.profile[name];
         let mut requirements = profile.requirements.clone();
@@ -229,6 +250,32 @@ pub(crate) fn normalize_name(name: &str) -> String {
     out
 }
 
+/// The ROCm line a version was built for, from its local segment:
+/// `2.13.0+rocm10.1.0` and `3.8.0+git669b31ac.rocm10.1.0` both give `10.1.0`.
+pub(crate) fn rocm_line(version: &str) -> Option<String> {
+    local_rocm_line(version.split_once('+')?.1)
+}
+
+/// [`rocm_line`] of a local segment alone. Compared as PEP 440 normalises it:
+/// in lower case, with `-` and `_` read as `.`, so `+ROCM10.2.0` or
+/// `+git1-rocm10.2.0` cannot pass as a build with no ROCm line.
+fn local_rocm_line(local: &str) -> Option<String> {
+    let local = local.to_ascii_lowercase().replace(['-', '_'], ".");
+    // `rocm` must open a dot-separated segment and be followed by a digit.
+    let at = std::iter::once(0)
+        .chain(local.match_indices('.').map(|(i, _)| i + 1))
+        .find(|&i| {
+            local[i..]
+                .strip_prefix("rocm")
+                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        })?;
+    let rest = &local[at + "rocm".len()..];
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(rest.len());
+    Some(rest[..end].trim_end_matches('.').to_owned())
+}
+
 /// The subset of PEP 508 a profile may use: `name[extras]==version`, where the
 /// version may end in `.*` or carry an exact local tag (`==2.13.0+rocm10.1.0`),
 /// never both.
@@ -278,11 +325,7 @@ impl Requirement {
             "requirement {text:?} contains whitespace"
         );
         ensure!(
-            name.starts_with(|c: char| c.is_ascii_alphanumeric())
-                && name.ends_with(|c: char| c.is_ascii_alphanumeric())
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
+            super::pylock::is_valid_name(name),
             "malformed package name {name:?}"
         );
         ensure!(
@@ -400,6 +443,56 @@ linux = "x86_64-manylinux_2_28"
 windows = "x86_64-pc-windows-msvc"
 "#;
 
+    #[test]
+    fn rocm_lines_are_read_from_local_versions() {
+        for version in [
+            "2.13.0+rocm10.1.0",
+            "3.8.0+git669b31ac.rocm10.1.0",
+            "0.29.1.dev0+rocm10.1.0.g98dff2a81.d20261002",
+            // PEP 440 reads these as the first two.
+            "2.13.0+ROCM10.1.0",
+            "3.8.0+git669b31ac-rocm10.1.0",
+            "3.8.0+git669b31ac_Rocm10-1-0",
+        ] {
+            assert_eq!(rocm_line(version).as_deref(), Some("10.1.0"), "{version}");
+        }
+        for version in [
+            "2.13.0",
+            "1.0+cu128",
+            "1.0+rocmx",
+            // `rocm` inside a segment rather than opening one is not a ROCm tag.
+            "1.0+introcm10.1.0",
+        ] {
+            assert_eq!(rocm_line(version), None, "{version}");
+        }
+    }
+
+    /// Caught when the profile is edited, not after a re-lock.
+    #[test]
+    fn a_pin_for_another_rocm_line_than_the_profiles_is_refused() {
+        let pinned = MINIMAL.replace("torch==2.13.*", "torch==2.13.0+rocm10.1.0");
+        Profiles::parse(&pinned).expect("the profile's own line");
+        let err = Profiles::parse(&pinned.replace("+rocm10.1.0", "+rocm10.2.0")).unwrap_err();
+        assert!(
+            format!("{err:#}")
+                .contains("pins a build for ROCm 10.2.0, but the profile names ROCm 10.1.0"),
+            "{err:#}"
+        );
+        let err = Profiles::parse(&pinned.replace("rocm = \"10.1.0\"\n", "")).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("the profile names no ROCm line"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn a_vendor_pattern_with_a_wildcard_before_its_end_is_refused() {
+        for bad in ["ro*cm", "*rocm", "rocm-*-*"] {
+            let text = MINIMAL.replace("\"rocm-sdk-*\"", &format!("{bad:?}"));
+            assert!(Profiles::parse(&text).is_err(), "{bad}");
+        }
+    }
+
     /// PEP 503: runs of `-`, `_` and `.` become one `-`, case folded.
     #[test]
     fn names_are_normalized_like_pep_503() {
@@ -436,6 +529,7 @@ windows = "x86_64-pc-windows-msvc"
         assert!(!agree("a==2.*", "a==2.13.*"));
         assert!(!agree("a==2.13.*", "a==2.*"));
         assert!(!agree("a==2.11.*", "a==2.11.0.2"));
+        assert!(!agree("a==2.11.0.2.*", "a==2.11.0.2"));
     }
 
     fn assert_pinned_like(name: &str, profile: &Profile, installer: &str, source: &str) {

@@ -61,6 +61,17 @@ pub(crate) struct Artifact {
     pub(crate) _size: Option<u64>,
 }
 
+impl Artifact {
+    /// The last path segment of the artifact's URL; empty without one.
+    pub(crate) fn file_name(&self) -> &str {
+        let url = self.url.as_deref().unwrap_or_default();
+        url.split(['?', '#'])
+            .next()
+            .and_then(|path| path.rsplit('/').next())
+            .unwrap_or_default()
+    }
+}
+
 impl PyLock {
     pub(crate) fn parse(text: &str) -> Result<Self> {
         let lock: Self = toml::from_str(text).context("not a valid pylock.toml")?;
@@ -156,8 +167,8 @@ pub(crate) fn inputs_line(digest: &str) -> String {
 }
 
 /// Turn uv's output (written with `--no-header`) into the committed lock.
-/// Refuses a lock that points at a local file: a committed lock must be
-/// installable on any machine.
+/// Refuses a lock with an artifact that is not an `https` download, such as a
+/// local file: a committed lock must be installable on any machine.
 pub(crate) fn finalize(
     raw: &str,
     profile: &str,
@@ -165,10 +176,16 @@ pub(crate) fn finalize(
     inputs: &str,
     cutoff: &str,
 ) -> Result<String> {
-    ensure!(
-        !raw.contains("\"file://"),
-        "uv wrote a local file:// artifact into the {profile}/{os} lock"
-    );
+    for package in PyLock::parse(raw)?.packages {
+        for artifact in package.artifacts() {
+            ensure!(
+                artifact.url.as_deref().and_then(https_host).is_some(),
+                "uv locked {} for {profile}/{os} from {:?}, which is not an https download",
+                package.name,
+                artifact.url
+            );
+        }
+    }
     Ok(format!(
         "{}{}{}{}",
         header(profile, os),
@@ -264,8 +281,20 @@ wheels = [{ url = "https://files.pythonhosted.org/numpy-2.3.0-cp314-cp314-win_am
 
     #[test]
     fn a_local_artifact_is_refused() {
-        let raw = RAW.replace("https://files.pythonhosted.org/", "file:///home/u/wheels/");
-        assert!(finalize(&raw, "p", "linux", "ab", "2026-10-30T12:00:00Z").is_err());
+        let url = "\"https://files.pythonhosted.org/";
+        for local in [
+            "\"file:///home/u/wheels/",
+            "\"FILE:///home/u/",
+            "\"../wheels/",
+        ] {
+            let raw = RAW.replace(url, local);
+            assert_ne!(raw, RAW);
+            let err = finalize(&raw, "p", "linux", "ab", "2026-10-30T12:00:00Z").unwrap_err();
+            assert!(
+                format!("{err:#}").contains("not an https download"),
+                "{local}: {err:#}"
+            );
+        }
     }
 
     #[test]

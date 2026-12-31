@@ -53,7 +53,8 @@ pub(crate) struct LockedAsset {
     pub(crate) url: String,
     pub(crate) sha256: String,
     /// The GitHub API URL mise downloads through when it is set, instead of
-    /// `url`; so it is bound to the same release as `url`.
+    /// `url`. It is held to the same repository as `url`; which release its
+    /// asset number belongs to is not something the lock shows.
     pub(crate) url_api: Option<String>,
     /// How mise verified the asset when it locked it.
     pub(crate) provenance: Option<String>,
@@ -388,6 +389,20 @@ pub(crate) fn row_problems(
     out
 }
 
+/// What makes a locked asset unfit to download: any [`row_problems`], or a URL
+/// that is not a release asset of the tool's own repository at the locked
+/// version.
+pub(crate) fn download_problems(
+    name: &str,
+    version: &str,
+    platform: &str,
+    asset: &LockedAsset,
+) -> Vec<String> {
+    let mut out = row_problems(name, version, platform, asset);
+    out.extend(source_problems(name, version, platform, asset));
+    out
+}
+
 /// 64 lowercase hex digits, as mise records a SHA-256.
 pub(crate) fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -395,7 +410,7 @@ pub(crate) fn is_sha256_hex(s: &str) -> bool {
 
 /// A URL path segment that means only itself: no `.`/`..`, no `%` escape, no
 /// separator or other character a URL parser could reinterpret.
-fn is_plain_segment(s: &str) -> bool {
+pub(crate) fn is_plain_segment(s: &str) -> bool {
     !s.is_empty()
         && s != "."
         && s != ".."
@@ -778,6 +793,9 @@ lockfile_platforms = ["linux-x64", "windows-x64"]
             "https://github.com/example/tool/releases/download/%2e%2e/t-ubuntu-x64.tar.gz",
             "https://github.com/example/tool/releases/download/v1/../t-ubuntu-x64.tar.gz",
             "https://github.com/example/tool/releases/download/v1/sub/t-ubuntu-x64.tar.gz",
+            // Two segments, so only the rule against `.` and `..` refuses them.
+            "https://github.com/example/tool/releases/download/../t-ubuntu-x64.tar.gz",
+            "https://github.com/example/tool/releases/download/v1.2.3/..",
             "https://github.com/example/tool/releases/download/v1/",
         ] {
             let found = problems_of(&lock(url, Some(WINDOWS)));

@@ -16,13 +16,15 @@
 
 [policy]
 uv-config = "runtimes/uv.toml"
+# AMD's index hosts, the only ones besides PyPI's an artifact may come from.
+vendor-hosts = ["stable.repo.amd.com", "rocm.frameworks.amd.com"]
 # Packages only AMD builds for ROCm. Two roles: `cargo xtask deps check`
 # refuses a lock that takes one of them from any other host, so a missing ROCm
 # build can never be silently replaced by a same-named package from PyPI; and
 # `deps lock` exempts them from its `exclude-newer` cutoff, since AMD's
 # indexes publish no upload times. An AMD-only dependency missing from this
-# list makes the weekly update fail; add it here.
-vendor-hosts = ["stable.repo.amd.com", "rocm.frameworks.amd.com"]
+# list makes the weekly update fail; add it here. A `*` is a wildcard at the end
+# of a name only.
 vendor-packages = [
   "rocm",
   "rocm-bootstrap",

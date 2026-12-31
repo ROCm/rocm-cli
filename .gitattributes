@@ -18,6 +18,7 @@
 # endings.
 /runtimes/bin/mise text eol=lf
 /runtimes/bin/mise.cmd text eol=crlf
+/runtimes/bin/LICENSE-mise text eol=lf
 # The recorded `rocm` output the skill evals replay is compared byte for byte
 # by `cargo xtask eval-fixtures --check`, so a Windows checkout must not
 # rewrite its line endings.

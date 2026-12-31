@@ -829,8 +829,11 @@ pub(crate) mod tests {
     /// bot's email. Runs the workflow's own jq
     /// filter on compare-API shaped input.
     #[test]
-    #[cfg_attr(windows, ignore = "needs jq on PATH; covered on the Linux CI jobs")]
+    #[cfg(unix)]
     fn the_update_counts_only_commits_the_workflow_did_not_make() {
+        if !jq_available_or_skip("the_update_counts_only_commits_the_workflow_did_not_make") {
+            return;
+        }
         let workflow = read_workflow("runtime-deps-update.yml");
         let filter = workflow
             .lines()
@@ -886,11 +889,14 @@ pub(crate) mod tests {
     /// from the workflow — on a fixture, so what it commits and deletes is
     /// checked as behaviour and not only as pinned text.
     #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "needs python3 on PATH; covered on the Linux CI jobs"
-    )]
+    #[cfg(unix)]
     fn the_update_commit_replaces_the_pins_and_deletes_only_dropped_locks() {
+        if !tool_available_or_skip(
+            "python3",
+            "the_update_commit_replaces_the_pins_and_deletes_only_dropped_locks",
+        ) {
+            return;
+        }
         let workflow = read_workflow("runtime-deps-update.yml");
         let open_pr = runtime_job_steps(&workflow, "open-pr");
         let script = run_script_dedented(pinned_step(
@@ -3075,22 +3081,27 @@ jobs:
         );
     }
 
-    /// `false` (after a loud note) when `jq` is missing off CI; panics on CI,
-    /// where a skip would read as a pass.
     #[cfg(unix)]
     fn jq_available_or_skip(test: &str) -> bool {
-        let has_jq = std::process::Command::new("jq")
+        tool_available_or_skip("jq", test)
+    }
+
+    /// `false` (after a loud note) when `tool` is missing off CI; panics on CI,
+    /// where a skip would read as a pass.
+    #[cfg(unix)]
+    pub(crate) fn tool_available_or_skip(tool: &str, test: &str) -> bool {
+        let available = std::process::Command::new(tool)
             .arg("--version")
             .output()
             .is_ok_and(|out| out.status.success());
-        if !has_jq {
+        if !available {
             assert!(
                 std::env::var_os("CI").is_none(),
-                "`jq` is not on PATH, so `{test}` cannot run; install it on this runner"
+                "`{tool}` is not on PATH, so `{test}` cannot run; install it on this runner"
             );
-            eprintln!("skipping {test}: no `jq` on PATH");
+            eprintln!("skipping {test}: no `{tool}` on PATH");
         }
-        has_jq
+        available
     }
 
     /// A job's `steps:` items as `(name, whole step)` pairs, in file order;
@@ -12122,8 +12133,9 @@ exit "$rc"
                 "Bootstrap mise through the Windows launcher",
                 &[
                     "call runtimes\\bin\\mise.cmd --version > \"%RUNNER_TEMP%\\mise-version.txt\" || exit /b 1",
-                    "findstr /b /c:",
-                    "\"%RUNNER_TEMP%\\mise-version.txt\" || exit /b 1\n",
+                    // From the closing quote of the version on, which only
+                    // the `findstr` line has.
+                    " \" \"%RUNNER_TEMP%\\mise-version.txt\" || exit /b 1",
                 ],
                 &[],
                 HEAVY,

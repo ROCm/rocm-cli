@@ -70,10 +70,20 @@ fn files_at(root: &Path, commit: &str, dir: &str) -> Result<Vec<String>> {
         "git ls-tree {commit} {dir} failed: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
-    Ok(String::from_utf8_lossy(&output.stdout)
+    String::from_utf8_lossy(&output.stdout)
         .lines()
-        .map(str::to_owned)
-        .collect())
+        .map(|path| {
+            // The file name is rendered in the table, like the values
+            // `collect` checks. git quotes a name with unusual characters, and
+            // a quote is not plain either.
+            let name = path.rsplit('/').next().unwrap_or(path);
+            ensure!(
+                mise_lock::is_plain_segment(name),
+                "{commit} has {path:?}, which is not a lock file name"
+            );
+            Ok(path.to_owned())
+        })
+        .collect()
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<std::process::Output> {
@@ -185,23 +195,26 @@ fn collect(file: &str, text: &str, into: &mut Versions) -> Result<()> {
                     sources.join("` and `")
                 );
             }
-            let Some(version) = package.version else {
+            let Some(version) = package.version.as_deref() else {
                 bail!("{file}: {} is locked without a version", package.name);
             };
-            if !pylock::is_valid_version(&version) {
+            if !pylock::is_valid_version(version) {
                 bail!(
                     "{file}: {}: {version:?} is not a valid version",
                     package.name
                 );
             }
             // As for binaries: a re-spun artifact at an unchanged version
-            // changes the cell, so the update's table shows it.
-            let cell = match artifacts_digest(&package.wheels, package.sdist.as_ref()) {
-                Some(digest) => format!("{version}-{digest}"),
-                None => version,
+            // changes the cell, so the update's table shows it. One without a
+            // digest could change unseen.
+            let Some(digest) = artifacts_digest(&package) else {
+                bail!(
+                    "{file}: {} is locked without a sha256 for every artifact",
+                    package.name
+                );
             };
             let key = (file.to_owned(), normalize_name(&package.name));
-            if into.insert(key, cell).is_some() {
+            if into.insert(key, format!("{version}-{digest}")).is_some() {
                 bail!("{file}: {} is locked more than once", package.name);
             }
         }
@@ -210,16 +223,15 @@ fn collect(file: &str, text: &str, into: &mut Versions) -> Result<()> {
 }
 
 /// The first 12 hex digits of a SHA-256 over every artifact's sha256, in a
-/// fixed order; `None` for a package with no hashed artifact.
-fn artifacts_digest(
-    wheels: &[crate::deps::pylock::Artifact],
-    sdist: Option<&crate::deps::pylock::Artifact>,
-) -> Option<String> {
-    let mut hashes: Vec<&str> = wheels
-        .iter()
-        .chain(sdist)
-        .filter_map(|a| a.hashes.get("sha256").map(String::as_str))
-        .collect();
+/// fixed order; `None` for a package with no artifact, or one without a sha256.
+fn artifacts_digest(package: &pylock::Package) -> Option<String> {
+    let mut hashes = package
+        .artifacts()
+        .map(|artifact| {
+            let sha256 = artifact.hashes.get("sha256")?;
+            mise_lock::is_sha256_hex(sha256).then_some(sha256.as_str())
+        })
+        .collect::<Option<Vec<_>>>()?;
     if hashes.is_empty() {
         return None;
     }
@@ -402,11 +414,14 @@ mod tests {
     /// workflow opens, and `scripts/validate_runtime_update.py` refuses any
     /// other shape; this runs real output through the real validator.
     #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "needs python3 >= 3.11 on PATH; covered on the Linux CI jobs"
-    )]
+    #[cfg(unix)]
     fn the_summary_passes_the_update_validator() {
+        if !crate::workflow_contract::tests::tool_available_or_skip(
+            "python3",
+            "the_summary_passes_the_update_validator",
+        ) {
+            return;
+        }
         let root = crate::paths::workspace_root().unwrap();
         let before = BTreeMap::from([
             (
@@ -532,6 +547,73 @@ mod tests {
         assert!(table.contains("| 9.9.9-"), "{table}");
     }
 
+    /// A Python lock holding one package with one hashed wheel.
+    fn one_package_lock(name: &str, version: &str) -> String {
+        format!(
+            "lock-version = \"1.0\"\n\n[[packages]]\nname = \"{name}\"\nversion = \"{version}\"\n\
+             wheels = [{{ url = \"https://files.pythonhosted.org/n.whl\", hashes = {{ sha256 = \"{}\" }} }}]\n",
+            "a".repeat(64)
+        )
+    }
+
+    /// Without a sha256 for every artifact the cell could not show a swapped
+    /// one, so such a lock is an error rather than a row that reads as no
+    /// change.
+    #[test]
+    fn an_artifact_without_a_digest_is_an_error() {
+        let file = "runtimes/locks/pylock.p-linux.toml";
+        let good = one_package_lock("numpy", "2.3.0");
+        let hash = format!("sha256 = \"{}\"", "a".repeat(64));
+        let wheels = good.lines().last().unwrap();
+        for text in [
+            good.replace(&hash, "md5 = \"x\""),
+            good.replace(&hash, "sha256 = \"abc\""),
+            // One hashed artifact does not cover another without a hash.
+            good.replace(
+                wheels,
+                &format!(
+                    "{wheels}\nsdist = {{ url = \"https://files.pythonhosted.org/n.tar.gz\" }}"
+                ),
+            ),
+            good.replace(wheels, ""),
+        ] {
+            assert_ne!(text, good);
+            let err = collect(file, &text, &mut Versions::new()).unwrap_err();
+            assert_eq!(
+                format!("{err:#}"),
+                format!("{file}: numpy is locked without a sha256 for every artifact")
+            );
+        }
+    }
+
+    /// The lock's file name is a cell of the table too.
+    #[test]
+    #[cfg_attr(windows, ignore = "Windows refuses these file names; covered on Linux")]
+    fn a_lock_file_name_that_would_break_the_table_is_an_error() {
+        for name in ["pylock.a|b.toml", "pylock.`x`.toml", "pylock.a b.toml"] {
+            let repo = runtimes_repo();
+            let locks = repo.path().join("runtimes/locks");
+            std::fs::create_dir_all(&locks).unwrap();
+            std::fs::write(locks.join(name), one_package_lock("a", "1.0")).unwrap();
+            for args in [
+                ["add", "runtimes/locks"].as_slice(),
+                &["commit", "-q", "-m", "odd"],
+            ] {
+                let status = Command::new("git")
+                    .current_dir(repo.path())
+                    .args(args)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            let err = summary(repo.path(), "HEAD").unwrap_err();
+            assert!(
+                format!("{err:#}").contains("is not a lock file name"),
+                "{name}: {err:#}"
+            );
+        }
+    }
+
     /// A lock the change adds (the base has no lock directory at all) is read
     /// from the profiles, so its packages show as added.
     #[test]
@@ -541,12 +623,12 @@ mod tests {
         std::fs::create_dir_all(&locks).unwrap();
         std::fs::write(
             locks.join("pylock.sdk-rocm10-1-linux.toml"),
-            "lock-version = \"1.0\"\n\n[[packages]]\nname = \"Torch_Audio\"\nversion = \"2.11.0.2\"\n",
+            one_package_lock("Torch_Audio", "2.11.0.2"),
         )
         .unwrap();
         let table = summary(repo.path(), "HEAD").unwrap();
         assert!(
-            table.contains("| `pylock.sdk-rocm10-1-linux.toml` | `torch-audio` | — | 2.11.0.2 |"),
+            table.contains("| `pylock.sdk-rocm10-1-linux.toml` | `torch-audio` | — | 2.11.0.2-"),
             "{table}"
         );
     }
@@ -809,11 +891,7 @@ mod tests {
 
     #[test]
     fn python_package_names_are_normalised_so_a_rename_in_case_is_no_change() {
-        let lock = |name: &str| {
-            format!(
-                "lock-version = \"1.0\"\n\n[[packages]]\nname = \"{name}\"\nversion = \"1.0\"\n"
-            )
-        };
+        let lock = |name: &str| one_package_lock(name, "1.0");
         let mut before = Versions::new();
         let mut after = Versions::new();
         let file = "runtimes/locks/pylock.p-linux.toml";
@@ -830,7 +908,7 @@ mod tests {
         std::fs::create_dir_all(&locks).unwrap();
         std::fs::write(
             locks.join("pylock.gone-linux.toml"),
-            "lock-version = \"1.0\"\n\n[[packages]]\nname = \"old\"\nversion = \"1.0\"\n",
+            one_package_lock("old", "1.0"),
         )
         .unwrap();
         let git = |args: &[&str]| {
@@ -848,7 +926,7 @@ mod tests {
         std::fs::remove_file(locks.join("pylock.gone-linux.toml")).unwrap();
         let table = summary(repo.path(), "HEAD").unwrap();
         assert!(
-            table.contains("| `pylock.gone-linux.toml` | `old` | 1.0 | — |"),
+            table.contains("| `pylock.gone-linux.toml` | `old` | 1.0-") && table.contains(" | — |"),
             "{table}"
         );
     }

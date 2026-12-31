@@ -52,13 +52,32 @@ pub(crate) fn run() -> Result<()> {
 }
 
 /// Every locked asset, re-hashed; one message per mismatch. A download that
-/// fails is an error, never a pass.
+/// fails is an error, never a pass. The lock is untrusted here, so nothing is
+/// fetched unless every asset is a release download of its own repository, and
+/// its version and platform, which name the downloaded file, are plain names.
+/// This does not rely on `deps check` having run.
 fn verify(root: &Path, work: &Path, fetch: &dyn Fetch) -> Result<Vec<String>> {
     let text = std::fs::read_to_string(root.join(MISE_LOCK))
         .with_context(|| format!("failed to read {MISE_LOCK}"))?;
     let tools = mise_lock::parse_lock(&text)?;
-    std::fs::create_dir_all(work)?;
     let mut problems = Vec::new();
+    for (name, tool) in &tools {
+        for (platform, asset) in &tool.platforms {
+            problems.extend(mise_lock::download_problems(
+                name,
+                &tool.version,
+                platform,
+                asset,
+            ));
+        }
+    }
+    if !problems.is_empty() {
+        bail!(
+            "{MISE_LOCK} names downloads this will not fetch: {}",
+            problems.join("; ")
+        );
+    }
+    std::fs::create_dir_all(work)?;
     for (name, tool) in &tools {
         for (platform, asset) in &tool.platforms {
             let file = work.join(format!("{}-{platform}", tool.version));
@@ -191,6 +210,40 @@ mod tests {
                 hex(b"the uv archive")
             )]
         );
+    }
+
+    /// A lock that would write outside the work directory, or fetch from
+    /// another host or repository, is refused before anything is downloaded,
+    /// even when only its last asset is at fault.
+    #[test]
+    fn an_asset_that_is_not_a_plain_release_download_is_never_fetched() {
+        let sum = hex(b"the real archive");
+        for (from, to) in [
+            ("version = \"1\"", "version = \"../../x\""),
+            ("version = \"1\"", "version = \"/x\""),
+            (
+                "\"github:o/tool\".\"platforms.linux-x64\"",
+                "\"github:o/tool\".\"platforms.../x\"",
+            ),
+            ("https://github.com/o/tool/", "https://evil.example/o/tool/"),
+            (
+                "https://github.com/o/tool/",
+                "https://github.com/evil/tool/",
+            ),
+            ("https://github.com/o/tool/", "http://github.com/o/tool/"),
+        ] {
+            let root = workspace(&sum);
+            let path = root.path().join(MISE_LOCK);
+            let text = std::fs::read_to_string(&path).unwrap();
+            let changed = text.replace(from, to);
+            assert_ne!(changed, text, "{from}");
+            std::fs::write(&path, changed).unwrap();
+            let fake = fake();
+            let work = root.path().join("work");
+            assert!(verify(root.path(), &work, &fake).is_err(), "{to}");
+            assert!(fake.fetched.borrow().is_empty(), "{to}");
+            assert!(!work.exists(), "{to}");
+        }
     }
 
     #[test]

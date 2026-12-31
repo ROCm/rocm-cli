@@ -12,7 +12,7 @@ use std::path::Path;
 use anyhow::{Result, bail};
 
 use super::mise_lock;
-use super::profiles::{Profile, Profiles, Requirement, normalize_name, slash_path};
+use super::profiles::{Profile, Profiles, Requirement, normalize_name, rocm_line, slash_path};
 use super::pylock::{self, PyLock};
 
 pub(crate) fn run() -> Result<()> {
@@ -132,6 +132,7 @@ pub(crate) fn lock_problems(
             continue;
         }
         let key = normalize_name(&package.name);
+        out.extend(source_problems(package));
         let Some(version) = package.version.as_deref() else {
             out.push(format!("{}: no version", package.name));
             continue;
@@ -173,6 +174,20 @@ pub(crate) fn lock_problems(
 /// The host PyPI serves its files from.
 const PYPI_FILES_HOST: &str = "files.pythonhosted.org";
 
+/// The sources of a package this check does not verify, one problem each.
+fn source_problems(package: &pylock::Package) -> Vec<String> {
+    package
+        .unchecked_sources()
+        .into_iter()
+        .map(|key| {
+            format!(
+                "{}: has a `{key}` source, which this check does not verify; only wheels and sdists are allowed",
+                package.name
+            )
+        })
+        .collect()
+}
+
 fn package_problems(
     profiles: &Profiles,
     profile: &Profile,
@@ -185,17 +200,11 @@ fn package_problems(
     if package.artifacts().next().is_none() {
         out.push(format!("{name}: no wheel or sdist to install from"));
     }
-    for key in package.unchecked_sources() {
-        out.push(format!(
-            "{name}: has a `{key}` source, which this check does not verify; only wheels and sdists are allowed"
-        ));
-    }
     let vendor = profiles.is_vendor_package(name);
     // Every lock is resolved on a Linux runner, the Windows ones included, so
     // nothing but this check stops a wheel for the wrong OS reaching a lock.
     for wheel in &package.wheels {
-        let url = wheel.url.as_deref().unwrap_or_default();
-        let file = url.rsplit('/').next().unwrap_or_default();
+        let file = wheel.file_name();
         if !wheel_fits_os(file, os) {
             out.push(format!("{name}: {file} is not a wheel for {os}"));
         }
@@ -228,6 +237,12 @@ fn package_problems(
         // A lock is written by a job that ran upstream code, and the update's
         // summary shows versions and a short digest but no URLs or hosts, so a
         // repointed download would otherwise go unseen.
+        // For the same reason the file must be a build of this package at this
+        // version, not another one the same host serves.
+        let file = artifact.file_name();
+        if !file_is_for(file, name, version) {
+            out.push(format!("{name}: {file} is not a build of {name} {version}"));
+        }
         // An AMD-only package off AMD's hosts gets the one problem that says
         // so, whether the host is PyPI's or a foreign one; repeating it as a
         // foreign host would report one artifact twice.
@@ -245,8 +260,8 @@ fn package_problems(
     }
     // The only place a `+rocm` build is tied to a line: requirement matching
     // ignores the local segment. A profile that names no line takes none.
-    match (profile.rocm.as_deref(), rocm_line(version)) {
-        (Some(line), Some(built_for)) if built_for != line => out.push(format!(
+    match (profile.rocm.as_ref(), rocm_line(version)) {
+        (Some(line), Some(built_for)) if built_for != *line => out.push(format!(
             "{name} {version}: built for ROCm {built_for}, but this profile is ROCm {line}"
         )),
         (None, Some(built_for)) => out.push(format!(
@@ -255,6 +270,29 @@ fn package_problems(
         _ => {}
     }
     out
+}
+
+/// Whether an artifact's file name (`torch-2.13.0%2Brocm10.1.0-cp314-….whl`,
+/// `rocm-10.1.0.tar.gz`) is a build of `name` at `version`. The version must be
+/// spelled as the lock spells it, which is what uv writes: it reads the version
+/// from this file name.
+fn file_is_for(file: &str, name: &str, version: &str) -> bool {
+    let file = file.replace("%2B", "+").replace("%21", "!");
+    let is_name = |text: &str| normalize_name(text) == normalize_name(name);
+    if let Some(stem) = file.strip_suffix(".whl") {
+        // A wheel's name and version have no `-` of their own.
+        let mut parts = stem.split('-');
+        return parts.next().is_some_and(is_name) && parts.next() == Some(version);
+    }
+    let Some(stem) = file
+        .strip_suffix(".tar.gz")
+        .or_else(|| file.strip_suffix(".zip"))
+    else {
+        return false;
+    };
+    // An older sdist's name may have one.
+    stem.match_indices('-')
+        .any(|(at, _)| is_name(&stem[..at]) && stem[at + 1..] == *version)
 }
 
 /// Whether a wheel file name's platform tag can install on `os`: `any`, or
@@ -314,25 +352,6 @@ fn wheel_fits_python(file: &str, python: &str) -> bool {
     })
 }
 
-/// The ROCm line in a version's local segment: `2.13.0+rocm10.1.0` and
-/// `3.8.0+git669b31ac.rocm10.1.0` both give `10.1.0`.
-fn rocm_line(version: &str) -> Option<&str> {
-    let local = version.split_once('+')?.1;
-    // `rocm` must open a dot-separated segment and be followed by a digit.
-    let at = std::iter::once(0)
-        .chain(local.match_indices('.').map(|(i, _)| i + 1))
-        .find(|&i| {
-            local[i..]
-                .strip_prefix("rocm")
-                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
-        })?;
-    let rest = &local[at + "rocm".len()..];
-    let end = rest
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(rest.len());
-    Some(rest[..end].trim_end_matches('.'))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,10 +392,11 @@ linux = "x86_64-manylinux_2_28"
              [[packages]]\nname = \"rocm\"\nversion = \"10.1.0\"\n\
              sdist = {{ url = \"https://stable.repo.amd.com/rocm/rocm-10.1.0.tar.gz\", hashes = {{ sha256 = \"{SUM}\" }} }}\n\n\
              [[packages]]\nname = \"torch\"\nversion = \"{torch_version}\"\n\
-             wheels = [{{ url = \"https://{torch_host}/torch-2.13.0-cp314-cp314-linux_x86_64.whl\", hashes = {{ sha256 = \"{SUM}\" }} }}]\n\n\
+             wheels = [{{ url = \"https://{torch_host}/torch-{}-cp314-cp314-linux_x86_64.whl\", hashes = {{ sha256 = \"{SUM}\" }} }}]\n\n\
              [[packages]]\nname = \"numpy\"\nversion = \"2.3.0\"\n\
              wheels = [{{ url = \"https://files.pythonhosted.org/numpy-2.3.0-cp314-cp314-manylinux_2_17_x86_64.manylinux2014_x86_64.whl\", hashes = {{ sha256 = \"{SUM}\" }} }}]\n",
-            head("linux")
+            head("linux"),
+            torch_version.replace('+', "%2B")
         )
     }
 
@@ -644,6 +664,24 @@ linux = "x86_64-manylinux_2_28"
         }
     }
 
+    /// A package with neither a version nor a source this checks keeps both
+    /// problems: fixing the one shown must not reveal the other.
+    #[test]
+    fn a_missing_version_does_not_hide_an_unchecked_source() {
+        let text = lock_text("2.13.0+rocm10.1.0", "stable.repo.amd.com").replacen(
+            "name = \"numpy\"\nversion = \"2.3.0\"\n",
+            "name = \"numpy\"\ndirectory = { path = \"src\" }\n",
+            1,
+        );
+        assert_eq!(
+            problems_of(&text),
+            [
+                "numpy: has a `directory` source, which this check does not verify; only wheels and sdists are allowed",
+                "numpy: no version",
+            ]
+        );
+    }
+
     /// A name that is not a PEP 508 name is refused: it would otherwise be
     /// rendered as-is into the update's Markdown table.
     #[test]
@@ -699,21 +737,13 @@ linux = "x86_64-manylinux_2_28"
             ("a_b", "1.0+a_b"),
             ("a-b", "1!2.3.0"),
         ] {
-            let text = lock_text("2.13.0+rocm10.1.0", "stable.repo.amd.com")
-                .replacen("name = \"numpy\"", &format!("name = \"{name}\""), 1)
-                .replacen(
-                    "version = \"2.3.0\"",
-                    &format!("version = \"{version}\""),
-                    1,
-                );
-            assert_eq!(problems_of(&text), Vec::<String>::new(), "{name} {version}");
+            assert!(pylock::is_valid_name(name), "{name}");
+            assert!(pylock::is_valid_version(version), "{version}");
         }
-        // An epoch (`1!2.3.0`) is a valid version.
-        let epoch = lock_text("2.13.0+rocm10.1.0", "stable.repo.amd.com").replacen(
-            "version = \"2.3.0\"",
-            "version = \"1!2.3.0\"",
-            1,
-        );
+        // An epoch (`1!2.3.0`) is a valid version, and is escaped in a URL.
+        let epoch = lock_text("2.13.0+rocm10.1.0", "stable.repo.amd.com")
+            .replacen("version = \"2.3.0\"", "version = \"1!2.3.0\"", 1)
+            .replacen("/numpy-2.3.0-", "/numpy-1%212.3.0-", 1);
         assert_eq!(problems_of(&epoch), Vec::<String>::new());
     }
 
@@ -851,19 +881,80 @@ linux = "x86_64-manylinux_2_28"
         );
     }
 
+    /// A tag spelled another way than uv writes it still names its line.
     #[test]
-    fn rocm_lines_are_read_from_local_versions() {
-        assert_eq!(rocm_line("2.13.0+rocm10.1.0"), Some("10.1.0"));
-        assert_eq!(rocm_line("3.8.0+git669b31ac.rocm10.1.0"), Some("10.1.0"));
-        assert_eq!(
-            rocm_line("0.29.1.dev0+rocm10.1.0.g98dff2a81.d20261002"),
-            Some("10.1.0")
-        );
-        assert_eq!(rocm_line("2.13.0"), None);
-        assert_eq!(rocm_line("1.0+cu128"), None);
-        assert_eq!(rocm_line("1.0+rocmx"), None);
-        // `rocm` inside a segment rather than opening one is not a ROCm tag.
-        assert_eq!(rocm_line("1.0+introcm10.1.0"), None);
+    fn a_build_for_another_rocm_line_is_reported_however_its_tag_is_spelled() {
+        for tag in [
+            "ROCM10.2.0",
+            "Rocm10.2.0",
+            "git1-rocm10.2.0",
+            "git1_rocm10.2.0",
+        ] {
+            let version = format!("2.13.0+{tag}");
+            let found = problems_of(&lock_text(&version, "stable.repo.amd.com"));
+            let expected =
+                format!("torch {version}: built for ROCm 10.2.0, but this profile is ROCm 10.1.0");
+            assert!(found.contains(&expected), "{found:?}");
+        }
+    }
+
+    /// A digest can be right for a file that is another package, or another
+    /// version, on the same trusted host.
+    #[test]
+    fn an_artifact_of_another_package_or_version_is_reported() {
+        let good = lock_text("2.13.0+rocm10.1.0", "stable.repo.amd.com");
+        for (from, to, package) in [
+            ("/numpy-2.3.0-", "/numpy-2.2.0-", "numpy 2.3.0"),
+            ("/numpy-2.3.0-", "/scipy-2.3.0-", "numpy 2.3.0"),
+            ("/rocm-10.1.0.tar.gz", "/rocm-10.0.0.tar.gz", "rocm 10.1.0"),
+            (
+                "/rocm-10.1.0.tar.gz",
+                "/rocm-extra-10.1.0.tar.gz",
+                "rocm 10.1.0",
+            ),
+        ] {
+            let text = good.replace(from, to);
+            assert_ne!(text, good, "{from}");
+            let found = problems_of(&text);
+            assert_eq!(found.len(), 1, "{to}: {found:?}");
+            assert!(
+                found[0].ends_with(&format!("is not a build of {package}")),
+                "{to}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn artifact_file_names_are_matched_to_their_package() {
+        for (file, name, version) in [
+            (
+                "torch-2.13.0%2Brocm10.1.0-cp314-cp314-linux_x86_64.whl",
+                "torch",
+                "2.13.0+rocm10.1.0",
+            ),
+            ("amd_aiter-0.1.22-1-py3-none-any.whl", "amd-aiter", "0.1.22"),
+            ("ruamel.yaml-0.18.tar.gz", "ruamel-yaml", "0.18"),
+            ("old-style-1.0.zip", "old-style", "1.0"),
+        ] {
+            assert!(file_is_for(file, name, version), "{file}");
+        }
+        for (file, name, version) in [
+            (
+                "torch-2.13.0%2Brocm10.2.0-cp314-cp314-linux_x86_64.whl",
+                "torch",
+                "2.13.0+rocm10.1.0",
+            ),
+            (
+                "torch-2.13.0-cp314-cp314-linux_x86_64.whl",
+                "torch",
+                "2.13.0+rocm10.1.0",
+            ),
+            ("torch-2.13.0", "torch", "2.13.0"),
+            ("torch.whl", "torch", "2.13.0"),
+            ("", "torch", "2.13.0"),
+        ] {
+            assert!(!file_is_for(file, name, version), "{file}");
+        }
     }
 
     #[test]

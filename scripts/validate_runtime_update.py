@@ -105,6 +105,15 @@ def check_summary(text: str) -> None:
             raise Invalid(f"summary.md row is not a version change: {line[:120]!r}")
 
 
+def load_config(path: Path, label: str) -> dict:
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except OSError as err:
+        raise Invalid(f"{label} cannot be read: {err}") from err
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as err:
+        raise Invalid(f"{label} does not parse: {err}") from err
+
+
 def validate(artifact: Path, base_config: Path) -> None:
     for path in sorted(artifact.rglob("*")):
         rel = path.relative_to(artifact).as_posix()
@@ -128,11 +137,8 @@ def validate(artifact: Path, base_config: Path) -> None:
     if not any(path.is_file() for path in (artifact / "locks").glob("pylock.*.toml")):
         raise Invalid("artifact has no locks/pylock.*.toml")
 
-    try:
-        proposed = tomllib.loads((artifact / "mise.toml").read_text(encoding="utf-8"))
-        base = tomllib.loads(base_config.read_text(encoding="utf-8"))
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as err:
-        raise Invalid(f"mise.toml does not parse: {err}") from err
+    proposed = load_config(artifact / "mise.toml", "the artifact's mise.toml")
+    base = load_config(base_config, "the base mise.toml")
     if typed(versions_masked(proposed)) != typed(versions_masked(base)):
         raise Invalid("mise.toml changed beyond the versions of its [tools] entries")
     for name, spec in proposed.get("tools", {}).items():
@@ -187,9 +193,9 @@ def self_test() -> None:
         (artifact / "locks" / "pylock.p-linux.toml").write_text("", encoding="utf-8")
         for name, body in (extra or {}).items():
             (artifact / name).write_text(body, encoding="utf-8")
+        (root / "base.toml").write_text(BASE, encoding="utf-8")
         if tamper:
             tamper(artifact)
-        (root / "base.toml").write_text(BASE, encoding="utf-8")
         return artifact, root / "base.toml"
 
     def run(
@@ -340,6 +346,12 @@ def self_test() -> None:
         # `re.match` with `$` accepts a trailing newline; the name must not.
         (artifact / "mise.lock\n").write_text("", encoding="utf-8")
 
+    def broken_base(artifact: Path) -> None:
+        (artifact.parent / "base.toml").write_text("not = = toml", encoding="utf-8")
+
+    def missing_base(artifact: Path) -> None:
+        (artifact.parent / "base.toml").unlink()
+
     def binary_config(artifact: Path) -> None:
         (artifact / "mise.toml").write_bytes(b"\xff\xfe not utf-8")
 
@@ -433,7 +445,17 @@ def self_test() -> None:
             lock_named_directory,
             "unexpected artifact entry",
         ),
-        ("mise.toml that is not UTF-8", binary_config, "does not parse"),
+        (
+            "mise.toml that is not UTF-8",
+            binary_config,
+            "the artifact's mise.toml does not parse",
+        ),
+        (
+            "base mise.toml that is not TOML",
+            broken_base,
+            "the base mise.toml does not parse",
+        ),
+        ("no base mise.toml", missing_base, "the base mise.toml cannot be read"),
         ("summary.md that is not UTF-8", binary_summary, "not UTF-8"),
         ("file name ending in a newline", newline_name, "unexpected artifact entry"),
     ]
