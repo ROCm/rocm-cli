@@ -61,6 +61,12 @@ pub(crate) trait Uv {
 /// The most an index page may hold; AMD's list a few hundred projects.
 const MAX_INDEX_PAGE_BYTES: u64 = 16 * 1024 * 1024;
 
+const fn index_page_request<'a>(url: &'a str, page: &'a Path) -> rocm_core::DownloadRequest<'a> {
+    let mut request = rocm_core::DownloadRequest::new(url, page, Duration::from_mins(2));
+    request.max_bytes = Some(MAX_INDEX_PAGE_BYTES);
+    request
+}
+
 /// The `uv` on PATH.
 struct SystemUv {
     /// Where fetched index pages are written.
@@ -81,9 +87,7 @@ impl Uv for SystemUv {
     fn index_page(&self, url: &str) -> Result<String> {
         fs::create_dir_all(&self.work)?;
         let page = self.work.join("index-page.html");
-        let mut request = rocm_core::DownloadRequest::new(url, &page, Duration::from_mins(2));
-        request.max_bytes = Some(MAX_INDEX_PAGE_BYTES);
-        rocm_core::download_file_streaming(&request)
+        rocm_core::download_file_streaming(&index_page_request(url, &page))
             .with_context(|| format!("failed to list {url}"))?;
         Ok(fs::read_to_string(&page)?)
     }
@@ -1162,6 +1166,14 @@ linux = "x86_64-manylinux_2_28"
         assert!(uv.0.calls.borrow().is_empty(), "nothing was resolved");
         assert_eq!(fs::read_to_string(&p_lock).unwrap(), "old");
         assert!(!locks.join("pylock.q-linux.toml").exists());
+    }
+
+    /// `rocm-core` refuses a transfer over `max_bytes`; this pins that the index
+    /// listing sets it.
+    #[test]
+    fn an_index_page_download_is_capped() {
+        let request = index_page_request("https://vendor.example/simple/", Path::new("page"));
+        assert_eq!(request.max_bytes, Some(MAX_INDEX_PAGE_BYTES));
     }
 
     /// A page with no project in it (another format, an error page) would
