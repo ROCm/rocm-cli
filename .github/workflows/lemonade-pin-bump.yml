@@ -1,13 +1,16 @@
 name: Lemonade pin bump
 
-# Keeps the Lemonade pin in runtime-deps.toml current. Each run does two things:
+# Keeps the Lemonade pin in runtimes/mise.toml current. runtime-deps-update.yml
+# moves the other runtime pins and leaves this one alone, because a Lemonade bump
+# also re-reads what its Linux `lemond` needs from the host. Each run does two
+# things:
 #
 #   1. `cargo xtask bump-pins check` fails the run when the archives of the
 #      release that is pinned no longer resolve or no longer hash to the digests
-#      recorded for them, so a taken-down or replaced asset fails this run
+#      runtimes/mise.lock records for them, so a taken-down or replaced asset fails this run
 #      instead of a user's install.
-#   2. `cargo xtask bump-pins propose` rewrites the pin, the archive digests and
-#      the Linux host needs when a newer stable upstream release exists, and
+#   2. `cargo xtask bump-pins propose` rewrites the pin, its lock entry and the
+#      Linux host needs when a newer stable upstream release exists, and
 #      this workflow opens one pull request for it. Nothing is opened when the
 #      pin is current, and a bump already proposed (a pull request from its
 #      branch exists, open or closed) is not proposed again: closing the pull

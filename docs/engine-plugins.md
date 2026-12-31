@@ -105,10 +105,10 @@ reason is documented on `without_sdk_vars` in
 
 ## Pinned runtime versions
 
-The versions of the third-party runtimes rocm-cli downloads are pinned in
-[runtime-deps.toml](../runtime-deps.toml), whose header owns the single-source
-rule and what a bump also records. A Lemonade bump records its archive digests
-and the host library needs of its Linux `lemond` in
+The version of Lemonade rocm-cli downloads is pinned and locked under
+[runtimes/](../runtimes/); [runtime-dependencies.md](runtime-dependencies.md)
+says how that works for every runtime. A Lemonade bump also records the host
+library needs of its Linux `lemond` in
 [install.rs](../engines/lemonade/src/install.rs). `cargo xtask bump-pins`
 records all of that when a newer stable release exists and checks that the
 pinned release's archives still resolve; the

@@ -5,15 +5,20 @@
 //! Pinned versions of the third-party runtimes rocm-cli manages, plus the
 //! helpers that derive artifact names and URLs from them.
 //!
-//! The pins live in the workspace-root `runtime-deps.toml` and are turned into
-//! the constants below by `build.rs`. Every consumer — the `rocm` binary, the
-//! Lemonade engine adapter and `cargo xtask bump-pins` — derives what it needs
-//! from those constants and helpers, so
-//! a runtime version is spelled exactly once in the repository and two crates
-//! cannot disagree about it.
+//! Today that is Lemonade: its pin lives in `runtimes/mise.toml`, is locked
+//! with a URL and SHA-256 per platform in `runtimes/mise.lock`, and is turned
+//! into the constants below by `build.rs`. Every consumer — the `rocm` binary,
+//! the Lemonade engine adapter and `cargo xtask bump-pins` — derives what it
+//! needs from those constants and helpers, so two crates cannot disagree about
+//! a runtime version. Tooling pins in `mise.toml` (uv) get no constants; see
+//! `TOOLING_ONLY` in `pins_gen.rs`.
 
-// `pub const LEMONADE_VERSION: &str = "..."`, one per `runtime-deps.toml` field.
+// `pub const LEMONADE_VERSION: &str = "..."`, plus per-platform URL and digest, one set per runtime tool in `runtimes/mise.lock`.
 include!(concat!(env!("OUT_DIR"), "/pins.rs"));
+
+// The generator `build.rs` runs, compiled here only so its tests run.
+#[cfg(test)]
+mod pins_gen;
 
 /// GitHub repository publishing the Lemonade embeddable release archives.
 pub const LEMONADE_GITHUB_REPO: &str = "lemonade-sdk/lemonade";
@@ -74,6 +79,34 @@ mod tests {
                 "https://github.com/lemonade-sdk/lemonade/releases/download/v{version}/{linux}"
             )
         );
+    }
+
+    /// The Lemonade adapter derives its download URL from the version and
+    /// checks the download against the digest mise locked. The two only belong
+    /// together if mise locked the very archive the adapter downloads — the
+    /// embeddable build, not one of the installers the release also carries.
+    #[test]
+    fn the_locked_assets_are_the_archives_the_adapter_downloads() {
+        for (os_arch, extension, locked_url) in [
+            ("ubuntu-x64", "tar.gz", LEMONADE_LINUX_X64_URL),
+            ("windows-x64", "zip", LEMONADE_WINDOWS_X64_URL),
+        ] {
+            let derived = lemonade_download_url(
+                LEMONADE_VERSION,
+                &lemonade_archive_name(LEMONADE_VERSION, os_arch, extension),
+            );
+            assert_eq!(
+                locked_url, derived,
+                "runtimes/mise.lock locked another asset for {os_arch}"
+            );
+        }
+    }
+
+    /// Only a download checks a digest against its archive, so one recorded for
+    /// both platforms would pass every offline check of its shape.
+    #[test]
+    fn each_platform_has_its_own_digest() {
+        assert_ne!(LEMONADE_LINUX_X64_SHA256, LEMONADE_WINDOWS_X64_SHA256);
     }
 
     #[test]

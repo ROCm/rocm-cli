@@ -31,7 +31,7 @@ Shared crates:
 
 - **`crates/rocm-core`.** The base library: host examination and diagnosis (`examine`, `host_gpu`, `diagnose`, `fix`), managed runtimes and service records, and the process, file, download and quoting primitives. Its [lib.rs](../crates/rocm-core/src/lib.rs) re-exports the names callers use as `rocm_core::` paths.
 - **`crates/rocm-engine-protocol`.** The engine contract shared by `rocm`, `rocmd` and the engine crates: envelopes, protocol version rule, device and GPU-selection policy, engine-plugin discovery, the endpoint API-key carrier and the stdio client. It is a contract surface, so verify the engines a change affects.
-- **`crates/rocm-deps`.** The pinned versions of the third-party runtimes rocm-cli manages, read from [runtime-deps.toml](../runtime-deps.toml) at the workspace root and turned into constants by [build.rs](../crates/rocm-deps/build.rs).
+- **`crates/rocm-deps`.** The pinned versions of the third-party runtimes rocm-cli manages, locked in [runtimes/mise.lock](../runtimes/mise.lock) and turned into constants by [build.rs](../crates/rocm-deps/build.rs). [runtime-dependencies.md](runtime-dependencies.md) says how they are pinned, locked and kept current.
 
 Engines (each exposes the engine protocol):
 

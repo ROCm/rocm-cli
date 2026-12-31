@@ -412,7 +412,7 @@ fn describe_llamacpp_backends(backends: &[(String, String)]) -> String {
 /// started. Without `--host` and `--port` the client asks `127.0.0.1:13305`
 /// first, and any other `lemond` it hears from when nothing answers there
 /// (`discover_local_server_port` and its caller in `src/cpp/cli/main.cpp`, at
-/// the Lemonade version `runtime-deps.toml` pins; discovery is skipped when
+/// the Lemonade version `runtimes/mise.toml` pins; discovery is skipped when
 /// `--host` or `--port` is given), so a `lemond` already running on the host
 /// would answer with its own install state instead of the state of the
 /// backends in this runtime, and the install would reinstall a backend that is

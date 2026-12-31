@@ -4,17 +4,20 @@
 
 //! `cargo xtask bump-pins`: keep the pinned Lemonade release current.
 //!
-//! `check` downloads the archives of the release `runtime-deps.toml` pins and
+//! `check` downloads the archives of the release `runtimes/mise.lock` locks and
 //! fails when either does not resolve or no longer hashes to the digest
-//! `install.rs` records, so a taken-down or re-uploaded asset reaches the team
+//! recorded there, so a taken-down or re-uploaded asset reaches the team
 //! instead of surfacing as a failed install on a user's host.
 //!
 //! `propose` reads the upstream release list, and when a stable release newer
 //! than the pin has both embeddable archives it records what a bump records
 //! (see the pinned-versions section of `docs/engine-plugins.md`): the version
-//! in `runtime-deps.toml`, the two archive digests, and the glibc and OpenSSL
-//! versions the Linux `lemond` links against, read with `objdump -T`. It
-//! rewrites those files in place and describes the change for a pull request.
+//! in `runtimes/mise.toml`; the version, URLs and digests of both archives in
+//! `runtimes/mise.lock`; and in `install.rs` the glibc and OpenSSL versions the
+//! Linux `lemond` links against, read with `objdump -T`. It rewrites those
+//! files in place and describes the change for a pull request. The weekly
+//! runtime-deps-update workflow leaves Lemonade alone, so this is the only
+//! command that moves its pin.
 //!
 //! The archive names and URLs come from `rocm_deps`; the host tokens in
 //! [`LINUX`] and [`WINDOWS`] are the engine's own, held equal by
@@ -42,12 +45,10 @@ use rocm_deps::{LEMONADE_GITHUB_REPO, lemonade_archive_name, lemonade_download_u
 use semver::Version;
 use serde::Deserialize;
 
+use crate::deps::mise_lock::{self, LockedTool, MISE_CONFIG, MISE_LOCK, MiseConfig};
 use crate::paths;
 
-/// The pin file, relative to the workspace root.
-const PIN_FILE: &str = "runtime-deps.toml";
-
-/// The source recording the archive digests and the Linux host needs.
+/// The source recording what the Linux `lemond` needs from the host.
 pub(crate) const INSTALL_FILE: &str = "engines/lemonade/src/install.rs";
 
 /// How long one archive download may take.
@@ -62,22 +63,26 @@ const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 /// first and only this first page is read.
 const RELEASES_PER_PAGE: u32 = 100;
 
-/// An embeddable archive flavour: the host token and extension in its name.
+/// An embeddable archive flavour: the host token and extension in its name,
+/// and the platform `runtimes/mise.lock` locks it for.
 #[derive(Clone, Copy)]
 struct Platform {
     os_arch: &'static str,
     extension: &'static str,
+    locked_as: &'static str,
 }
 
 /// The Linux archive, the one whose `lemond` the host-library check reads.
 const LINUX: Platform = Platform {
     os_arch: "ubuntu-x64",
     extension: "tar.gz",
+    locked_as: "linux-x64",
 };
 
 const WINDOWS: Platform = Platform {
     os_arch: "windows-x64",
     extension: "zip",
+    locked_as: "windows-x64",
 };
 
 #[derive(clap::Args)]
@@ -89,7 +94,7 @@ pub(crate) struct Args {
 #[derive(Subcommand)]
 enum Mode {
     /// Download the archives of the pinned release and fail when one does not
-    /// resolve.
+    /// resolve or no longer hashes to its locked digest.
     Check,
     /// When a newer stable Lemonade release exists, rewrite the pin, the
     /// archive digests and the Linux host needs to it. Exits 0 with nothing
@@ -113,19 +118,29 @@ struct Release {
     assets: Vec<Asset>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct Asset {
     name: String,
+    /// The asset's GitHub API URL, which `mise.lock` records as `url_api`.
+    #[serde(rename = "url")]
+    api_url: String,
     /// `sha256:<hex>`, when GitHub reports one for the asset.
     digest: Option<String>,
 }
 
-/// The release a bump would pin, with the digests GitHub reports for it.
+/// The release a bump would pin, with its two embeddable archives.
 #[derive(Debug, PartialEq, Eq)]
 struct Newest {
     version: Version,
-    linux_digest: Option<String>,
-    windows_digest: Option<String>,
+    linux: Asset,
+    windows: Asset,
+}
+
+/// What `mise.lock` records for one archive of the release a bump pins.
+struct NewArchive<'a> {
+    platform: Platform,
+    sha256: &'a str,
+    api_url: &'a str,
 }
 
 /// What the Linux `lemond` links against.
@@ -198,7 +213,8 @@ const fn download_request<'a>(url: &'a str, destination: &'a Path) -> DownloadRe
     request
 }
 
-fn download(url: &str, destination: &Path) -> Result<String> {
+/// Download a release archive, capped, and return its SHA-256 in lowercase hex.
+pub(crate) fn download(url: &str, destination: &Path) -> Result<String> {
     let outcome = download_file_streaming(&download_request(url, destination))?;
     Ok(outcome.sha256)
 }
@@ -240,16 +256,30 @@ fn list_releases() -> Result<String> {
     String::from_utf8(output.stdout).context("the release list is not UTF-8")
 }
 
-/// The version `runtime-deps.toml` pins for Lemonade.
-fn pinned_version(pin_text: &str) -> Result<Version> {
-    let doc: toml::Value = toml::from_str(pin_text).context("runtime-deps.toml is not TOML")?;
-    let version = doc
-        .get("runtime")
-        .and_then(|runtime| runtime.get("lemonade"))
-        .and_then(|lemonade| lemonade.get("version"))
-        .and_then(toml::Value::as_str)
-        .context("runtime-deps.toml has no runtime.lemonade.version")?;
+/// Lemonade as `runtimes/mise.toml` and `runtimes/mise.lock` name it.
+fn lemonade_tool() -> String {
+    format!("github:{LEMONADE_GITHUB_REPO}")
+}
+
+/// The version `runtimes/mise.toml` pins for Lemonade.
+fn pinned_version(config_text: &str) -> Result<Version> {
+    let config =
+        MiseConfig::parse(config_text).with_context(|| format!("invalid {MISE_CONFIG}"))?;
+    let tool = lemonade_tool();
+    let version = config
+        .versions
+        .get(&tool)
+        .with_context(|| format!("{MISE_CONFIG} pins no version for {tool}"))?;
     Version::parse(version).with_context(|| format!("the pinned {version:?} is not a version"))
+}
+
+/// Lemonade's entry in `runtimes/mise.lock`.
+fn locked_lemonade(lock_text: &str) -> Result<LockedTool> {
+    let tool = lemonade_tool();
+    mise_lock::parse_lock(lock_text)
+        .with_context(|| format!("invalid {MISE_LOCK}"))?
+        .remove(&tool)
+        .with_context(|| format!("{MISE_LOCK} does not lock {tool}"))
 }
 
 /// The highest stable release that carries both embeddable archives.
@@ -262,7 +292,7 @@ fn newest_stable(releases: &[Release]) -> Option<Newest> {
             if !version.pre.is_empty() {
                 return None;
             }
-            let digest_of = |platform: Platform| {
+            let archive = |platform: Platform| {
                 let name = lemonade_archive_name(
                     &version.to_string(),
                     platform.os_arch,
@@ -272,11 +302,11 @@ fn newest_stable(releases: &[Release]) -> Option<Newest> {
                     .assets
                     .iter()
                     .find(|asset| asset.name == name)
-                    .map(|asset| asset.digest.clone())
+                    .cloned()
             };
             Some(Newest {
-                linux_digest: digest_of(LINUX)?,
-                windows_digest: digest_of(WINDOWS)?,
+                linux: archive(LINUX)?,
+                windows: archive(WINDOWS)?,
                 version,
             })
         })
@@ -302,19 +332,27 @@ fn fetch(
 }
 
 fn check_pinned(root: &Path, work: &Path, io: &Io<'_>) -> Result<()> {
-    let pinned = pinned_version(&read(&root.join(PIN_FILE))?)?;
-    let install = read(&root.join(INSTALL_FILE))?;
+    let locked = locked_lemonade(&read(&root.join(MISE_LOCK))?)?;
+    let pinned = Version::parse(&locked.version)
+        .with_context(|| format!("the locked {:?} is not a version", locked.version))?;
     let mut problems = Vec::new();
-    for (platform, digest_pattern, what) in [
-        (LINUX, &*LINUX_DIGEST, "EMBEDDABLE_LINUX_SHA256"),
-        (WINDOWS, &*WINDOWS_DIGEST, "EMBEDDABLE_WINDOWS_SHA256"),
-    ] {
-        let recorded = recorded_digest(&install, digest_pattern, what)?;
+    for platform in [LINUX, WINDOWS] {
+        let recorded = &locked
+            .platforms
+            .get(platform.locked_as)
+            .with_context(|| {
+                format!(
+                    "{MISE_LOCK} does not lock Lemonade for {}",
+                    platform.locked_as
+                )
+            })?
+            .sha256;
         match fetch(io, &pinned, platform, work) {
             Err(error) => problems.push(format!("{error:#}")),
-            Ok((_, sha256)) if sha256 != recorded => problems.push(format!(
-                "{} hashes to {sha256}, but {INSTALL_FILE} records {recorded} in {what}",
-                archive_url(&pinned, platform).1
+            Ok((_, sha256)) if sha256 != *recorded => problems.push(format!(
+                "{} hashes to {sha256}, but {MISE_LOCK} records {recorded} for {}",
+                archive_url(&pinned, platform).1,
+                platform.locked_as
             )),
             Ok(_) => {}
         }
@@ -336,10 +374,11 @@ fn check_pinned(root: &Path, work: &Path, io: &Io<'_>) -> Result<()> {
 }
 
 fn propose(root: &Path, releases_json: &str, work: &Path, io: &Io<'_>) -> Result<Outcome> {
-    let pin_path = root.join(PIN_FILE);
+    let config_path = root.join(MISE_CONFIG);
+    let lock_path = root.join(MISE_LOCK);
     let install_path = root.join(INSTALL_FILE);
-    let pin_text = read(&pin_path)?;
-    let pinned = pinned_version(&pin_text)?;
+    let config_text = read(&config_path)?;
+    let pinned = pinned_version(&config_text)?;
 
     let releases: Vec<Release> =
         serde_json::from_str(releases_json).context("the release list is not the expected JSON")?;
@@ -356,8 +395,8 @@ fn propose(root: &Path, releases_json: &str, work: &Path, io: &Io<'_>) -> Result
     let (linux_path, linux_sha256) = fetch(io, &newest.version, LINUX, work)?;
     let (_, windows_sha256) = fetch(io, &newest.version, WINDOWS, work)?;
     for (platform, computed, published) in [
-        (LINUX, &linux_sha256, &newest.linux_digest),
-        (WINDOWS, &windows_sha256, &newest.windows_digest),
+        (LINUX, &linux_sha256, &newest.linux.digest),
+        (WINDOWS, &windows_sha256, &newest.windows.digest),
     ] {
         if let Some(published) = published
             && published.strip_prefix("sha256:") != Some(computed.as_str())
@@ -370,16 +409,32 @@ fn propose(root: &Path, releases_json: &str, work: &Path, io: &Io<'_>) -> Result
     }
     let needs = lemond_needs(&linux_path, io)?;
 
-    let new_pin = rewrite_pin_file(&pin_text, &newest.version)?;
-    let new_install = rewrite_install_source(
-        &read(&install_path)?,
-        &linux_sha256,
-        &windows_sha256,
-        &needs,
+    let new_config = rewrite_config(&config_text, &newest.version)?;
+    let new_lock = rewrite_lock(
+        &read(&lock_path)?,
+        &newest.version,
+        &[
+            NewArchive {
+                platform: LINUX,
+                sha256: &linux_sha256,
+                api_url: &newest.linux.api_url,
+            },
+            NewArchive {
+                platform: WINDOWS,
+                sha256: &windows_sha256,
+                api_url: &newest.windows.api_url,
+            },
+        ],
     )?;
-    fs::write(&pin_path, new_pin).with_context(|| format!("failed to write {PIN_FILE}"))?;
-    fs::write(&install_path, new_install)
-        .with_context(|| format!("failed to write {INSTALL_FILE}"))?;
+    refuse_a_lock_deps_check_would(&new_config, &new_lock)?;
+    let new_install = rewrite_install_source(&read(&install_path)?, &linux_sha256, &needs)?;
+    for (path, text) in [
+        (&config_path, new_config),
+        (&lock_path, new_lock),
+        (&install_path, new_install),
+    ] {
+        fs::write(path, text).with_context(|| format!("failed to write {}", path.display()))?;
+    }
     Ok(Outcome::Proposed(Proposal {
         previous: pinned,
         version: newest.version,
@@ -458,50 +513,123 @@ fn numeric_parts(version: &str) -> Vec<u64> {
         .collect()
 }
 
-/// `text` with the Lemonade version in `[runtime.lemonade]` replaced, and
-/// every other line, comment lines included, kept as it was.
-fn rewrite_pin_file(text: &str, version: &Version) -> Result<String> {
-    let mut in_table = false;
-    let mut replaced = false;
+static CONFIG_VERSION: LazyLock<Regex> = LazyLock::new(|| {
+    literal_pattern(&format!(
+        r#"(?m)^("{}" = \{{ version = ")[^"]*(")"#,
+        regex::escape(&lemonade_tool())
+    ))
+});
+
+/// `text` with the one match of `pattern` replaced by what `edit` returns. No
+/// match, or a second one, means the file changed shape, which is an error
+/// rather than a partial bump.
+fn replace_once(
+    text: &str,
+    pattern: &Regex,
+    file: &str,
+    what: &str,
+    edit: impl Fn(&regex::Captures<'_>) -> String,
+) -> Result<String> {
+    let count = pattern.find_iter(text).count();
+    if count != 1 {
+        bail!("{file} has {count} matches for {what}, not 1; update bump_pins.rs");
+    }
+    Ok(pattern
+        .replace(text, |captures: &regex::Captures<'_>| edit(captures))
+        .into_owned())
+}
+
+/// `runtimes/mise.toml` with Lemonade's version replaced, and everything else,
+/// comments included, kept as it was.
+fn rewrite_config(text: &str, version: &Version) -> Result<String> {
+    replace_once(
+        text,
+        &CONFIG_VERSION,
+        MISE_CONFIG,
+        "the Lemonade version",
+        |c| format!("{}{version}{}", &c[1], &c[2]),
+    )
+}
+
+/// `runtimes/mise.lock` with what it records for Lemonade replaced: the
+/// version of each entry, and the URLs and digest of each archive. Every other
+/// line stays as mise wrote it, `checksum_source` included: the digest now comes
+/// from a download, but the mark only stops mise from reusing a cached file on
+/// the digest's word.
+fn rewrite_lock(text: &str, version: &Version, archives: &[NewArchive<'_>]) -> Result<String> {
+    enum Table<'a> {
+        Entry,
+        Archive(&'a NewArchive<'a>),
+        Other,
+    }
+    let tool = lemonade_tool();
+    let mut table = Table::Other;
     let mut out = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_table = trimmed == "[runtime.lemonade]";
-        }
-        let is_version_key = trimmed
-            .split_once('=')
-            .is_some_and(|(key, _)| key.trim() == "version");
-        if in_table && !replaced && is_version_key {
-            let ending = if line.ends_with("\r\n") {
-                "\r\n"
-            } else if line.ends_with('\n') {
-                "\n"
+    for line in text.lines() {
+        if line.starts_with('[') {
+            table = if line == format!("[[tools.\"{tool}\"]]") {
+                Table::Entry
+            } else if let Some(archive) = archives.iter().find(|archive| {
+                line == format!(
+                    "[tools.\"{tool}\".\"platforms.{}\"]",
+                    archive.platform.locked_as
+                )
+            }) {
+                Table::Archive(archive)
             } else {
-                ""
+                Table::Other
             };
-            write!(out, "version = \"{version}\"{ending}")?;
-            replaced = true;
-        } else {
-            out.push_str(line);
+        }
+        let key = line.split_once(" = ").map(|(key, _)| key);
+        let value = match (&table, key) {
+            (Table::Entry, Some("version")) => Some(format!("\"{version}\"")),
+            (Table::Entry, Some("specifiers")) => Some(format!("[\"{version}\"]")),
+            (Table::Archive(archive), Some("checksum")) => {
+                Some(format!("\"sha256:{}\"", archive.sha256))
+            }
+            (Table::Archive(archive), Some("url")) => {
+                Some(format!("\"{}\"", archive_url(version, archive.platform).0))
+            }
+            (Table::Archive(archive), Some("url_api")) => Some(format!("\"{}\"", archive.api_url)),
+            _ => None,
+        };
+        match (key, value) {
+            (Some(key), Some(value)) => writeln!(out, "{key} = {value}")?,
+            _ => writeln!(out, "{line}")?,
         }
     }
-    if !replaced {
-        bail!("{PIN_FILE} has no version line under [runtime.lemonade]");
-    }
-    if pinned_version(&out)? != *version {
-        bail!("{PIN_FILE} does not pin {version} after the rewrite");
+    let locked = locked_lemonade(&out)?;
+    let all_moved = locked.version == version.to_string()
+        && archives.iter().all(|archive| {
+            locked
+                .platforms
+                .get(archive.platform.locked_as)
+                .is_some_and(|asset| asset.sha256 == archive.sha256)
+        });
+    if !all_moved {
+        bail!(
+            "{MISE_LOCK} does not lock Lemonade {version} after the rewrite; update bump_pins.rs"
+        );
     }
     Ok(out)
 }
 
-static WINDOWS_DIGEST: LazyLock<Regex> = LazyLock::new(|| {
-    literal_pattern(r#"(const EMBEDDABLE_WINDOWS_SHA256: &str =\s*")[0-9a-f]{64}(")"#)
-});
-
-static LINUX_DIGEST: LazyLock<Regex> = LazyLock::new(|| {
-    literal_pattern(r#"(const EMBEDDABLE_LINUX_SHA256: &str =\s*")[0-9a-f]{64}(")"#)
-});
+/// Refuse to write a config and lock that `cargo xtask deps check` would
+/// report on the pull request.
+fn refuse_a_lock_deps_check_would(config_text: &str, lock_text: &str) -> Result<()> {
+    let mut problems = mise_lock::problems(
+        &MiseConfig::parse(config_text)?,
+        &mise_lock::parse_lock(lock_text)?,
+    );
+    problems.extend(mise_lock::generator_problems(lock_text));
+    if !problems.is_empty() {
+        bail!(
+            "the bump would not pass deps check: {}",
+            problems.join("; ")
+        );
+    }
+    Ok(())
+}
 
 static LINUX_NEEDS: LazyLock<Regex> = LazyLock::new(|| {
     literal_pattern(
@@ -509,51 +637,21 @@ static LINUX_NEEDS: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
-/// The digest the one match of `pattern` in `text` records.
-fn recorded_digest(text: &str, pattern: &Regex, what: &str) -> Result<String> {
-    let mut matches = pattern.find_iter(text);
-    let (Some(found), None) = (matches.next(), matches.next()) else {
-        bail!("{INSTALL_FILE} does not record {what} exactly once; update bump_pins.rs");
-    };
-    found
-        .as_str()
-        .rsplit('"')
-        .nth(1)
-        .map(str::to_owned)
-        .with_context(|| format!("{what} in {INSTALL_FILE} has no digest"))
-}
-
-/// `install.rs` with the two archive digests and the Linux host needs
-/// replaced. A constant that is not found exactly once means the file changed
-/// shape, which is an error rather than a partial bump.
-fn rewrite_install_source(
-    text: &str,
-    linux_sha256: &str,
-    windows_sha256: &str,
-    needs: &LemondNeeds,
-) -> Result<String> {
-    let once =
-        |text: &str, pattern: &Regex, what: &str, edit: &dyn Fn(&regex::Captures<'_>) -> String| {
-            let count = pattern.find_iter(text).count();
-            if count != 1 {
-                bail!("{INSTALL_FILE} has {count} matches for {what}, not 1; update bump_pins.rs");
-            }
-            Ok(pattern
-                .replace(text, |captures: &regex::Captures<'_>| edit(captures))
-                .into_owned())
-        };
-    let text = once(text, &WINDOWS_DIGEST, "EMBEDDABLE_WINDOWS_SHA256", &|c| {
-        format!("{}{windows_sha256}{}", &c[1], &c[2])
-    })?;
-    let text = once(&text, &LINUX_DIGEST, "EMBEDDABLE_LINUX_SHA256", &|c| {
-        format!("{}{linux_sha256}{}", &c[1], &c[2])
-    })?;
-    once(&text, &LINUX_NEEDS, "LINUX_LEMOND_NEEDS", &|c| {
-        format!(
-            "{}{linux_sha256}{}{}{}{}{}",
-            &c[1], &c[2], needs.glibc, &c[3], needs.openssl, &c[4]
-        )
-    })
+/// `install.rs` with the Linux host needs, and the digest of the archive they
+/// were read from, replaced.
+fn rewrite_install_source(text: &str, linux_sha256: &str, needs: &LemondNeeds) -> Result<String> {
+    replace_once(
+        text,
+        &LINUX_NEEDS,
+        INSTALL_FILE,
+        "LINUX_LEMOND_NEEDS",
+        |c| {
+            format!(
+                "{}{linux_sha256}{}{}{}{}{}",
+                &c[1], &c[2], needs.glibc, &c[3], needs.openssl, &c[4]
+            )
+        },
+    )
 }
 
 fn report(outcome: &Outcome) {
@@ -562,7 +660,7 @@ fn report(outcome: &Outcome) {
             "Lemonade {pinned} is pinned and {newest} is the newest stable release: nothing to bump"
         ),
         Outcome::Proposed(proposal) => println!(
-            "Lemonade {} is newer than the pinned {}: pin and digests rewritten",
+            "Lemonade {} is newer than the pinned {}: pin, lock and host needs rewritten",
             proposal.version, proposal.previous
         ),
     }
@@ -604,11 +702,11 @@ fn render_body(proposal: &Proposal) -> String {
          \n\
          It rewrote what a bump records:\n\
          \n\
-         - `runtime-deps.toml`: the version\n\
-         - `EMBEDDABLE_LINUX_SHA256` and `EMBEDDABLE_WINDOWS_SHA256` in \
-         `{INSTALL_FILE}`: `{linux_sha256}` and `{windows_sha256}`, as \
+         - `{MISE_CONFIG}`: the version\n\
+         - `{MISE_LOCK}`: the version, the URLs, and the SHA-256 of the Linux \
+         (`{linux_sha256}`) and Windows (`{windows_sha256}`) archives, as \
          downloaded and, where GitHub reports a digest for the asset, equal to it\n\
-         - `LINUX_LEMOND_NEEDS` beside them: glibc {glibc}, OpenSSL {openssl}, from \
+         - `LINUX_LEMOND_NEEDS` in `{INSTALL_FILE}`: glibc {glibc}, OpenSSL {openssl}, from \
          `objdump -T lemond` on the Linux archive\n\
          \n\
          It cannot check these, so a reviewer does before merging:\n\
@@ -635,31 +733,80 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    const PIN_TOML: &str = "\
-# Pinned versions.
+    const CONFIG: &str = r#"
+# Pins.
+[settings]
+lockfile = true
+lockfile_platforms = ["linux-x64", "windows-x64"]
 
-[runtime.other]
-version = \"1.0.0\"
-
-[runtime.lemonade]
+[tools]
 # Lemonade embeddable release.
-version = \"2026.47.1\"
-version_note = \"kept\"
-
-[runtime.later]
-version = \"3.0.0\"
-";
+"github:lemonade-sdk/lemonade" = { version = "2026.47.1", platforms = { linux-x64 = { asset_pattern = "lemonade-embeddable-*-ubuntu-x64.tar.gz" } } }
+"aqua:astral-sh/uv" = "0.13.6"
+"#;
 
     const OLD_LINUX: &str = "ce6e044b8fa81040a9b0a7fdd8b41054629bdba905cb8a864fe04b0c9aa289a1";
     const OLD_WINDOWS: &str = "1bfa0673cc5e3a4c7ae69c0294331318eac2f200c2f525a478949000fc3070c7";
 
+    /// The install source, with the needs of the release `CONFIG` pins.
     fn install_source() -> String {
         format!(
-            "const EMBEDDABLE_WINDOWS_SHA256: &str =\n    \"{OLD_WINDOWS}\";\n\
-             const EMBEDDABLE_LINUX_SHA256: &str =\n    \"{OLD_LINUX}\";\n\
-             pub(crate) const LINUX_LEMOND_NEEDS: LemondHostNeeds =\n    LemondHostNeeds {{\n        \
+            "pub(crate) const LINUX_LEMOND_NEEDS: LemondHostNeeds =\n    LemondHostNeeds {{\n        \
              archive_sha256: \"{OLD_LINUX}\",\n        glibc: \"2.38\",\n        openssl: \"3.0.0\",\n    }};\n"
         )
+    }
+
+    fn api_url(id: &str) -> String {
+        format!("https://api.github.com/repos/lemonade-sdk/lemonade/releases/assets/{id}")
+    }
+
+    /// `mise.lock` as mise writes it: uv, then Lemonade once per platform.
+    fn lock_source(version: &str, linux: (&str, &str), windows: (&str, &str)) -> String {
+        let uv = |platform: &str, file: &str| {
+            format!(
+                "[tools.\"aqua:astral-sh/uv\".\"platforms.{platform}\"]\n\
+                 checksum = \"sha256:{}\"\n\
+                 url = \"https://github.com/astral-sh/uv/releases/download/0.13.6/{file}\"\n\
+                 url_api = \"https://api.github.com/repos/astral-sh/uv/releases/assets/1\"\n\
+                 provenance = \"github-attestations\"\n\n",
+                "c".repeat(64)
+            )
+        };
+        let lemonade = |platform: Platform, (sha256, id): (&str, &str)| {
+            let name = lemonade_archive_name(version, platform.os_arch, platform.extension);
+            format!(
+                "[[tools.\"github:lemonade-sdk/lemonade\"]]\n\
+                 version = \"{version}\"\n\
+                 backend = \"github:lemonade-sdk/lemonade\"\n\
+                 specifiers = [\"{version}\"]\n\n\
+                 [tools.\"github:lemonade-sdk/lemonade\".options]\n\
+                 asset_pattern = \"lemonade-embeddable-*-{}.{}\"\n\n\
+                 [tools.\"github:lemonade-sdk/lemonade\".\"platforms.{}\"]\n\
+                 checksum = \"sha256:{sha256}\"\n\
+                 checksum_source = \"mise-versions\"\n\
+                 url = \"{}\"\n\
+                 url_api = \"{}\"\n",
+                platform.os_arch,
+                platform.extension,
+                platform.locked_as,
+                lemonade_download_url(version, &name),
+                api_url(id),
+            )
+        };
+        format!(
+            "# @generated\n\nlockfile_version = 3\n\n\
+             [[tools.\"aqua:astral-sh/uv\"]]\nversion = \"0.13.6\"\nbackend = \"aqua:astral-sh/uv\"\n\
+             specifiers = [\"0.13.6\"]\n\n{}{}{}\n{}",
+            uv("linux-x64", "uv-x86_64-unknown-linux-gnu.tar.gz"),
+            uv("windows-x64", "uv-x86_64-pc-windows-msvc.zip"),
+            lemonade(LINUX, linux),
+            lemonade(WINDOWS, windows),
+        )
+    }
+
+    /// The lock of the release `CONFIG` pins.
+    fn old_lock() -> String {
+        lock_source("2026.47.1", (OLD_LINUX, "11"), (OLD_WINDOWS, "12"))
     }
 
     fn release(tag: &str, draft: bool, prerelease: bool, with_assets: bool) -> Release {
@@ -669,6 +816,7 @@ version = \"3.0.0\"
                 .iter()
                 .map(|p| Asset {
                     name: lemonade_archive_name(version, p.os_arch, p.extension),
+                    api_url: api_url("1"),
                     digest: None,
                 })
                 .collect()
@@ -721,37 +869,81 @@ version = \"3.0.0\"
     }
 
     #[test]
-    fn the_pin_file_rewrite_touches_only_the_lemonade_version() {
-        let out = rewrite_pin_file(PIN_TOML, &v("2026.51.5")).expect("rewritten");
-        assert_eq!(out, PIN_TOML.replace("2026.47.1", "2026.51.5"));
-        assert!(
-            out.contains("[runtime.other]\nversion = \"1.0.0\""),
-            "{out}"
-        );
-        assert!(
-            out.contains("[runtime.later]\nversion = \"3.0.0\""),
-            "{out}"
-        );
-        assert!(out.contains("version_note = \"kept\""), "{out}");
+    fn the_config_rewrite_touches_only_the_lemonade_version() {
+        let out = rewrite_config(CONFIG, &v("2026.51.5")).expect("rewritten");
+        assert_eq!(out, CONFIG.replace("2026.47.1", "2026.51.5"));
     }
 
     #[test]
-    fn a_pin_file_without_the_lemonade_version_is_refused() {
-        assert!(rewrite_pin_file("[runtime.other]\nversion = \"1.0.0\"\n", &v("1.2.3")).is_err());
+    fn a_config_that_changed_shape_is_refused() {
+        let gone = CONFIG.replace("github:lemonade-sdk/lemonade", "github:o/other");
+        assert!(rewrite_config(&gone, &v("1.2.3")).is_err());
+        assert!(rewrite_config(&format!("{CONFIG}{CONFIG}"), &v("1.2.3")).is_err());
+    }
+
+    fn new_archives<'a>(
+        linux: (&'a str, &'a str),
+        windows: (&'a str, &'a str),
+    ) -> [NewArchive<'a>; 2] {
+        [(LINUX, linux), (WINDOWS, windows)].map(|(platform, (sha256, api_url))| NewArchive {
+            platform,
+            sha256,
+            api_url,
+        })
+    }
+
+    /// The rewritten lock is the one mise would have written for the new
+    /// release: every Lemonade value moves, on its own platform, and uv's
+    /// entry keeps its version, digests and URLs.
+    #[test]
+    fn the_lock_rewrite_moves_every_lemonade_value_and_nothing_else() {
+        let (linux, windows) = ("a".repeat(64), "b".repeat(64));
+        let (linux_api, windows_api) = (api_url("21"), api_url("22"));
+        let out = rewrite_lock(
+            &old_lock(),
+            &v("2026.51.5"),
+            &new_archives((&linux, &linux_api), (&windows, &windows_api)),
+        )
+        .expect("rewritten");
+        assert_eq!(
+            out,
+            lock_source("2026.51.5", (&linux, "21"), (&windows, "22"))
+        );
+    }
+
+    /// A lock whose Lemonade tables this does not recognise is refused, never
+    /// written with an old digest under the new version.
+    #[test]
+    fn a_lock_that_changed_shape_is_refused() {
+        let (linux, windows) = ("a".repeat(64), "b".repeat(64));
+        let api = api_url("21");
+        let archives = new_archives((&linux, &api), (&windows, &api));
+        for (from, to) in [
+            // The digest is spelled so that no line is rewritten.
+            ("checksum = ", "checksum= "),
+            (
+                "platforms.linux-x64\"]\nchecksum = \"sha256:ce",
+                "platforms.linux-x64\" ]\nchecksum = \"sha256:ce",
+            ),
+        ] {
+            let changed = old_lock().replace(from, to);
+            assert_ne!(changed, old_lock(), "{from}");
+            assert!(
+                rewrite_lock(&changed, &v("2026.51.5"), &archives).is_err(),
+                "{from}"
+            );
+        }
     }
 
     #[test]
-    fn the_install_rewrite_records_digests_and_needs_and_nothing_else() {
+    fn the_install_rewrite_records_the_needs_and_their_archive_and_nothing_else() {
         let needs = LemondNeeds {
             glibc: "2.39".to_owned(),
             openssl: "3.0.13".to_owned(),
         };
         let new_linux = "a".repeat(64);
-        let new_windows = "b".repeat(64);
-        let out = rewrite_install_source(&install_source(), &new_linux, &new_windows, &needs)
-            .expect("rewritten");
+        let out = rewrite_install_source(&install_source(), &new_linux, &needs).expect("rewritten");
         let expected = install_source()
-            .replace(OLD_WINDOWS, &new_windows)
             .replace(OLD_LINUX, &new_linux)
             .replace("glibc: \"2.38\"", "glibc: \"2.39\"")
             .replace("openssl: \"3.0.0\"", "openssl: \"3.0.13\"");
@@ -764,10 +956,10 @@ version = \"3.0.0\"
             glibc: "2.39".to_owned(),
             openssl: "3.0.13".to_owned(),
         };
-        let renamed = install_source().replace("EMBEDDABLE_LINUX_SHA256", "LINUX_DIGEST");
-        assert!(rewrite_install_source(&renamed, OLD_LINUX, OLD_WINDOWS, &needs).is_err());
+        let renamed = install_source().replace("LINUX_LEMOND_NEEDS", "NEEDS");
+        assert!(rewrite_install_source(&renamed, OLD_LINUX, &needs).is_err());
         let doubled = format!("{}{}", install_source(), install_source());
-        assert!(rewrite_install_source(&doubled, OLD_LINUX, OLD_WINDOWS, &needs).is_err());
+        assert!(rewrite_install_source(&doubled, OLD_LINUX, &needs).is_err());
     }
 
     /// Neither side can read the other (the Rust source here, the pins and
@@ -775,16 +967,25 @@ version = \"3.0.0\"
     #[test]
     fn the_rewrites_match_the_repository_files() {
         let root = paths::workspace_root().expect("the workspace root");
-        let pin = read(&root.join(PIN_FILE)).expect("the pin file");
-        let version = pinned_version(&pin).expect("a pinned version");
+        let config = read(&root.join(MISE_CONFIG)).expect("mise.toml");
+        let version = pinned_version(&config).expect("a pinned version");
         let next = Version::new(version.major, version.minor + 1, 0);
-        assert!(rewrite_pin_file(&pin, &next).is_ok());
+        let config = rewrite_config(&config, &next).expect("mise.toml has the shape");
+        let (linux, windows) = ("a".repeat(64), "b".repeat(64));
+        let (linux_api, windows_api) = (api_url("21"), api_url("22"));
+        let lock = rewrite_lock(
+            &read(&root.join(MISE_LOCK)).expect("mise.lock"),
+            &next,
+            &new_archives((&linux, &linux_api), (&windows, &windows_api)),
+        )
+        .expect("mise.lock has the shape");
+        refuse_a_lock_deps_check_would(&config, &lock).expect("the bump passes deps check");
         let needs = LemondNeeds {
             glibc: "2.39".to_owned(),
             openssl: "3.0.13".to_owned(),
         };
         let install = read(&root.join(INSTALL_FILE)).expect("install.rs");
-        assert!(rewrite_install_source(&install, OLD_LINUX, OLD_WINDOWS, &needs).is_ok());
+        assert!(rewrite_install_source(&install, OLD_LINUX, &needs).is_ok());
         // The tokens `LINUX` and `WINDOWS` restate the engine's.
         for platform in [LINUX, WINDOWS] {
             let pair = format!("(\"{}\", \"{}\")", platform.os_arch, platform.extension);
@@ -793,9 +994,6 @@ version = \"3.0.0\"
                 "{INSTALL_FILE} does not name {pair}"
             );
         }
-        // And the digests it records are the ones `check` reads.
-        assert!(recorded_digest(&install, &LINUX_DIGEST, "linux").is_ok());
-        assert!(recorded_digest(&install, &WINDOWS_DIGEST, "windows").is_ok());
     }
 
     #[test]
@@ -848,7 +1046,9 @@ version = \"3.0.0\"
 
     fn fixture() -> Fixture {
         let root = tempfile::tempdir().expect("a temp dir");
-        fs::write(root.path().join(PIN_FILE), PIN_TOML).expect("pin file");
+        fs::create_dir_all(root.path().join("runtimes")).expect("dirs");
+        fs::write(root.path().join(MISE_CONFIG), CONFIG).expect("mise.toml");
+        fs::write(root.path().join(MISE_LOCK), old_lock()).expect("mise.lock");
         let install = root.path().join(INSTALL_FILE);
         fs::create_dir_all(install.parent().expect("a parent")).expect("dirs");
         fs::write(install, install_source()).expect("install.rs");
@@ -858,21 +1058,65 @@ version = \"3.0.0\"
         }
     }
 
+    /// Every file a bump rewrites still holds what the fixture put there.
+    fn assert_unchanged(fx: &Fixture) {
+        for (file, want) in [
+            (MISE_CONFIG, CONFIG.to_owned()),
+            (MISE_LOCK, old_lock()),
+            (INSTALL_FILE, install_source()),
+        ] {
+            assert_eq!(
+                read(&fx.root.path().join(file)).expect(file),
+                want,
+                "{file}"
+            );
+        }
+    }
+
+    /// The rules of the build that reads the lock apply too.
+    #[test]
+    fn a_lock_the_build_would_reject_is_refused() {
+        refuse_a_lock_deps_check_would(CONFIG, &old_lock()).expect("a good lock");
+        let newer = old_lock().replace("lockfile_version = 3", "lockfile_version = 4");
+        let error = refuse_a_lock_deps_check_would(CONFIG, &newer).expect_err("refused");
+        assert!(
+            format!("{error:#}").contains("lockfile_version"),
+            "{error:#}"
+        );
+    }
+
+    /// A release list naming an asset outside Lemonade's repository would lock
+    /// a `url_api` that `deps check` refuses, so no file is written.
+    #[test]
+    fn a_bump_deps_check_would_refuse_changes_nothing() {
+        let fx = fixture();
+        let urls = RefCell::new(Vec::new());
+        let download = fake_download(&urls);
+        let io = Io {
+            download: &download,
+            objdump: &fake_objdump,
+        };
+        let json = releases_json(None).replace("repos/lemonade-sdk/", "repos/evil/");
+        let error = propose(fx.root.path(), &json, fx.work.path(), &io).expect_err("refused");
+        assert!(format!("{error:#}").contains("url_api"), "{error:#}");
+        assert_unchanged(&fx);
+    }
+
     fn releases_json(digest: Option<&str>) -> String {
         releases_json_with(digest, digest)
     }
 
     /// The release list with the digest GitHub reports for each archive.
     fn releases_json_with(linux: Option<&str>, windows: Option<&str>) -> String {
-        let asset = |p: Platform, digest: Option<&str>| {
+        let asset = |p: Platform, id: &str, digest: Option<&str>| {
             let name = lemonade_archive_name("2026.51.5", p.os_arch, p.extension);
-            serde_json::json!({ "name": name, "digest": digest })
+            serde_json::json!({ "name": name, "url": api_url(id), "digest": digest })
         };
         serde_json::json!([{
             "tag_name": "v2026.51.5",
             "draft": false,
             "prerelease": false,
-            "assets": [asset(LINUX, linux), asset(WINDOWS, windows)],
+            "assets": [asset(LINUX, "21", linux), asset(WINDOWS, "22", windows)],
         }])
         .to_string()
     }
@@ -932,13 +1176,21 @@ version = \"3.0.0\"
                 "https://github.com/lemonade-sdk/lemonade/releases/download/v2026.51.5/lemonade-embeddable-2026.51.5-windows-x64.zip",
             ]
         );
-        let pin = read(&fx.root.path().join(PIN_FILE)).expect("pin file");
-        assert!(pin.contains("version = \"2026.51.5\""));
+        assert_eq!(
+            read(&fx.root.path().join(MISE_CONFIG)).expect("mise.toml"),
+            CONFIG.replace("2026.47.1", "2026.51.5")
+        );
+        assert_eq!(
+            read(&fx.root.path().join(MISE_LOCK)).expect("mise.lock"),
+            lock_source(
+                "2026.51.5",
+                (&proposal.linux_sha256, "21"),
+                (&proposal.windows_sha256, "22")
+            )
+        );
         let install = read(&fx.root.path().join(INSTALL_FILE)).expect("install.rs");
         assert!(install.contains(&proposal.linux_sha256));
-        assert!(install.contains(&proposal.windows_sha256));
         assert!(!install.contains(OLD_LINUX));
-        assert!(!install.contains(OLD_WINDOWS));
         assert!(install.contains("glibc: \"2.39\""), "{install}");
         assert!(install.contains("openssl: \"3.0.13\""), "{install}");
         let body = render_body(&proposal);
@@ -969,14 +1221,7 @@ version = \"3.0.0\"
             }
         );
         assert!(urls.borrow().is_empty());
-        assert_eq!(
-            read(&fx.root.path().join(PIN_FILE)).expect("pin file"),
-            PIN_TOML
-        );
-        assert_eq!(
-            read(&fx.root.path().join(INSTALL_FILE)).expect("install.rs"),
-            install_source()
-        );
+        assert_unchanged(&fx);
     }
 
     /// A bump the digest GitHub reports for one archive disagrees with changes
@@ -1010,14 +1255,7 @@ version = \"3.0.0\"
             let text = format!("{error:#}");
             assert!(text.contains(named), "{text}");
             assert!(text.contains("GitHub reports"), "{text}");
-            assert_eq!(
-                read(&fx.root.path().join(PIN_FILE)).expect("pin file"),
-                PIN_TOML
-            );
-            assert_eq!(
-                read(&fx.root.path().join(INSTALL_FILE)).expect("install.rs"),
-                install_source()
-            );
+            assert_unchanged(&fx);
         }
     }
 
@@ -1045,7 +1283,7 @@ version = \"3.0.0\"
         assert!(matches!(outcome, Outcome::Proposed(_)));
     }
 
-    /// Downloads that yield the digests `install_source` records.
+    /// Downloads that yield the digests `old_lock` records.
     fn recorded_digests(url: &str, _: &Path) -> Result<String> {
         Ok(if url.contains("ubuntu-x64") {
             OLD_LINUX
@@ -1251,11 +1489,12 @@ version = \"3.0.0\"
         };
         git(&["init", "-q"]);
         fs::create_dir_all(repo.join("engines/lemonade/src")).expect("dirs");
-        fs::write(repo.join(PIN_FILE), "old\n").expect("pin");
+        fs::create_dir_all(repo.join("runtimes")).expect("dirs");
+        fs::write(repo.join(MISE_CONFIG), "old\n").expect("pin");
         fs::write(repo.join(INSTALL_FILE), "old\n").expect("install");
         git(&["add", "."]);
         git(&["commit", "-q", "-m", "base"]);
-        fs::write(repo.join(PIN_FILE), "new pin\n").expect("pin");
+        fs::write(repo.join(MISE_CONFIG), "new pin\n").expect("pin");
         fs::write(repo.join(INSTALL_FILE), "new install\n").expect("install");
         fs::write(dir.path().join("body.md"), "body\n").expect("body");
 
@@ -1358,10 +1597,10 @@ version = \"3.0.0\"
             .map(|addition| addition["path"].as_str().expect("a path"))
             .collect();
         paths.sort_unstable();
-        assert_eq!(paths, [INSTALL_FILE, PIN_FILE]);
+        assert_eq!(paths, [INSTALL_FILE, MISE_CONFIG]);
         let pin = additions
             .iter()
-            .find(|addition| addition["path"] == PIN_FILE)
+            .find(|addition| addition["path"] == MISE_CONFIG)
             .expect("the pin file");
         assert_eq!(pin["contents"], "bmV3IHBpbgo=", "base64 of the new file");
         let body = input["message"]["body"].as_str().expect("a body");
@@ -1378,6 +1617,12 @@ version = \"3.0.0\"
     #[cfg(target_os = "linux")]
     #[test]
     fn only_this_repositorys_own_single_commit_bump_pull_requests_are_superseded() {
+        if !crate::workflow_contract::tests::tool_available_or_skip(
+            "jq",
+            "only_this_repositorys_own_single_commit_bump_pull_requests_are_superseded",
+        ) {
+            return;
+        }
         let workflow = fs::read_to_string(
             paths::workspace_root()
                 .expect("the workspace root")
