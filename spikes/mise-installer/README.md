@@ -58,6 +58,9 @@ python3 spikes/mise-installer/run.py --suite distros --root /path/to/empty4
 The lock files are read from GitHub at a fixed commit. `--local-locks` serves the
 locks from this checkout instead.
 
+PyTorch on Linux and in WSL2 needs `libgomp.so.1` from the host. A new Ubuntu does not
+have it until `libgomp1` is installed, and `import torch` fails without it.
+
 Lemonade needs `libdrm_amdgpu` and OpenSSL 3 from the host, and on Linux a recent C
 and C++ library (glibc 2.38). The bare images in `distros` lack some or all of these,
 so there it is installed but does not start. The report lists what each one lacks and
