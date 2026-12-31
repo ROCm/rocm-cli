@@ -167,6 +167,20 @@ fn tarball_family_token(layout: SourceLayout, family: &str) -> &str {
 /// requires a parseable version on every channel, which covers the nightly
 /// catalog's prerelease names. The canonical catalogs publish no such siblings
 /// and have never been held to that grammar.
+///
+/// "Newest" means two different things, and which one applies turns on whether
+/// the request named a version at all:
+///
+/// * Unpinned, it is the archive the catalog published last, so upload time
+///   orders the survivors and the version only breaks a tie. That is what makes
+///   a nightly's newest build win without this function having to know how a
+///   given channel spells its versions.
+/// * Pinned, it is the newest *version* among the archives the pin admits, and
+///   upload time breaks the tie. A release-line pin such as `10.1` admits every
+///   release of that line, and the catalog's upload order need not agree with
+///   version order — a `10.1.1` rebuilt and re-uploaded after `10.1.2` shipped
+///   would win on mtime — so ordering a pin by upload time installs the most
+///   recently uploaded archive of the line rather than its newest release.
 fn select_tarball_candidate(
     files: &[TarballIndexFile],
     channel: TheRockChannel,
@@ -202,13 +216,29 @@ fn select_tarball_candidate(
             Some((file.clone(), version))
         })
         .collect::<Vec<_>>();
-    candidates.sort_by(|left, right| {
-        left.0
-            .mtime
-            .partial_cmp(&right.0.mtime)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| compare_version_strings(&left.1, &right.1))
-    });
+    // Only a release-line pin can admit more than one candidate (see
+    // `RuntimeVersionSelector::names_a_release_line`'s doc comment), so only
+    // it needs ordering by version first: an exact `Version` pin or a
+    // `BuildDate` pin already narrows to (at most) the one build it named,
+    // and for that case upload time stays the tiebreak it always was.
+    if version_selector.is_some_and(RuntimeVersionSelector::names_a_release_line) {
+        candidates.sort_by(|left, right| {
+            compare_version_strings(&left.1, &right.1).then_with(|| {
+                left.0
+                    .mtime
+                    .partial_cmp(&right.0.mtime)
+                    .unwrap_or(Ordering::Equal)
+            })
+        });
+    } else {
+        candidates.sort_by(|left, right| {
+            left.0
+                .mtime
+                .partial_cmp(&right.0.mtime)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| compare_version_strings(&left.1, &right.1))
+        });
+    }
     candidates.pop()
 }
 
@@ -398,6 +428,120 @@ mod tests {
             )
             .map(|(_, version)| version),
             Some("10.0.0".to_owned())
+        );
+    }
+
+    /// A release-line pin takes the newest *release* of the line, not the
+    /// archive of it the catalog happened to upload last.
+    ///
+    /// The mtimes below disagree with the version order on purpose: `10.1.0` is
+    /// the most recently uploaded archive of the line, so an ordering that keeps
+    /// upload time ahead of the version — which is what an unpinned request
+    /// needs — resolves the line pin to `10.1.0` and silently installs an older
+    /// release than the one the pin names. `10.2.0` is published beside them to
+    /// hold the line boundary, and the prerelease to hold the rule that a line
+    /// pin never resolves to one.
+    #[test]
+    fn a_release_line_tarball_pin_resolves_the_newest_release_of_that_line() {
+        let platform = platform_tarball_token();
+        let prefix = format!("therock-dist-{platform}-gfx120X-all-");
+        let files = vec![
+            TarballIndexFile {
+                name: format!("{prefix}10.1.2.tar.gz"),
+                mtime: 1.0,
+            },
+            TarballIndexFile {
+                name: format!("{prefix}10.1.0.tar.gz"),
+                mtime: 2.0,
+            },
+            TarballIndexFile {
+                name: format!("{prefix}10.2.0.tar.gz"),
+                mtime: 3.0,
+            },
+            TarballIndexFile {
+                name: format!("{prefix}10.1.3a20261201.tar.gz"),
+                mtime: 4.0,
+            },
+        ];
+        let line = RuntimeVersionSelector::version("10.1").unwrap();
+
+        assert_eq!(
+            select_tarball_candidate(
+                &files,
+                TheRockChannel::Release,
+                SourceLayout::Next,
+                "gfx120X-all",
+                Some(&line),
+            )
+            .map(|(_, version)| version),
+            Some("10.1.2".to_owned())
+        );
+        // The same listing on the nightly channel, where no stable filter runs
+        // at all, must still not hand the line pin the prerelease.
+        assert_eq!(
+            select_tarball_candidate(
+                &files,
+                TheRockChannel::Nightly,
+                SourceLayout::Next,
+                "gfx120X-all",
+                Some(&line),
+            )
+            .map(|(_, version)| version),
+            Some("10.1.2".to_owned())
+        );
+        // An unpinned request is unchanged: it still takes the archive the
+        // catalog published last, which is what keeps a nightly's newest build
+        // winning.
+        assert_eq!(
+            select_tarball_candidate(
+                &files,
+                TheRockChannel::Nightly,
+                SourceLayout::Next,
+                "gfx120X-all",
+                None,
+            )
+            .map(|(_, version)| version),
+            Some("10.1.3a20261201".to_owned())
+        );
+    }
+
+    /// A `--build-date` pin, unlike a release-line pin, still takes whichever
+    /// matching archive the catalog uploaded last — ordering by version first
+    /// is only for a release-line pin, which is the one shape that can admit
+    /// more than one published release and needs the newest of them picked
+    /// deliberately (see the release-line test above). Two different
+    /// versions can embed the same build date (`runtime_version_build_date`
+    /// reads any embedded `YYYYMMDD` run), so this is a real, not merely
+    /// hypothetical, case: the mtimes below disagree with version order on
+    /// purpose, the same way the release-line test's do, but a build-date pin
+    /// must still resolve the higher-mtime `10.1.0...`, not the higher-version
+    /// `10.2.0...`.
+    #[test]
+    fn a_build_date_tarball_pin_still_prefers_the_most_recently_uploaded_match() {
+        let platform = platform_tarball_token();
+        let prefix = format!("therock-dist-{platform}-gfx120X-all-");
+        let files = vec![
+            TarballIndexFile {
+                name: format!("{prefix}10.2.0a20261201.tar.gz"),
+                mtime: 1.0,
+            },
+            TarballIndexFile {
+                name: format!("{prefix}10.1.0a20261201.tar.gz"),
+                mtime: 2.0,
+            },
+        ];
+        let pin = RuntimeVersionSelector::build_date("2026-12-01").unwrap();
+
+        assert_eq!(
+            select_tarball_candidate(
+                &files,
+                TheRockChannel::Nightly,
+                SourceLayout::Next,
+                "gfx120X-all",
+                Some(&pin),
+            )
+            .map(|(_, version)| version),
+            Some("10.1.0a20261201".to_owned())
         );
     }
 
