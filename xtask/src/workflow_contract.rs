@@ -1389,7 +1389,7 @@ pub(crate) mod tests {
                 "  echo",
                 "  cat update/summary.md",
                 "  echo",
-                "  echo \"Pull requests opened by this workflow do not trigger CI on their own: close and reopen this one to run the checks. The GPU lanes exercise a new Lemonade version; no installer reads the Python locks yet, so their changes are checked by \\`cargo xtask deps check\\` and the runtime-locks job only.\"",
+                "  echo \"Pull requests opened by this workflow do not trigger CI on their own: close and reopen this one to run the checks. No installer reads the Python locks yet, so their changes are checked by \\`cargo xtask deps check\\` and the runtime-locks job only.\"",
                 "} > body.md",
                 "existing=$(gh pr list --repo \"$REPO\" --head \"$BRANCH\" --state open --json number --jq '.[0].number // empty')",
                 "if [ -n \"$existing\" ]; then",

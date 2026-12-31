@@ -5,10 +5,11 @@ name: Runtime dependency update
 # this part: it does not read mise.toml, and it cannot write per-OS pylock.toml
 # files against AMD's wheel indexes (docs/runtime-dependencies.md says why).
 #
-# Weekly, `runtimes/bin/mise run --cd runtimes update` moves each binary pin in
-# runtimes/mise.toml to its newest release past mise's 7-day
-# `minimum_release_age`, re-locks it, and re-locks every Python profile in
-# runtimes/profiles.toml with `--upgrade` and the same 7-day cooldown for PyPI.
+# Weekly, `runtimes/bin/mise run --cd runtimes update` moves uv, the tool that
+# locks the Python stacks, to its newest release past the cooldown in
+# runtimes/mise.toml, and re-locks every Python profile in
+# runtimes/profiles.toml with `--upgrade` and the same cooldown for PyPI.
+# Lemonade, the other pin in mise.toml, is lemonade-pin-bump.yml's to move.
 # Any change becomes one grouped pull request on the fixed branch
 # `runtime-deps/update`, with a table of what moved.
 #
@@ -158,9 +159,9 @@ jobs:
           rm -rf runtimes/locks
           cp -r "$RUNNER_TEMP/update/locks" runtimes/locks
           cargo xtask deps check
-          # Re-hash every locked download: Lemonade's digests come from mise's
-          # version index, and uv's `provenance` string is only what
-          # `propose`, which ran upstream code, wrote.
+          # Re-hash every locked download: uv's `provenance` string is only
+          # what `propose`, which ran upstream code, wrote, and the lock it
+          # wrote holds Lemonade's entry too.
           cargo xtask deps verify-downloads
           # The pull request body must be the table this commit's own code
           # computes from these files, not whatever `propose` wrote.
@@ -287,7 +288,7 @@ jobs:
             echo
             cat update/summary.md
             echo
-            echo "Pull requests opened by this workflow do not trigger CI on their own: close and reopen this one to run the checks. The GPU lanes exercise a new Lemonade version; no installer reads the Python locks yet, so their changes are checked by \`cargo xtask deps check\` and the runtime-locks job only."
+            echo "Pull requests opened by this workflow do not trigger CI on their own: close and reopen this one to run the checks. No installer reads the Python locks yet, so their changes are checked by \`cargo xtask deps check\` and the runtime-locks job only."
           } > body.md
           existing=$(gh pr list --repo "$REPO" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
           if [ -n "$existing" ]; then
