@@ -1182,8 +1182,8 @@ serve_timeout_secs = 90
 
     #[test]
     fn serve_timeout_tag_parses_seconds() {
-        let d = decl(&["id:serve-large-model-inference", "serve-timeout:2400"]);
-        assert_eq!(d.serve_timeout_secs, Some(2400));
+        let d = decl(&["id:x", "serve-timeout:1500"]);
+        assert_eq!(d.serve_timeout_secs, Some(1500));
         // A malformed value is ignored rather than panicking.
         let bad = decl(&["id:x", "serve-timeout:soon"]);
         assert_eq!(bad.serve_timeout_secs, None);
@@ -2731,6 +2731,56 @@ flaky = true
             orphans.is_empty(),
             "expectations.toml declares rows for scenarios that no longer exist: {orphans:?}\n\
              Delete the row, or fix the id if the scenario was renamed."
+        );
+    }
+
+    /// The large-model scenario (serve-06) serves a model that a host without a
+    /// cached copy first downloads, and the serve is not ready until that download
+    /// ends: the readiness wait has to outlast it, or the scenario fails with the
+    /// engine still pulling.
+    ///
+    /// That failed the Strix Halo Ubuntu nightly lane on two consecutive nightly
+    /// runs at the former 2400s wait (the release channel's lane in run
+    /// 52913789581, the nightly channel's in run 53098864392). The archived
+    /// service log of each ends on a progress line at 92% of the checkpoint,
+    /// 19618 of 21324 MB, at 8.0 and 8.1 MB/s (the running average of the pull
+    /// so far). The same Lemonade pull prints `Total: 21.7 GB, 2 files` for the
+    /// checkpoint and its multimodal projector, so the wait has to outlast that
+    /// whole pull at that rate, plus loading the pulled model until the server
+    /// lists it. The release channel's lane in run
+    /// 53098864392 ran the whole scenario in 335s, on a host where the pull was
+    /// faster or not needed, so that run bounds nothing from above.
+    ///
+    /// The pull's size and rate are measurements of the pool, not settings of
+    /// this suite: a faster pool serves the model sooner and leaves this test
+    /// passing, and a slower one is a new measurement to record here. The load
+    /// time is an allowance, not a measurement.
+    #[test]
+    fn the_large_model_scenarios_serve_timeout_outlasts_a_cold_download() {
+        /// The total the Lemonade pull of `unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_XL`
+        /// prints (21.7 GB), in the MB its progress lines count in.
+        const PULL_MB: u64 = 22_300;
+        /// The pull's average rate so far, as the pool's service logs print it at
+        /// 92% of the pull, rounded down.
+        const SUSTAINED_MB_PER_SEC: u64 = 8;
+        /// An allowance for loading the pulled model onto the GPU, until the
+        /// server lists it.
+        const LOAD_SECS: u64 = 300;
+
+        let feature = include_str!("../features/model_serving.feature");
+        let decl = ScenarioDecl::from_tags(&feature_tags(feature, "serve-large-model-inference"));
+        let timeout = decl.serve_timeout_secs.expect(
+            "serve-large-model-inference has no `@serve-timeout:<secs>`, so its serve gets the \
+             step default, which a cold download of this model does not fit in",
+        );
+        let needed = PULL_MB.div_ceil(SUSTAINED_MB_PER_SEC) + LOAD_SECS;
+        assert!(
+            timeout >= needed,
+            "serve-large-model-inference waits {timeout}s for the serve, but a cold pull of \
+             {PULL_MB} MB at {SUSTAINED_MB_PER_SEC} MB/s and the load take {needed}s: the \
+             scenario fails with the engine still downloading. Raise its `@serve-timeout`, and \
+             check that the nightly jobs' `timeout-minutes` in nightly.yml and e2e-selfhosted.yml \
+             still exceed it plus what else those jobs run."
         );
     }
 

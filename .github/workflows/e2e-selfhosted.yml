@@ -1369,8 +1369,7 @@ jobs:
     # the pool maintainer flagged. Conservative starting budget; tune down once
     # a real dispatch shows the actual wall-clock, the same way
     # e2e-gpu-strix-ubuntu's cap was set from a measured run rather than
-    # guessed up front. A manual include_nightly dispatch's 2400s large-model
-    # scenario still fits inside this.
+    # guessed up front.
     timeout-minutes: 120
     runs-on: [self-hosted, windows, devlab-dispatch, strix-halo]
     needs: [changes]

@@ -1973,10 +1973,11 @@ pub async fn request_chat_completion(
     // -inflated) budget; the retry is capped at the flat default. The retry's
     // whole premise is that it runs WARM, so it has no use for headroom that
     // exists solely to cover a cold first token — and granting it would let one
-    // step spend 2x2400s on the large-model nightly scenario and blow the job's
-    // 90-minute limit, losing the results of every scenario behind it. This is
-    // the same job-level protection the serve relaunch gets from its run-wide
-    // `relaunch_budget`, expressed as a per-attempt cap instead of a shared one.
+    // step spend twice the scenario's `@serve-timeout` on the large-model nightly
+    // scenario and blow the job's time limit, losing the results of every
+    // scenario behind it. This is the same job-level protection the serve
+    // relaunch gets from its run-wide `relaunch_budget`, expressed as a
+    // per-attempt cap instead of a shared one.
     let first = std::time::Duration::from_secs(inference_timeout_for(world));
     let retry = std::time::Duration::from_secs(inference_timeout_secs());
     let budgets = if world.expect_xfail {
