@@ -8457,12 +8457,12 @@ exit "$rc"
         let nightly_timeout = job_scalar(job_block(&nightly, "e2e-wsl-nightly"), "timeout-minutes");
         assert_eq!(
             dispatch_timeout, "120",
-            "the 2400s large-model readiness budget plus the ephemeral pool's per-job WSL install/build/prewarm \
-             overhead needs the established 120-minute job cap for setup and the remaining suite"
+            "the ephemeral pool's per-job WSL install/build/prewarm overhead needs the established \
+             120-minute job cap for setup and the suite"
         );
         assert_eq!(
             dispatch_timeout, nightly_timeout,
-            "e2e-wsl supports include_nightly, so its job timeout must cover the same 2400s scenario plus setup as e2e-wsl-nightly"
+            "e2e-wsl supports include_nightly, so its job timeout must cover the same nightly suite plus setup as e2e-wsl-nightly"
         );
     }
 

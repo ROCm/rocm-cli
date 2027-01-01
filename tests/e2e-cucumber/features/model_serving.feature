@@ -83,7 +83,12 @@ Feature: Model serving
   # checkpoint, hardware-verified on Strix Halo. These slow loads stay off the
   # ordinary per-PR path, and the longer readiness timeout also gives the first
   # inference request enough time to complete.
-  @id:serve-large-model-inference @requires-gpu @serve-timeout:2400 @nightly
+  #
+  # The wait also covers a cold download of the model. The test
+  # `the_large_model_scenarios_serve_timeout_outlasts_a_cold_download` in
+  # src/expectation.rs holds the wait to the pull's size and rate, and records
+  # where they were measured.
+  @id:serve-large-model-inference @requires-gpu @serve-timeout:3300 @nightly
   Scenario: serve-06 - A large platform-specific model serves and responds to inference
     Given a managed runtime is active
     And a large model is being served on GPU
